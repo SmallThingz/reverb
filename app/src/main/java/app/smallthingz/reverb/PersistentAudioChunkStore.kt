@@ -1725,8 +1725,7 @@ internal class PersistentAudioChunkStore internal constructor(
         runCatching { File(rootDirectory, indexB.name + ".tmp").delete() }
 
         val firstIndex = readIndex(indexA)
-        val secondIndex = readIndex(indexB)
-        val restoredIndex = listOfNotNull(firstIndex, secondIndex).maxByOrNull { it.generation }
+        val restoredIndex = readIndex(indexB, firstIndex?.generation) ?: firstIndex
         recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
         val retirementTombstones = readRetirementTombstonesLocked()
         // Cleanup can consume the marker before index reconciliation.
@@ -3942,7 +3941,7 @@ internal class PersistentAudioChunkStore internal constructor(
         } while (first < recordCount)
     }
 
-    private fun readIndex(file: File): LoadedIndex? {
+    private fun readIndex(file: File, supersedeGeneration: Long? = null): LoadedIndex? {
         val observation = observeStoragePath(file)
         when (observation.state) {
             StoragePathState.MISSING -> return null
@@ -3973,17 +3972,37 @@ internal class PersistentAudioChunkStore internal constructor(
         val count = maxOf(1, (body + INDEX_BLOCK_BODY - 1) / INDEX_BLOCK_BODY)
         val blocks = try {
             FileInputStream(file).use { input ->
-                Array(count) { i ->
-                    val header = if (i == 0) INDEX_HEADER_BYTES else 0
-                    val trailer = if (i == count - 1) INDEX_CRC_BYTES else 0
-                    val bytes = ByteArray(header + minOf(body - i * INDEX_BLOCK_BODY, INDEX_BLOCK_BODY) + trailer)
+                fun read(block: ByteArray, length: Int = block.size) {
                     var offset = 0
-                    while (offset < bytes.size) {
-                        val n = input.read(bytes, offset, bytes.size - offset)
-                        if (n < 0) throw IOException("Unexpected EOF reading ${file.name}")
+                    while (offset < length) {
+                        val n = input.read(block, offset, length - offset)
+                        if (n <= 0) throw IOException("Unexpected EOF reading ${file.name}")
                         offset += n
                     }
-                    bytes
+                }
+
+                val firstLength = INDEX_HEADER_BYTES + minOf(body, INDEX_BLOCK_BODY) +
+                    if (count == 1) INDEX_CRC_BYTES else 0
+                val first = ByteArray(firstLength)
+                read(first)
+                if (supersedeGeneration != null && readLongLE(first, 8) <= supersedeGeneration) {
+                    // Slot A has already validated. Older or tied slot B cannot win,
+                    // even if its body is valid. Still consume its full observed
+                    // size so an I/O/truncation failure is never mistaken for a
+                    // harmless corrupt slot. Reuse the first block as scratch.
+                    var remaining = size - firstLength
+                    while (remaining > 0) {
+                        val part = minOf(remaining, first.size)
+                        read(first, part)
+                        remaining -= part
+                    }
+                    return null
+                }
+                Array(count) { i ->
+                    if (i == 0) first else {
+                        val trailer = if (i == count - 1) INDEX_CRC_BYTES else 0
+                        ByteArray(minOf(body - i * INDEX_BLOCK_BODY, INDEX_BLOCK_BODY) + trailer).also { read(it) }
+                    }
                 }
             }
         } catch (error: FileNotFoundException) {

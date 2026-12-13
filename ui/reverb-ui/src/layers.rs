@@ -85,9 +85,56 @@ pub fn project(facts: i32) -> i64 {
     controls | (paint << 18) | (input << 36)
 }
 
+/// Route the Activity's single foreground branch. A mounted page with the
+/// same environment can update in place: children own their own layout,
+/// palette changes and platform insets still take the full binding path.
+pub fn activity(facts: i32) -> i32 {
+    const ONBOARDING: i32 = 1;
+    const PAGE: i32 = 2;
+    const DENIED: i32 = 4;
+    const RESTART: i32 = 8;
+    const MAIN_MOUNTED: i32 = 16;
+    const PAGER_MOUNTED: i32 = 32;
+    const SHOWN: i32 = 64;
+    const ATTACHED: i32 = 128;
+    const SAME_THEME: i32 = 256;
+    const FEEDBACK_MOUNTED: i32 = 512;
+    if facts & ONBOARDING != 0 {
+        if facts & PAGE == 0 {
+            return 1;
+        }
+        let stable = PAGER_MOUNTED | SAME_THEME | FEEDBACK_MOUNTED;
+        return if facts & (stable | MAIN_MOUNTED) == stable {
+            3
+        } else {
+            2
+        };
+    }
+    let fade = facts & (MAIN_MOUNTED | SHOWN | ATTACHED) == SHOWN | ATTACHED;
+    let modal = if facts & DENIED != 0 {
+        DENIED
+    } else {
+        facts & RESTART
+    };
+    modal | (i32::from(fade) << 4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_suppresses_main_modals_and_does_not_reenter_a_retained_shell() {
+        let stable = 1 | 2 | 32 | 256 | 512;
+        assert_eq!(activity(stable | 4 | 8), 3);
+        assert_eq!(activity(stable & !2), 1);
+        for changed in [32, 256, 512] {
+            assert_eq!(activity(stable & !changed), 2);
+        }
+        assert_eq!(activity(4 | 8 | 64 | 128), 4 | 16);
+        assert_eq!(activity(8 | 16 | 64 | 128), 8);
+        assert_eq!(activity(64), 0);
+    }
 
     #[test]
     fn every_live_view_appears_once_in_both_orders() {

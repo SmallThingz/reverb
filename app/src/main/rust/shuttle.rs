@@ -95,6 +95,7 @@ mod waveform;
 mod pcm;
 mod pcm_jni;
 mod phase;
+mod playback;
 mod retention_scheduler;
 mod capture_policy;
 mod capture_ring_jni;

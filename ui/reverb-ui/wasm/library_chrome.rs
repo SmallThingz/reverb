@@ -81,6 +81,11 @@ pub extern "C" fn drag(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i6
 }
 
 #[no_mangle]
+pub extern "C" fn activity(facts: i32) -> i32 {
+    reverb_ui::layers::activity(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn main_layers(facts: i32) -> i64 {
     reverb_ui::layers::project(facts)
 }

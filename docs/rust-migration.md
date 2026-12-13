@@ -1,8 +1,16 @@
 # Reverb Rust migration | engineering handoff
 
-Reviewed SmallThingz/reverb at 142bae7419055ffc219f0336822dc866c1435549. This is an acceptance plan, not a claim that an APK or a phone passed.
+Reviewed SmallThingz/reverb at 142bae7419055ffc219f0336822dc866c1435549. The baseline review and remaining acceptance gates are separate from verified results.
 
 **Baseline.** app/src/main: 351 Kotlin and two C files, 73,162 physical lines combined. nativeCompatibility: three files, 93 lines. Reliability (74,433 lines) and tests (113,184 lines) are separate oracles. Count the independently pinned native-ui (SmallThingz/kotlin-ui, c337da0; third_party/native-ui.json) separately. No standalone native-ui-components checkout in this baseline. Report each category before/after; moving code into a module or tests isn't deletion. Production uses Android Views, not Compose.
+
+## Verified progress
+
+- Android capture uses Rust queue/admission and persistence policies. On API 37 ARM64 with the screen asleep, an isolated synthetic 16-second capture reopened all 1,536,000 PCM bytes exactly. This did not open the microphone, play sound or measure battery drain.
+- Rust's fused detailed timeline waveform matches the previous samples byte-for-byte and used 22–27% less thread CPU across two orderings on the same phone. This measures waveform generation, not the entire recorder.
+- The separate Rust/Wasm web demo renders Home, Library and Settings using synthetic state only. It must not request a microphone, link the capture/storage crates, or ship Android resources as a hidden fallback.
+- Current Android releases build at SDK 37 with a minimum of 28. The test phone uses 4 KiB pages. Checking 16 KiB native alignment in the APK is not a substitute for a 16 KiB device run.
+- This is not a completed all-Rust cutover. Android-specific UI/effects, service orchestration and storage owners remain; actual long-running capture CPU, PSS, wakeups and energy still require the matching real-device acceptance tests below.
 
 ## Ownership at the Android boundary
 

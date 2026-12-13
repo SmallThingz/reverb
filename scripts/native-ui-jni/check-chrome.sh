@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,layout,library_chrome,library_delta,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_chrome,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -61,6 +61,7 @@ for (let raw = 0; raw <= 100; raw++) {
     rawBits.setFloat32(0, raw / 100);
     console.log(exports.drag(3, 0n, rawBits.getInt32(0), 0.25, 0.4).toString());
 }
+for (let facts = 0; facts < 1024; facts++) console.log(exports.activity(facts));
 for (let facts = 0; facts < 2048; facts++) console.log(exports.main_layers(facts).toString());
 for (let event = 0; event < 9; event++) for (let target = 0; target < 3; target++)
     for (const duration of [0, 41, 50, 1000, 2147483647])

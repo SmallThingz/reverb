@@ -104,6 +104,11 @@ flags and the held distance and delta in a/b; high/low words give raw float
 bits for total distance and visible offset. Event 3 re-anchors predictive
 Back with the raw float bits of progress in flags and held/anchor in a/b.
 
+`activity(facts)` uses bits 0–9: onboarding, loaded page, denied, restart
+invitation, mounted main, mounted pager, shown pager, attached, unchanged
+environment and mounted feedback. Low bits 0–1 return Main, loading,
+onboarding or retained page. Bits 2–4 show denial, restart or entrance fade.
+
 `main_navigate(state, event, target, a, b)` accepts a packed i64 returned by
 its previous call. Restore (0) reads saved Settings, Library, Incidents and
 About bits 0–3 plus the signed Settings target. Toggle those flags by sending

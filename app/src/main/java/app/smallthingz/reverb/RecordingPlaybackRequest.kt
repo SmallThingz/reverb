@@ -56,34 +56,34 @@ internal data class RecordingPlaybackRequest(
 internal class RecordingPlaybackRoute {
     var request: RecordingPlaybackRequest? = null
         private set
-    private var verifiedToken: String? = null
+    private var phase = 0
     @Volatile var proofGeneration: Long = 0
         private set
 
-    @Synchronized fun submit(value: RecordingPlaybackRequest): Boolean {
-        if (request?.token == value.token) return false
-        request = value
-        invalidateProof()
+    private fun transition(event: Int, matches: Boolean, next: RecordingPlaybackRequest? = request): Boolean {
+        val plan = PlaybackWire.route(phase, event, matches)
+        if (plan and 4 == 0) return false
+        phase = plan and 3
+        request = next
+        if (plan and 8 != 0) proofGeneration++
         return true
     }
+
+    @Synchronized fun submit(value: RecordingPlaybackRequest): Boolean =
+        transition(0, request?.token == value.token, value)
 
     @Synchronized fun invalidateForDeletion(targets: List<RecordingDeletionConsentTarget>) {
         val current = request ?: return
         if (targets.any { current.matches(it.recording) }) invalidateProof()
     }
 
+    @Synchronized fun invalidateProof() { transition(1, false) }
     @Synchronized fun verified(token: String?, generation: Long) {
-        if (generation == proofGeneration && token != null && request?.token == token) verifiedToken = token
+        transition(2, generation == proofGeneration && token != null && request?.token == token)
     }
 
-    @Synchronized fun invalidateProof() { verifiedToken = null; proofGeneration++ }
+    @Synchronized fun takeIfReady(foreground: Boolean): RecordingPlaybackRequest? =
+        request?.takeIf { transition(3, foreground, null) }
 
-    @Synchronized fun takeIfReady(foreground: Boolean): RecordingPlaybackRequest? {
-        val current = request ?: return null
-        if (!foreground || verifiedToken != current.token) return null
-        clear()
-        return current
-    }
-
-    @Synchronized fun clear() { request = null; invalidateProof() }
+    @Synchronized fun clear() { transition(4, false, null) }
 }

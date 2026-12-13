@@ -135,3 +135,35 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_filterWit
     }
     result
 }
+
+/// One unity admission, in whole frames. The low bit signals a fresh prime.
+/// The high bits give a signed length from the target (fresh) or prior cursor
+/// (steady). This keeps absolute frame positions 64-bit without JNI scratch.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_unityStep(
+    _: Env, _: Object, rate: i32, reverse: u8, anchored: u8, previous: i64, target: i64,
+    lower: i64, upper: i64, extra: i32,
+) -> i32 {
+    let reverse = reverse != 0;
+    let frames = |ms: i64| (i64::from(rate) * ms + 500) / 1_000;
+    let hop = frames(16).max(1);
+    let advance = if reverse { previous.saturating_sub(target) } else { target.saturating_sub(previous) };
+    let fresh = anchored == 0 || advance > frames(64).max(1);
+    let anchor = if fresh { target } else { previous };
+    // An edited edge is auditioned from the admitted side once. Subsequent
+    // expansions append only the newly admitted frames.
+    let endpoint = fresh && anchor == if reverse { lower } else { upper };
+    let backwards = reverse ^ endpoint;
+    let available = if backwards { anchor.saturating_sub(lower) } else { upper.saturating_sub(anchor) };
+    if available <= 0 { return 0; }
+    let block = if fresh { frames(24).max(1) } else { hop };
+    // Leave room for a full terminal taper, except on the inward prime.
+    let length = if !endpoint && available <= block + frames(2) { available } else { block.min(available) };
+    // Both the leading edge and the end must stay within gesture lookahead.
+    let lead_limit = i64::from((hop as i32).wrapping_add(extra));
+    let end_limit = 2 * hop + i64::from(extra);
+    if !fresh && (advance < -lead_limit || advance < length - end_limit) { return 0; }
+    // At most 26 ms, even at i32::MAX Hz. Zero is reserved for a wait.
+    let span = if backwards { -length } else { length };
+    ((span as i32) << 1) | i32::from(fresh)
+}

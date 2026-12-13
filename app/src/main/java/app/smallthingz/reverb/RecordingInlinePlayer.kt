@@ -124,33 +124,17 @@ internal inline fun handleInlinePlaybackError(
 // MediaPlayer seeks are asynchronous. Serialize them so an older completion cannot
 // start playback or expose its stale position to the trim-end monitor.
 internal class InlinePlaybackSeekQueue {
-    var pending: Boolean = false
-        private set
-    var resume: Boolean = false
-    private var queuedPosition: Int? = null
+    internal val transport = LongArray(4)
+    val pending get() = transport[0] and 4L != 0L
+    var resume: Boolean
+        get() = transport[0] and 8L != 0L
+        set(value) { PlaybackWire.step(transport, PlaybackWire.SET_RESUME, resume = value) }
 
-    fun request(position: Int, resumePlayback: Boolean): Int? {
-        resume = resumePlayback
-        if (pending) {
-            queuedPosition = position
-            return null
-        }
-        pending = true
-        return position
-    }
-
-    fun completed(): Int? {
-        val next = queuedPosition
-        queuedPosition = null
-        if (next == null) pending = false
-        return next
-    }
-
-    fun cancel() {
-        pending = false
-        queuedPosition = null
-        resume = false
-    }
+    private fun Long.target(): Int? = if (this == Long.MAX_VALUE) null else toInt()
+    fun request(position: Int, resumePlayback: Boolean): Int? =
+        PlaybackWire.step(transport, PlaybackWire.SEEK, position.toLong(), resumePlayback).target()
+    fun completed(): Int? = PlaybackWire.step(transport, PlaybackWire.COMPLETE).target()
+    fun cancel() { PlaybackWire.step(transport, PlaybackWire.CANCEL) }
 }
 
 internal fun inlineTrimPlaybackStartMillis(

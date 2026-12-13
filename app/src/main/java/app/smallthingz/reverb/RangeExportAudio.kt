@@ -209,18 +209,17 @@ internal fun shuttleUnityTargetSeconds(position: Double, rate: Float, commandNan
 }
 
 internal class ShuttleUnityCursor(private val sampleRate: Int, private val reverse: Boolean) {
-    private val direction = if (reverse) -1 else 1
-    private val hop = (SHUTTLE_SOURCE_HOP_SECONDS * sampleRate).roundToInt().coerceAtLeast(1)
-    private val prime = (SHUTTLE_GRAIN_OUTPUT_SECONDS * sampleRate).roundToInt().coerceAtLeast(1)
-    private val reanchor = (SHUTTLE_MAX_TARGET_ERROR_SECONDS * sampleRate).roundToInt().coerceAtLeast(1)
-    private val taper = (SHUTTLE_UNITY_EDGE_SECONDS * sampleRate).roundToInt()
-    private var nextFrame: Long? = null
-    val nextSeconds: Double? get() = nextFrame?.let { it.toDouble() / sampleRate }
+    private var anchored = false
+    private var nextFrame = 0L
+    val nextSeconds: Double? get() = if (anchored) nextFrame.toDouble() / sampleRate else null
 
-    fun continueAt(sourceSeconds: Double) { nextFrame = (sourceSeconds * sampleRate).roundToLong() }
+    fun continueAt(sourceSeconds: Double) {
+        nextFrame = (sourceSeconds * sampleRate).roundToLong()
+        anchored = true
+    }
 
     fun heldTailStartSeconds(frames: Int): Double? =
-        nextFrame?.let { (it - direction * frames.toLong()).toDouble() / sampleRate }
+        if (anchored) (nextFrame + if (reverse) frames.toLong() else -frames.toLong()).toDouble() / sampleRate else null
 
     fun next(targetSeconds: Double, lowerSeconds: Double, upperSeconds: Double,
              extraLookaheadFrames: Int = 0): ShuttleUnityBlock? {
@@ -228,28 +227,16 @@ internal class ShuttleUnityCursor(private val sampleRate: Int, private val rever
         val upper = lastFullShuttleFrame(upperSeconds, sampleRate)
         if (upper <= lower) return null
         val target = (targetSeconds.coerceIn(lowerSeconds, upperSeconds) * sampleRate).roundToLong().coerceIn(lower, upper)
-        val previous = nextFrame?.coerceIn(lower, upper)
-        val fresh = previous == null || (target - previous) * direction > reanchor
-        val edge = when {
-            !fresh -> checkNotNull(previous)
-            // An edited endpoint can be the target before its first expansion. Prime
-            // once from its admitted side; subsequent expansions append only new frames.
-            !reverse && target == upper -> (upper - prime).coerceAtLeast(lower)
-            reverse && target == lower -> (lower + prime).coerceAtMost(upper)
-            else -> target
-        }
-        // Keep a small amount ahead of the observed gesture. AudioTrack provides the native
-        // backpressure, while this bound covers both an unusual native capacity and a stalled UI.
-        if (!fresh && (edge - target) * direction > hop + extraLookaheadFrames) return null
-        val remaining = if (reverse) edge - lower else upper - edge
-        if (remaining == 0L) return null
-        val blockLength = if (fresh) prime else hop
-        // Give even a final fraction of a block room for the whole terminal taper.
-        val count = if (remaining <= blockLength + taper) remaining else blockLength.toLong()
-        if (!fresh && (edge - target) * direction + count > 2L * hop + extraLookaheadFrames) return null
-        val end = edge + direction * count
-        nextFrame = end
-        return ShuttleUnityBlock(minOf(edge, end), maxOf(edge, end), lower, upper, reverse, fadeIn = fresh)
+        val prior = nextFrame.coerceIn(lower, upper)
+        val step = ShuttlePcmNative.unityStep(sampleRate, reverse, anchored, prior, target, lower, upper, extraLookaheadFrames)
+        if (step == 0) return null
+        val fresh = step and 1 != 0
+        val from = if (fresh) target else prior
+        val to = from + (step shr 1)
+        val block = ShuttleUnityBlock(minOf(from, to), maxOf(from, to), lower, upper, reverse, fadeIn = fresh)
+        nextFrame = if (reverse) block.firstFrame else block.endFrame
+        anchored = true
+        return block
     }
 }
 
@@ -274,7 +261,7 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
         overlapsNext = bytes.isNotEmpty()
     }
 
-    fun append(packet: ByteArray, nowNanos: Long): ByteArray {
+    fun append(packet: ByteArray, nowNanos: Long, recycled: ByteArray? = null): ByteArray {
         val previous = pending
         val previousBytes = if (overlapsNext) {
             ShuttlePcmNative.process(packet, channelCount, pending.size / frameBytes, ShuttlePcmNative.BLEND, pending)
@@ -285,8 +272,11 @@ internal class ShuttleUnityTail(sampleRate: Int, private val channelCount: Int) 
         appendedAt = nowNanos
         val totalBytes = previousBytes + packet.size
         val bodyBytes = (totalBytes - retainedBytes).coerceAtLeast(0)
-        val body = ByteArray(bodyBytes)
-        val tail = ByteArray(totalBytes - bodyBytes)
+        val body = recycled?.takeIf { it.size == bodyBytes && it !== packet && it !== previous }
+            ?: ByteArray(bodyBytes)
+        // Only a retained, unexported tail is ours to overwrite. Never edit a handoff seed.
+        val tailBytes = totalBytes - bodyBytes
+        val tail = if (previousBytes == tailBytes && previous.size == tailBytes) previous else ByteArray(tailBytes)
         // Split the two source spans directly: a joined intermediate duplicates a full
         // packet's allocation and copying on every steady 16 ms unity block.
         val previousBodyBytes = minOf(previousBytes, bodyBytes)
@@ -387,6 +377,19 @@ internal class ShuttleUnityPcm(private val sampleRate: Int, private val channelC
     private val edgeFrames = (SHUTTLE_UNITY_EDGE_SECONDS * sampleRate).roundToInt()
     private var cached: Window? = null
 
+    // Borrow only arrays whose last synchronous track write completed. Dropping this
+    // window on a transport reset or mode switch also releases both staging arrays.
+    private var returnedPacket: ByteArray? = null
+    private var returnedBody: ByteArray? = null
+
+    inline fun writePacket(tail: ShuttleUnityTail, packet: ByteArray, nowNanos: Long, write: (ByteArray) -> Unit) {
+        val body = tail.append(packet, nowNanos, returnedBody)
+        returnedBody = null
+        write(body)
+        returnedPacket = packet
+        returnedBody = body
+    }
+
     fun render(block: ShuttleUnityBlock, taperBoundary: Boolean = true,
                read: (startSeconds: Double, endSeconds: Double) -> ByteArray?): ByteArray {
         val window = cached?.takeIf {
@@ -408,7 +411,10 @@ internal class ShuttleUnityPcm(private val sampleRate: Int, private val channelC
         }
         val first = ((block.firstFrame - window.start) * frameBytes).toInt()
         val last = ((block.endFrame - window.start) * frameBytes).toInt()
-        val output = window.pcm.copyOfRange(first, last)
+        val output = returnedPacket?.takeIf { it.size == last - first && it !== window.pcm }
+            ?: ByteArray(last - first)
+        returnedPacket = null
+        window.pcm.copyInto(output, 0, first, last)
         val mode = (if (block.reverse) ShuttlePcmNative.REVERSE else 0) or
             (if (block.fadeIn) ShuttlePcmNative.FADE_IN else 0) or
             (if (block.reachesBoundary && taperBoundary) ShuttlePcmNative.FADE_OUT else 0)
@@ -1863,8 +1869,9 @@ internal class TimelineAudioPreviewController(
                     }
                     if (block.fadeIn) write(unityTail.finish())
                     val audibleBlock = if (unityTail.needsFadeIn && !block.fadeIn) block.copy(fadeIn = true) else block
+                    val renderer = checkNotNull(unityPcm)
                     val packet = timeShuttleStage(token, { PreviewShuttleStage.RENDER_GRAIN }) {
-                        checkNotNull(unityPcm).render(audibleBlock, taperBoundary = false) { start, end ->
+                        renderer.render(audibleBlock, taperBoundary = false) { start, end ->
                             checkTransportCurrent()
                             timeShuttleStage(token, { PreviewShuttleStage.READ_NORMALIZE }) {
                                 source.readUnityPcm16(start, end, shuttleSampleRate, lower, upper, ::checkTransportCurrent)
@@ -1897,7 +1904,7 @@ internal class TimelineAudioPreviewController(
                             }
                         }
                     }
-                    write(unityTail.append(packet, shuttleNowNanos()))
+                    renderer.writePacket(unityTail, packet, shuttleNowNanos(), ::write)
                     val physicalEnd = if (direction > 0) upper >= source.durationSeconds else lower <= 0.0
                     if (block.reachesBoundary && physicalEnd) write(unityTail.finish())
                     continue

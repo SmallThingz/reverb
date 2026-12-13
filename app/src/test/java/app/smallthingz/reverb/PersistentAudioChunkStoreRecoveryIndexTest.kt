@@ -210,6 +210,43 @@ class PersistentAudioChunkStoreRecoveryIndexTest {
         assertTrue(reports.isEmpty())
     }
 
+    @Test
+    fun olderOrTiedSecondIndexDoesNotHideTheFirstTimeline() {
+        for (difference in listOf(0L, -1L)) withRoot { root ->
+            val parts = seed(root)
+            val first = File(root, BUFFER_INDEX_A_FILE_NAME)
+            val second = File(root, BUFFER_INDEX_B_FILE_NAME)
+            // Any healthy slot serves as the complete first timeline. Form an
+            // older or tied competing index large enough to span several reads.
+            val original = indexes(root).maxByOrNull { it.length() }!!.readBytes()
+            first.writeBytes(original)
+            val generation = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN).getLong(8)
+            val obsolete = ByteBuffer.allocate(24 + 4096 * 48 + 4).order(ByteOrder.LITTLE_ENDIAN)
+            obsolete.put(original, 0, 24)
+            obsolete.putLong(8, generation + difference)
+            obsolete.putInt(16, 5096)
+            obsolete.putInt(20, 4096)
+            for (row in 0 until 4096) {
+                val at = 24 + row * 48
+                original.copyInto(obsolete.array(), at, 24, 72)
+                obsolete.putInt(at, 1000 + row)
+            }
+            obsolete.putInt(obsolete.capacity() - 4, CRC32().run {
+                update(obsolete.array(), 0, obsolete.capacity() - 4)
+                value.toInt()
+            })
+            second.writeBytes(obsolete.array())
+
+            val reports = mutableListOf<String>()
+            open(root, reports::add).use { recovered ->
+                configure(recovered)
+                assertArrayEquals(join(parts), readAll(recovered))
+            }
+            assertEquals(emptyList<String>(), reports)
+            assertTrue(preserved(root).isEmpty())
+        }
+    }
+
     private fun open(root: File, onRecovery: (String) -> Unit = {}) =
         open(root, overwriteOldest = true, onRecovery = onRecovery)
 

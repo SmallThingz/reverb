@@ -68,6 +68,8 @@ internal class NativeActivityContentView(
     private var rendering = false
     private var sourceFocus: NativeSourceFocusPolicy? = null
     private var renderAgain = false
+    private var renderedEnvironment: ReverbViewEnvironment? = null
+    private var branch = -1
     private var windowInsets = WindowInsetsCompat.Builder().build()
     private val backdrop = initialEnvironment.appearance.backdrops.attachPage(this, initialEnvironment.palette) {
         main?.invalidateSettingsTextSurface()
@@ -133,24 +135,41 @@ internal class NativeActivityContentView(
         try {
             do {
                 renderAgain = false
+                val renderingEnvironment = environment
                 renderBranch()
+                renderedEnvironment = renderingEnvironment
             } while (renderAgain && !closed)
         } finally { rendering = false }
     }
 
     private fun renderBranch() {
+        val state = snapshot
+        val facts = (if (state.showingOnboarding) 1 else 0) or (if (state.page != null) 2 else 0) or
+            (if (state.showPermissionDenied) 4 else 0) or (if (state.showRestartAccessInvitation) 8 else 0) or
+            (if (main != null) 16 else 0) or (if (onboarding != null) 32 else 0) or
+            (if (!state.showingOnboarding && onboarding?.isShown == true) 64 else 0) or
+            (if (isAttachedToWindow) 128 else 0) or (if (renderedEnvironment === environment) 256 else 0) or
+            (if (feedback != null) 512 else 0)
+        if (branch ushr 8 != facts) branch = (facts shl 8) or LibraryRouter.route(0x41430000, facts)
+        val route = branch and 3
+        if (route == 3) {
+            // Calibration and draft updates are local. Insets arrive independently through
+            // NativeWindowInsetsBinding; the pager and its children request layout as needed.
+            checkNotNull(onboarding).bind(checkNotNull(state.page))
+            return
+        }
         environment.appearance.backdrops.bindPage(backdrop, environment.palette)
-        if (snapshot.showingOnboarding) {
+        if (route != 0) {
             retireMain()
             retireDenied()
             retireRestartInvitation()
-            val page = snapshot.page
-            if (page == null) {
+            if (route == 1) {
                 retireOnboarding()
                 if (loading == null) loading = ReverbOnboardingScreenLayout.createLoading(context, environment, scope)
                     .also { addView(it, 0) }
                 loading?.let { ReverbOnboardingScreenLayout.bindLoading(it, environment) }
             } else {
+                val page = checkNotNull(state.page)
                 retireLoading()
                 val current = onboarding ?: NativeOnboardingScreenView.create(
                     context, environment, page, activity, owner.actions, owner::finish, scope,
@@ -174,7 +193,7 @@ internal class NativeActivityContentView(
             }
             feedback?.bind(true, environment)
         } else {
-            val enteringFromOnboarding = main == null && onboarding?.isShown == true && isAttachedToWindow
+            val input = NativeMainScreenInput(state.requiredPermissionsGranted, branch and 4 != 0)
             // The old onboarding queue/cursor leases retire before Main opens its scroll queue.
             retireFeedback()
             retireLoading()
@@ -183,7 +202,7 @@ internal class NativeActivityContentView(
             val current = main ?: NativeMainScreenView.create(
                 context = context,
                 environment = environment,
-                input = NativeMainScreenInput(snapshot.requiredPermissionsGranted, snapshot.showPermissionDenied),
+                input = input,
                 lifecycleOwner = activity,
                 dispatcher = activity.onBackPressedDispatcher,
                 parentScope = scope,
@@ -197,7 +216,7 @@ internal class NativeActivityContentView(
                 releaseInputFocus = { findFocus()?.clearFocus() },
             ).also {
                 main = it // Install callback/result destination before source effects may run.
-                if (enteringFromOnboarding) {
+                if (branch and 16 != 0) {
                     enteringMain = it
                     mainEntrance.settle(false)
                     mainEntrance.target(true, entranceFrames.durationScale)
@@ -209,10 +228,12 @@ internal class NativeActivityContentView(
                 addView(it)
                 it.start()
             }
-            current.bind(NativeMainScreenInput(snapshot.requiredPermissionsGranted, snapshot.showPermissionDenied), environment)
+            current.bind(input, environment)
             entranceFrames.request()
             deliverPlaybackRequest()
-            if (snapshot.showPermissionDenied) {
+            // A synchronous publication during mount must not flash an obsolete modal.
+            if (renderAgain || closed) return
+            if (branch and 4 != 0) {
                 retireRestartInvitation()
                 val microphoneAllowed = activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                     android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -226,7 +247,7 @@ internal class NativeActivityContentView(
                 modal.bind(microphoneAllowed, storageAllowed, owner::dismissPermissionDenied, openApplicationSettings)
             } else {
                 retireDenied()
-                if (snapshot.showRestartAccessInvitation) {
+                if (branch and 8 != 0) {
                     val title = context.getString(R.string.onboarding_restart_resume_title)
                     val message = context.getString(R.string.onboarding_restart_resume_body)
                     val dismiss = { owner.respondToRestartInvitation(false) }
@@ -243,7 +264,6 @@ internal class NativeActivityContentView(
             }
         }
         deliverInsets()
-        requestLayout()
     }
 
     private fun safeDrawing() = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() or

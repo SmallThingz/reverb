@@ -27,6 +27,11 @@ internal object ShuttlePcmNative {
         pcm: ByteArray, previous: ByteArray?, channels: Int, edge: Int, mode: Int,
     ): Boolean
 
+    external fun unityStep(
+        sampleRate: Int, reverse: Boolean, anchored: Boolean, previous: Long,
+        target: Long, lower: Long, upper: Long, extraLookaheadFrames: Int,
+    ): Int
+
     external fun candidate(
         window: ByteArray, tail: ByteArray, channels: Int, nominal: Int, first: Int, last: Int,
         grain: Int, outputs: Int, overlap: Int, reverse: Boolean, stride: Int,
