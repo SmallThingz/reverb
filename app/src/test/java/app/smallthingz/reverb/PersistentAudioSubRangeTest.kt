@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InterruptedIOException
 import java.nio.file.Files
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -9,11 +10,48 @@ import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PersistentAudioSubRangeTest {
+    @Test
+    fun wholeChildSharesFrozenSpansButOwnsIndependentPinsAcrossClear() = withRoot { root ->
+        PersistentAudioChunkStore(root, directorySync = {}).use { store ->
+            store.configure(RetentionMode.SIZE, 1_048_576, 8_000, 1, PcmSampleFormat.PCM_16)
+            val pcm = ByteArray(70 * 80) { (it * 31).toByte() }
+            repeat(70) { row ->
+                val stamp = if (row == 69) Long.MAX_VALUE - 1 else row * 100L
+                assertEquals(80, store.appendCapturedAt(pcm, row * 80, 80, stamp))
+                store.sealActiveChunk()
+            }
+            val parent = requireNotNull(store.acquireRange(0.0, Double.MAX_VALUE))
+            val records = parent.segmentsForTest()
+            assertEquals(Long.MAX_VALUE, parent.endedAtMillis)
+            assertEquals(70, records.size)
+            try {
+                // Context admission fails only after multiple tiles of selected spans.
+                Thread.currentThread().interrupt()
+                assertThrows(InterruptedIOException::class.java) {
+                    parent.acquireSubRange(0.006, parent.durationSeconds)
+                }
+            } finally {
+                Thread.interrupted()
+            }
+            assertTrue(records.all { it.record.refCount == 1 })
+            requireNotNull(parent.acquireSubRange(0.0, parent.durationSeconds)).use { child ->
+                assertSame(records, child.segmentsForTest())
+                assertTrue(records.all { it.record.refCount == 2 })
+                parent.close()
+                store.clear()
+                assertTrue(records.all { it.record.refCount == 1 })
+                assertArrayEquals(pcm, readStoreTestPcm16Mono8Khz(child))
+            }
+            assertTrue(records.all { it.record.refCount == 0 })
+        }
+    }
+
     @Test
     fun explicitSealedFixtureUsesCanonicalLeaseClock() = withRoot { root ->
         val rate = 16_000

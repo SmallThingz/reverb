@@ -80,3 +80,18 @@ JNIEXPORT jint JNICALL WRITER(encodeIndex)(JNIEnv *env, jobject self, jbyteArray
     (*env)->ReleasePrimitiveArrayCritical(env, bytes, block, 0);
     return n;
 }
+
+extern int32_t reverb_writer_window(int64_t *, int32_t, int32_t, int32_t, int32_t, double, double, int64_t);
+
+JNIEXPORT jboolean JNICALL WRITER(window)(JNIEnv *env, jobject self, jlongArray data, jint rows,
+        jint mode, jint clock, jdouble start, jdouble end, jlong end_cap) {
+    (void)self;
+    if (!data) return JNI_FALSE;
+    jsize size = (*env)->GetArrayLength(env, data);
+    if (size > 6 + 32 * 6) return JNI_FALSE;
+    void *tile = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
+    if (!tile) return JNI_FALSE;
+    int ok = reverb_writer_window(tile, size, rows, mode, clock, start, end, end_cap);
+    (*env)->ReleasePrimitiveArrayCritical(env, data, tile, 0);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}

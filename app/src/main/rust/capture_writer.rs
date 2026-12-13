@@ -374,3 +374,163 @@ pub unsafe extern "C" fn reverb_writer_encode(
     let block = unsafe { core::slice::from_raw_parts_mut(bytes, size as usize) };
     encode_index(block, first, count, generation, next).unwrap_or(-1)
 }
+
+// One clock for live windows and nested leases. Uniform sample rates use
+// exact integer frame prefixes; a mixed catalog retains each local clock.
+fn seconds(bits: i64) -> f64 {
+    f64::from_bits(bits as u64)
+}
+
+fn bits(seconds: f64) -> i64 {
+    seconds.to_bits() as i64
+}
+
+// All source offsets are nonnegative. Truncation is floor here.
+fn round_end(value: f64) -> i64 {
+    let whole = value as i64;
+    whole.saturating_add(((whole as f64) < value) as i64)
+}
+
+fn timestamp(base: i64, frame: i64, rate: i64) -> i64 {
+    base.saturating_add(frame.wrapping_mul(1000) / rate)
+}
+
+// For a whole canonical timeline the only moving state is the exact frame
+// prefix. The two-word packet becomes (starting frame, end seconds).
+fn snapshot_timeline(state: &mut [i64], rows: &mut [i64], rate: i64) {
+    let mut last = None;
+    for pair in rows.chunks_exact_mut(2) {
+        let (frames, created) = (pair[0], pair[1]);
+        if frames <= 0 {
+            pair[0] = -1;
+            continue;
+        }
+        if state[0] == 0 {
+            state[4] = created;
+        }
+        pair[0] = state[0];
+        state[0] = state[0].wrapping_add(frames);
+        pair[1] = bits(state[0] as f64 / rate as f64);
+        last = Some((created, frames));
+    }
+    if let Some((created, frames)) = last {
+        state[5] = timestamp(created, frames, rate);
+    }
+}
+
+/// The tile carries input and selected prefixes across calls, never a pointer
+/// or file reference. Before/after rows remain available as filter context.
+/// Safety: JNI lends one exclusively borrowed, aligned LongArray of 'size' elements.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_writer_window(
+    data: *mut i64,
+    size: i32,
+    rows: i32,
+    mode: i32,
+    clock: i32,
+    start: f64,
+    end: f64,
+    end_cap: i64,
+) -> i32 {
+    let stride = match mode {
+        0 | 1 => 6,
+        2 if clock > 0 => 2,
+        _ => return 0,
+    };
+    if !(1..=192 / stride).contains(&rows)
+        || size < 6 + rows * stride
+        || data.is_null()
+        || !data.is_aligned()
+        || !start.is_finite()
+        || !end.is_finite()
+        || start < 0.0
+        || end <= start
+        || clock < 0
+    {
+        return 0;
+    }
+    let tile = unsafe { core::slice::from_raw_parts_mut(data, 6 + (rows * stride) as usize) };
+    // Header: source frames/seconds, selected frames/seconds, endpoint timestamps.
+    let (state, rows) = tile.split_at_mut(6);
+    if mode == 2 {
+        snapshot_timeline(state, rows, i64::from(clock));
+        return 1;
+    }
+    let mut last_endpoint = None;
+    let requested_start = (start * clock as f64) as i64;
+    let requested_end = if end_cap >= 0 {
+        end_cap
+    } else {
+        round_end(end * clock as f64)
+    };
+    for row in rows.chunks_exact_mut(6) {
+        // Input: frame count, rate, absolute first frame, chunk time, optional parent clock.
+        let (frames, rate, origin, created) = (row[0], row[1], row[2], row[3]);
+        row[1] = 0;
+        if frames <= 0 || rate <= 0 {
+            continue;
+        }
+        let (first, last) = if clock > 0 {
+            let prefix = if mode == 1 { row[4] } else { state[0] };
+            state[0] = prefix.wrapping_add(frames);
+            if requested_end <= prefix {
+                row[1] = -2;
+                continue;
+            }
+            if requested_start >= state[0] {
+                row[1] = -1;
+                continue;
+            }
+            (
+                requested_start.saturating_sub(prefix),
+                requested_end.saturating_sub(prefix),
+            )
+        } else {
+            let (left, right) = if mode == 1 {
+                (seconds(row[4]), seconds(row[5]))
+            } else {
+                let left = seconds(state[1]);
+                (left, left + frames as f64 / rate as f64)
+            };
+            state[1] = bits(right);
+            if end <= left {
+                row[1] = -2;
+                continue;
+            }
+            if start >= right {
+                row[1] = -1;
+                continue;
+            }
+            (
+                ((start.max(left) - left) * rate as f64) as i64,
+                round_end((end.min(right) - left) * rate as f64),
+            )
+        };
+        let first = first.clamp(0, frames);
+        let count = last.clamp(first, frames) - first;
+        if count == 0 {
+            continue;
+        }
+        let absolute = origin.wrapping_add(first);
+        if state[3] == 0 {
+            state[4] = timestamp(created, absolute, rate);
+        }
+        last_endpoint = Some((created, absolute.wrapping_add(count), rate));
+        // Output: payload bounds and selected timeline.
+        row[0] = absolute;
+        row[1] = count;
+        row[2] = state[3];
+        row[4] = if clock > 0 { state[2] } else { -1 };
+        state[3] = bits(if clock > 0 {
+            state[2] = state[2].wrapping_add(count);
+            state[2] as f64 / clock as f64
+        } else {
+            seconds(state[3]) + count as f64 / rate as f64
+        });
+        row[3] = state[3];
+    }
+    if let Some((created, frame, rate)) = last_endpoint {
+        state[5] = timestamp(created, frame, rate);
+    }
+    1
+}

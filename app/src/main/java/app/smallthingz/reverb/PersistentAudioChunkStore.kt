@@ -31,8 +31,6 @@ import java.util.ArrayDeque
 import java.util.Base64
 import java.util.UUID
 import java.util.zip.CRC32
-import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.roundToLong
 
 /** Sequential chunk IDs share one occupancy word. Sparse recovered IDs allocate only occupied words. */
@@ -764,92 +762,151 @@ internal class PersistentAudioChunkStore internal constructor(
         val start = startOffsetSeconds.coerceIn(0.0, totalDuration)
         val end = endOffsetSeconds.coerceIn(start, totalDuration)
         if (end <= start) return null
-        val requestedStartFrame = floor(start * frameRate).toLong()
-        val requestedEndFrame = if (end == totalDuration) timelineFrames else ceil(end * frameRate).toLong()
+        if (frameRate > 0 && start == 0.0 && end == totalDuration) {
+            return snapshotTimelineLocked(frameRate, totalDuration)
+        }
+        return selectWindowLocked(start, end, frameRate, if (end == totalDuration) timelineFrames else -1L)
+    }
+
+    // One bounded scratch area under the store monitor. It carries no PCM or
+    // references to records and is not needed by background-only recording.
+    private var windowTile: LongArray? = null
+
+    private fun beginWindow(): LongArray {
+        val tile = windowTile ?: LongArray(WINDOW_STATE + WINDOW_ROWS * WINDOW_STRIDE).also { windowTile = it }
+        tile.fill(0L, 0, WINDOW_STATE)
+        return tile
+    }
+
+    // Whole, single-rate catalogs require only (frames, timestamp) per input
+    // row. This packs three times the rows without increasing the scratch.
+    private fun snapshotTimelineLocked(rate: Int, duration: Double): RangeLease? {
+        val tile = beginWindow()
+        val segments = ArrayList<Segment>(chunks.size)
+        val input = chunks.iterator()
+        val output = chunks.iterator()
+        var left = 0.0
+        var remaining = chunks.size
+        while (remaining > 0) {
+            val rows = minOf(remaining, (tile.size - WINDOW_STATE) / 2)
+            for (i in 0 until rows) {
+                val record = input.next()
+                val p = WINDOW_STATE + 2 * i
+                tile[p] = if (record.sampleRate > 0) record.sampleFrames else 0L
+                tile[p + 1] = record.createdAtMillis
+            }
+            if (!CaptureWriter.window(tile, rows, WINDOW_FULL, rate, 0.0, duration, -1L)) {
+                throw IOException("Unable to snapshot retained audio")
+            }
+            for (i in 0 until rows) {
+                val record = output.next()
+                val p = WINDOW_STATE + 2 * i
+                if (tile[p] < 0L) continue
+                val right = Double.fromBits(tile[p + 1])
+                segments += Segment(
+                    record, 0L, record.sampleFrames, record.payloadOffsetBytes, record.payloadBytes,
+                    record.payloadChecksum, left, right, timelineStartFrame = tile[p],
+                )
+                left = right
+            }
+            remaining -= rows
+        }
+        if (segments.isEmpty()) return null
+        val none = emptyList<Segment>().iterator()
+        return acquireRangeLeaseLocked(segments, tile[4], tile[5], left, none, none)
+    }
+
+    private fun selectWindowLocked(
+        start: Double, end: Double, rate: Int, endCap: Long,
+        parent: List<Segment>? = null, from: Int = 0,
+        leading: List<Segment> = emptyList(), trailing: List<Segment> = emptyList(),
+    ): RangeLease? {
+        val tile = beginWindow()
+        val mode = if (parent == null) WINDOW_LIVE else WINDOW_NESTED
+        val size = parent?.size ?: chunks.size
         val segments = ArrayList<Segment>()
-        var cursor = 0.0
-        var cursorFrames = 0L
-        var startedAtMillis = 0L
-        var endedAtMillis = 0L
-        var leaseDuration = 0.0
-        var leaseFrames = 0L
-        val preceding = ArrayDeque<ChunkRecord>()
-        val following = ArrayList<ChunkRecord>()
+        val preceding = if (parent == null) ArrayDeque<ChunkRecord>() else null
+        val following = if (parent == null) ArrayList<ChunkRecord>() else null
         var precedingFrames = 0L
         var followingFrames = 0L
+        var firstIndex = -1
+        var lastIndex = -1
 
-        for (record in chunks) {
-            if (record.sampleFrames <= 0L || record.sampleRate <= 0) continue
-            val chunkDuration = record.sampleFrames.toDouble() / record.sampleRate.toDouble()
-            val chunkStartFrame = cursorFrames
-            val chunkStart = if (frameRate > 0) cursorFrames.toDouble() / frameRate else cursor
-            if (frameRate > 0) cursorFrames += record.sampleFrames
-            val chunkEnd = if (frameRate > 0) cursorFrames.toDouble() / frameRate else cursor + chunkDuration
-            cursor = chunkEnd
-            if (if (frameRate > 0) requestedEndFrame <= chunkStartFrame else end <= chunkStart) {
-                following += record
-                followingFrames += record.sampleFrames
-                if (followingFrames >= PCM_MAX_FILTER_RADIUS.toLong()) break
-                continue
-            }
-            if (if (frameRate > 0) requestedStartFrame >= cursorFrames else start >= chunkEnd) {
-                preceding.addLast(record)
-                precedingFrames += record.sampleFrames
-                while (precedingFrames - preceding.peekFirst().sampleFrames >= PCM_MAX_FILTER_RADIUS.toLong()) {
-                    precedingFrames -= preceding.removeFirst().sampleFrames
+        // Parallel cursors over the same locked deque keep references out of
+        // JNI. Frozen leases instead start at their binary-searched row.
+        val input = if (parent == null) chunks.iterator() else null
+        val output = if (parent == null) chunks.iterator() else null
+        var base = from
+        batches@ while (base < size) {
+            val rows = minOf(WINDOW_ROWS, size - base)
+            for (i in 0 until rows) {
+                val source = parent?.get(base + i)
+                val record = source?.record ?: input!!.next()
+                val p = WINDOW_STATE + i * WINDOW_STRIDE
+                tile[p] = source?.frameCount ?: record.sampleFrames
+                tile[p + 1] = record.sampleRate.toLong()
+                tile[p + 2] = source?.startFrame ?: 0L
+                tile[p + 3] = record.createdAtMillis
+                if (source != null) {
+                    tile[p + 4] = if (rate > 0) source.timelineStartFrame else source.timelineStartSeconds.toRawBits()
+                    tile[p + 5] = source.timelineEndSeconds.toRawBits()
                 }
-                continue
             }
-
-            val overlapStart = maxOf(start, chunkStart)
-            val overlapEnd = minOf(end, chunkEnd)
-            val localStartSeconds = overlapStart - chunkStart
-            val localEndSeconds = overlapEnd - chunkStart
-            val startFrame = (if (frameRate > 0) requestedStartFrame - chunkStartFrame
-                else floor(localStartSeconds * record.sampleRate).toLong())
-                .coerceIn(0L, record.sampleFrames)
-            val endFrame = (if (frameRate > 0) requestedEndFrame - chunkStartFrame
-                else ceil(localEndSeconds * record.sampleRate).toLong())
-                .coerceIn(startFrame, record.sampleFrames)
-            val frameCount = endFrame - startFrame
-            if (frameCount <= 0L) continue
-
-            acquireRecordLocked(record)
-            val selectedSegmentDuration = frameCount.toDouble() / record.sampleRate.toDouble()
-            segments += Segment(
-                record = record,
-                startFrame = startFrame,
-                frameCount = frameCount,
-                payloadOffsetBytes = record.payloadOffsetBytes,
-                payloadBytesAtAcquire = record.payloadBytes,
-                payloadChecksumAtAcquire = record.payloadChecksum,
-                timelineStartSeconds = leaseDuration,
-                timelineEndSeconds = if (frameRate > 0) (leaseFrames + frameCount).toDouble() / frameRate
-                    else leaseDuration + selectedSegmentDuration,
-                timelineStartFrame = if (frameRate > 0) leaseFrames else -1L,
-            )
-            if (segments.size == 1) {
-                startedAtMillis = safeAdd(
-                    record.createdAtMillis, startFrame * 1000L / record.sampleRate.coerceAtLeast(1),
+            if (!CaptureWriter.window(tile, rows, mode, rate, start, end, endCap)) {
+                throw IOException("Unable to select retained audio window")
+            }
+            for (i in 0 until rows) {
+                val source = parent?.get(base + i)
+                val record = source?.record ?: output!!.next()
+                val p = WINDOW_STATE + i * WINDOW_STRIDE
+                val frames = tile[p + 1]
+                when (frames) {
+                    0L -> continue
+                    WINDOW_AFTER -> {
+                        if (following == null) break@batches
+                        following += record
+                        followingFrames += record.sampleFrames
+                        if (followingFrames >= PCM_MAX_FILTER_RADIUS) break@batches
+                        continue
+                    }
+                    WINDOW_BEFORE -> {
+                        if (preceding == null) continue
+                        preceding.addLast(record)
+                        precedingFrames += record.sampleFrames
+                        while (precedingFrames - preceding.first.sampleFrames >= PCM_MAX_FILTER_RADIUS) {
+                            precedingFrames -= preceding.removeFirst().sampleFrames
+                        }
+                        continue
+                    }
+                }
+                if (segments.isEmpty()) firstIndex = base + i
+                lastIndex = base + i
+                segments += Segment(
+                    record, tile[p], frames,
+                    source?.payloadOffsetBytes ?: record.payloadOffsetBytes,
+                    source?.payloadBytesAtAcquire ?: record.payloadBytes,
+                    source?.payloadChecksumAtAcquire ?: record.payloadChecksum,
+                    Double.fromBits(tile[p + 2]), Double.fromBits(tile[p + 3]),
+                    timelineStartFrame = tile[p + 4],
+                    continuesPreviousChunkAtAcquire = source?.continuesPreviousChunkAtAcquire ?: record.continuesPreviousChunk,
                 )
             }
-            endedAtMillis = safeAdd(
-                record.createdAtMillis, endFrame * 1000L / record.sampleRate.coerceAtLeast(1),
-            )
-            if (frameRate > 0) leaseFrames += frameCount
-            leaseDuration = if (frameRate > 0) leaseFrames.toDouble() / frameRate
-                else leaseDuration + selectedSegmentDuration
+            base += rows
         }
-
         if (segments.isEmpty()) return null
-        return acquireRangeLeaseLocked(
-            segments = segments,
-            startedAtMillis = startedAtMillis,
-            endedAtMillis = endedAtMillis,
-            durationSeconds = leaseDuration,
-            leadingCandidates = preceding.descendingIterator().asSequence().map(::snapshotFullSegment).iterator(),
-            trailingCandidates = following.asSequence().map(::snapshotFullSegment).iterator(),
-        )
+        val before = if (parent == null) {
+            preceding!!.descendingIterator().asSequence().map(::snapshotFullSegment).iterator()
+        } else sequence {
+            for (i in firstIndex - 1 downTo 0) yield(parent[i])
+            for (i in leading.lastIndex downTo 0) yield(leading[i])
+        }.iterator()
+        val after = if (parent == null) {
+            following!!.asSequence().map(::snapshotFullSegment).iterator()
+        } else sequence {
+            for (i in lastIndex + 1..parent.lastIndex) yield(parent[i])
+            yieldAll(trailing)
+        }.iterator()
+        return acquireRangeLeaseLocked(segments, tile[4], tile[5], segments.last().timelineEndSeconds, before, after)
     }
 
     private fun snapshotFullSegment(record: ChunkRecord) = Segment(
@@ -863,21 +920,28 @@ internal class PersistentAudioChunkStore internal constructor(
     ): RangeLease {
         var leading: List<Segment> = emptyList()
         var trailing: List<Segment> = emptyList()
+        // Selection and context construction share the same monitor. Publish
+        // no refcounts until every native tile and Segment allocation succeeded.
+        var acquired = 0
         try {
+            for (segment in segments) {
+                acquireRecordLocked(segment.record)
+                acquired++
+            }
             leading = acquireOuterContextLocked(segments.first(), true, leadingCandidates)
             trailing = acquireOuterContextLocked(segments.last(), false, trailingCandidates)
             return RangeLease(this, segments, startedAtMillis, endedAtMillis, durationSeconds, leading, trailing)
         } catch (failure: Throwable) {
-            releaseFailedAcquisitionLocked(segments, failure)
+            releaseFailedAcquisitionLocked(segments, failure, acquired)
             releaseFailedAcquisitionLocked(leading, failure)
             releaseFailedAcquisitionLocked(trailing, failure)
             throw failure
         }
     }
 
-    private fun releaseFailedAcquisitionLocked(segments: List<Segment>, failure: Throwable) {
-        for (segment in segments) {
-            try { releaseRecordLocked(segment.record) }
+    private fun releaseFailedAcquisitionLocked(segments: List<Segment>, failure: Throwable, count: Int = segments.size) {
+        for (i in 0 until count) {
+            try { releaseRecordLocked(segments[i].record) }
             catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         }
     }
@@ -1251,78 +1315,21 @@ internal class PersistentAudioChunkStore internal constructor(
             if (end <= start || segments.isEmpty()) return null
 
             synchronized(store) {
-                val selected = ArrayList<Segment>()
-                var selectedStartedAtMillis = 0L
-                var selectedEndedAtMillis = 0L
-                var selectedDuration = 0.0
-                var selectedFrames = 0L
-                val frameRate = if (segments.first().timelineStartFrame >= 0L) segments.first().record.sampleRate else 0
-                val requestedStartFrame = floor(start * frameRate).toLong()
-                val requestedEndFrame = if (end == durationSeconds && frameRate > 0)
-                    segments.last().timelineStartFrame + segments.last().frameCount
-                    else ceil(end * frameRate).toLong()
-                var firstSelectedIndex = -1
-                var lastSelectedIndex = -1
-                // On a frame clock, lookup and rounding share the same integer axis.
-                for (index in segmentIndexAt(start, if (frameRate > 0) requestedStartFrame else null)..segments.lastIndex) {
-                    val segment = segments[index]
-                    val rate = segment.record.sampleRate
-                    if (rate <= 0 || segment.frameCount <= 0L) continue
-                    val segmentStart = segment.timelineStartSeconds
-                    val segmentEnd = segment.timelineEndSeconds
-                    val prefix = segment.timelineStartFrame
-                    if (if (prefix >= 0L) requestedEndFrame <= prefix else end <= segmentStart) break
-                    if (if (prefix >= 0L) requestedStartFrame >= prefix + segment.frameCount else start >= segmentEnd) continue
-
-                    val localStart = maxOf(start, segmentStart) - segmentStart
-                    val localEnd = minOf(end, segmentEnd) - segmentStart
-                    val firstFrame = (if (prefix >= 0L) requestedStartFrame - prefix else floor(localStart * rate).toLong())
-                        .coerceIn(0L, segment.frameCount)
-                    val lastFrame = (if (prefix >= 0L) requestedEndFrame - prefix else ceil(localEnd * rate).toLong())
-                        .coerceIn(firstFrame, segment.frameCount)
-                    val childFrames = lastFrame - firstFrame
-                    if (childFrames <= 0L) continue
-
-                    acquireRecordLocked(segment.record)
-                    if (firstSelectedIndex < 0) firstSelectedIndex = index
-                    lastSelectedIndex = index
-                    val absoluteStartFrame = segment.startFrame + firstFrame
-                    val childDuration = childFrames.toDouble() / rate.toDouble()
-                    selected += segment.copy(
-                        startFrame = absoluteStartFrame,
-                        frameCount = childFrames,
-                        timelineStartSeconds = selectedDuration,
-                        timelineEndSeconds = if (frameRate > 0) (selectedFrames + childFrames).toDouble() / frameRate
-                            else selectedDuration + childDuration,
-                        timelineStartFrame = if (frameRate > 0) selectedFrames else -1L,
+                val first = segments.first()
+                val rate = if (first.timelineStartFrame >= 0L) first.record.sampleRate else 0
+                // Identity on a canonical frame clock needs no new selection.
+                // Only the immutable snapshots are shared, never the pins or close state.
+                if (rate > 0 && start == 0.0 && end == durationSeconds) {
+                    return acquireRangeLeaseLocked(
+                        segments, startedAtMillis, endedAtMillis, durationSeconds,
+                        leadingContext.asReversed().iterator(), trailingContext.iterator(),
                     )
-                    if (selected.size == 1) {
-                        selectedStartedAtMillis = safeAdd(
-                            segment.record.createdAtMillis, absoluteStartFrame * 1000L / rate,
-                        )
-                    }
-                    selectedEndedAtMillis = safeAdd(
-                        segment.record.createdAtMillis, (absoluteStartFrame + childFrames) * 1000L / rate,
-                    )
-                    if (frameRate > 0) selectedFrames += childFrames
-                    selectedDuration = if (frameRate > 0) selectedFrames.toDouble() / frameRate
-                        else selectedDuration + childDuration
                 }
-                if (selected.isEmpty()) return null
-                return acquireRangeLeaseLocked(
-                    segments = selected,
-                    startedAtMillis = selectedStartedAtMillis,
-                    endedAtMillis = selectedEndedAtMillis,
-                    durationSeconds = selectedDuration,
-                    leadingCandidates = sequence {
-                        for (index in firstSelectedIndex - 1 downTo 0) yield(segments[index])
-                        for (index in leadingContext.lastIndex downTo 0) yield(leadingContext[index])
-                    }.iterator(),
-                    trailingCandidates = sequence {
-                        for (index in lastSelectedIndex + 1..segments.lastIndex) yield(segments[index])
-                        yieldAll(trailingContext)
-                    }.iterator(),
-                )
+                val endCap = if (end == durationSeconds && rate > 0) {
+                    segments.last().timelineStartFrame + segments.last().frameCount
+                } else -1L
+                val from = segmentIndexAt(start, if (rate > 0) (start * rate).toLong() else null)
+                return selectWindowLocked(start, end, rate, endCap, segments, from, leadingContext, trailingContext)
             }
         }
 
@@ -4194,6 +4201,14 @@ internal class PersistentAudioChunkStore internal constructor(
     )
 
     companion object {
+        private const val WINDOW_LIVE = 0
+        private const val WINDOW_NESTED = 1
+        private const val WINDOW_FULL = 2
+        private const val WINDOW_STATE = 6
+        private const val WINDOW_ROWS = 32
+        private const val WINDOW_STRIDE = 6
+        private const val WINDOW_BEFORE = -1L
+        private const val WINDOW_AFTER = -2L
         private const val RECOVERY_RETIREMENT_BATCH = 64
         private const val MAX_CACHED_CHUNK_HEADERS = 32_768
         private val chunkHeaderCache = LinkedHashMap<String, CachedChunkHeader>(256, 0.75f, true)
