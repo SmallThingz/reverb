@@ -327,7 +327,6 @@ open class ReverbService : Service() {
         val continuityGeneration: Long,
         val releaseGeneration: Long,
         val commandGeneration: Long,
-        val queued: Boolean = false,
     )
 
     private val listeningCommandGeneration = AtomicLong()
@@ -938,10 +937,11 @@ open class ReverbService : Service() {
         return synchronized(captureIngressLock) {
             val published = captureIngress ?: return@synchronized null
             val input = captureIo.currentInput() ?: return@synchronized null
-            if (!published.mayStart || published.destination != bufferSlot || published.input !== input.record ||
-                published.release != input.releaseGeneration || published.continuity != input.continuityGeneration
+            val owner = published.owner
+            if (!published.mayStart || published.destination != bufferSlot || owner.input !== input.record ||
+                owner.releaseGeneration != input.releaseGeneration || owner.continuityGeneration != input.continuityGeneration
             ) return@synchronized null
-            CaptureStopTarget(CaptureIoCoordinator.StopFence(input, onlyIfReading = earlierTap), published.command)
+            CaptureStopTarget(CaptureIoCoordinator.StopFence(input, onlyIfReading = earlierTap), owner.commandGeneration)
         }
     }
 
@@ -1435,7 +1435,7 @@ open class ReverbService : Service() {
             if (serviceDestroying && drainOwner == null) return@synchronized false
             if (!durableCaptureIntentAuthorityValid) return@synchronized false
             // Completed PCM owns its data, but cannot replace a newer user's durable command.
-            if (drainOwner?.queued == true &&
+            if (drainOwner != null &&
                 drainOwner.commandGeneration != listeningCommandGeneration.get()) return@synchronized false
             val resolved = resolveTargetLocked() ?: return@synchronized false
             if (serviceDestroying && !(drainOwner != null &&
@@ -1444,12 +1444,11 @@ open class ReverbService : Service() {
                     acceptedCaptureDrainIsCurrent(
                         readContinuity = drainOwner.continuityGeneration,
                         currentContinuity = captureContinuityGeneration.get(),
-                        readCommand = if (drainOwner.queued) listeningCommandGeneration.get() else drainOwner.commandGeneration,
+                        readCommand = drainOwner.commandGeneration,
                         currentCommand = listeningCommandGeneration.get(),
                         readRelease = drainOwner.releaseGeneration,
                         currentRelease = audioRecordReleaseGeneration.get(),
-                        inputStillOwned = audioRecord === drainOwner.input &&
-                            (drainOwner.queued || audioRecordGeneration == drainOwner.commandGeneration),
+                        inputStillOwned = audioRecord === drainOwner.input,
                         recorderListening = state == STATE_LISTENING,
                         listeningIntentEnabled = durableListeningIntentEnabled,
                     )
@@ -2143,9 +2142,11 @@ open class ReverbService : Service() {
     )
     @Volatile private var capturePolicyOwner: CapturePolicyOwner? = null
 
+    private fun recorderIngress() = CapturePolicy.ingress(serviceDestroying, state == STATE_LISTENING,
+        durableCaptureIntentAuthorityValid, durableListeningIntentEnabled, persistenceFailureBlocked)
+
     private fun capturePolicyOwnerIsCurrent(owner: CaptureInputOperationOwner): Boolean =
-        !serviceDestroying && state == STATE_LISTENING && durableCaptureIntentAuthorityValid &&
-            durableListeningIntentEnabled && !persistenceFailureBlocked &&
+        recorderIngress() == CapturePolicy.LIVE &&
             captureInputOwnerMatches(owner) && captureContinuityGeneration.get() == owner.continuityGeneration
 
     private fun registerCapturePolicyObservation(record: CaptureAudioInput) {
@@ -2304,7 +2305,7 @@ open class ReverbService : Service() {
                     Log.w(TAG, "Unable to foreground rejected Quick Save", error)
                     // The rejected action owns no work. Existing exports and recovery still
                     // protect and settle their own lifetimes.
-                    refreshForegroundAfterExport()
+                    refreshForegroundAfterWork(exportEnded = true)
                 }
             }
             notifyReceiverFailure(receiver, message)
@@ -2562,7 +2563,7 @@ open class ReverbService : Service() {
                 true
             }
         }
-        if (removed) refreshForegroundAfterExport()
+        if (removed) refreshForegroundAfterWork(exportEnded = true)
     }
 
     private fun failDurableSaveOwner(owner: DurableSaveOwner, error: Exception) {
@@ -2690,7 +2691,7 @@ open class ReverbService : Service() {
         val generation = durableWorkGeneration.get()
         fun finishRecovery() {
             synchronized(exportStateLock) { durableRecoveryQueued = false }
-            refreshForegroundAfterExport()
+            refreshForegroundAfterWork(exportEnded = true)
         }
         try {
             durableSaveAdmissionExecutor.execute {
@@ -3095,48 +3096,27 @@ open class ReverbService : Service() {
         }
     }
 
-    private fun refreshForegroundAfterExport() {
+    private fun refreshForegroundAfterWork(exportEnded: Boolean) {
         mainHandler.post {
-            if (serviceDestroying || hasActiveExport()) return@post
-            if (foregroundServiceTimedOut) {
-                stopForegroundTracked()
-                return@post
-            }
-            if (state == STATE_LISTENING && durableListeningIntentEnabled && !foregroundStartBlocked) {
-                try {
-                    promoteForeground(
-                        foregroundServiceTypesForWork(listening = true, exporting = false),
-                        exporting = false,
-                    )
-                } catch (error: RuntimeException) {
-                    Log.e(TAG, "Unable to restore microphone foreground state after export", error)
+            if (serviceDestroying) return@post
+            val stillActive = if (exportEnded) hasActiveExport() else hasActiveBufferClear()
+            if (stillActive) return@post
+            when (CapturePolicy.restoreForeground(exportEnded, foregroundServiceTimedOut,
+                state == STATE_LISTENING, durableListeningIntentEnabled, foregroundStartBlocked)) {
+                CapturePolicy.DROP_FOREGROUND -> stopForegroundTracked()
+                CapturePolicy.RESTORE_MIC -> {
+                    val exporting = !exportEnded && hasActiveExport()
+                    try {
+                        promoteForeground(foregroundServiceTypesForWork(listening = true, exporting = exporting),
+                            exporting = exporting)
+                    } catch (error: RuntimeException) {
+                        val work = if (exportEnded) "export" else "buffer Clear"
+                        Log.e(TAG, "Unable to restore microphone foreground state after $work", error)
+                    }
                 }
-                return@post
+                // Overlapping work retains its own started/foreground lifetime.
+                else -> requestServiceStopWhenExportIdle()
             }
-            // Re-converge through the shared arbiter so overlapping Clear, Settings,
-            // or retention work keeps its own started/foreground lifetime.
-            requestServiceStopWhenExportIdle()
-        }
-    }
-
-    private fun refreshForegroundAfterBufferClear() {
-        mainHandler.post {
-            if (serviceDestroying || hasActiveBufferClear()) return@post
-            if (state == STATE_LISTENING && durableListeningIntentEnabled && !foregroundStartBlocked) {
-                val exporting = hasActiveExport()
-                try {
-                    promoteForeground(
-                        foregroundServiceTypesForWork(listening = true, exporting = exporting),
-                        exporting = exporting,
-                    )
-                } catch (error: RuntimeException) {
-                    Log.e(TAG, "Unable to restore microphone foreground state after buffer Clear", error)
-                }
-                return@post
-            }
-            // Re-converge through the shared arbiter so overlapping Export, Settings,
-            // or retention work keeps its own started/foreground lifetime.
-            requestServiceStopWhenExportIdle()
         }
     }
 
@@ -3181,7 +3161,7 @@ open class ReverbService : Service() {
             }
             true
         }
-        if (clearedImmediately) refreshForegroundAfterExport()
+        if (clearedImmediately) refreshForegroundAfterWork(exportEnded = true)
         if (cancelled && receiverToNotify != null) {
             finishExportCancellation(tokenToNotify ?: return cancelled, receiverToNotify)
         }
@@ -3271,7 +3251,7 @@ open class ReverbService : Service() {
         val cleared = synchronized(exportStateLock) {
             clearExportStateLocked(token)
         }
-        if (cleared) refreshForegroundAfterExport()
+        if (cleared) refreshForegroundAfterWork(exportEnded = true)
     }
 
     private fun clearExportStateLocked(token: ExportCancellationToken): Boolean {
@@ -3781,17 +3761,18 @@ open class ReverbService : Service() {
         if (state == STATE_LISTENING && !hasWritableCaptureTarget()) {
             // Old completed data cannot turn a newer explicit Start into an automatic Stop.
             pauseListeningForNoWritableBufferOnAudioThread(
-                if (drainOwner?.queued == true) drainOwner.commandGeneration else listeningCommandGeneration.get())
+                drainOwner?.commandGeneration ?: listeningCommandGeneration.get())
         }
     }
 
     private fun queuedOverflowMayDrainWithoutHandoff(owner: AcceptedCaptureReadOwner?): Boolean =
         synchronized(listeningIntentLock) {
-            owner?.queued == true && durableCaptureIntentAuthorityValid &&
-                captureIo.currentInput()?.record === owner.input &&
-                captureGateOutputMayCommit(owner.continuityGeneration, persistenceInterruptedCaptureEpoch) &&
-                (owner.commandGeneration != listeningCommandGeneration.get() ||
-                    owner.releaseGeneration != audioRecordReleaseGeneration.get() || !durableListeningIntentEnabled)
+            owner != null && CapturePolicy.drainOverflow(
+                durableCaptureIntentAuthorityValid, captureIo.currentInput()?.record === owner.input,
+                owner.continuityGeneration, persistenceInterruptedCaptureEpoch,
+                owner.commandGeneration, listeningCommandGeneration.get(),
+                owner.releaseGeneration, audioRecordReleaseGeneration.get(), durableListeningIntentEnabled,
+            )
         }
 
     private fun appendToCaptureSink(
@@ -3949,9 +3930,8 @@ open class ReverbService : Service() {
 
     private fun requestDurabilitySyncIfDue(nowNanos: Long = System.nanoTime()) {
         check(audioHandler.looper == Looper.myLooper())
-        if (serviceDestroying || state != STATE_LISTENING || audioRecord == null) return
-        val previous = lastDurabilitySyncRequestNanos
-        if (previous != 0L && nowNanos - previous < ACTIVE_PAYLOAD_SYNC_INTERVAL_NANOS) return
+        if (!CapturePolicy.syncDue(serviceDestroying, state == STATE_LISTENING, audioRecord != null,
+                lastDurabilitySyncRequestNanos, nowNanos)) return
         if (!durabilitySyncInFlight.compareAndSet(false, true)) return
         lastDurabilitySyncRequestNanos = nowNanos
         try {
@@ -4056,21 +4036,24 @@ open class ReverbService : Service() {
     private var preparedCaptureStorage: CaptureIoCoordinator.Storage? = null
     private val captureCommandAdmissionFailed = AtomicBoolean()
     private val captureIngressLock = Any()
-    private data class CaptureIngressSnapshot(
-        val input: CaptureAudioInput, val release: Long, val continuity: Long, val command: Long,
-        val destination: BufferSlot, val sampleRate: Int, val channels: Int,
-        val sampleFormat: PcmSampleFormat, val mayStart: Boolean, val mayCommit: Boolean,
-    )
-    private var captureIngress: CaptureIngressSnapshot? = null
+    private class CaptureIngressSnapshot(
+        val owner: AcceptedCaptureReadOwner, val destination: BufferSlot, val sampleRate: Int,
+        val channels: Int, val sampleFormat: PcmSampleFormat, val mode: Int,
+    ) {
+        val mayStart get() = mode == CapturePolicy.LIVE
+        val mayCommit get() = mode == CapturePolicy.LIVE || mode == CapturePolicy.DRAIN
+    }
+    // Reader admission still holds captureIngressLock. The writer may reuse this immutable
+    // identity without acquiring a monitor; only admitted PCM can confer drain authority.
+    @Volatile private var captureIngress: CaptureIngressSnapshot? = null
 
     private fun publishCaptureIngress() = synchronized(listeningIntentLock) {
         captureRestartChain?.let { chain ->
             // Stop/forced native release revoke future reads, not already-completed PCM.
             // Keep its exact queued-input proof until consumption or terminal detach.
             if (chain.input != null && captureIo.currentInput() !== chain.input) chain.input = null
-            if (chain.input == null && (serviceDestroying || chain.continuityGeneration != captureContinuityGeneration.get() ||
-                state != STATE_LISTENING || !durableCaptureIntentAuthorityValid ||
-                !durableListeningIntentEnabled || persistenceFailureBlocked)) {
+            if (chain.input == null && (chain.continuityGeneration != captureContinuityGeneration.get() ||
+                    recorderIngress() != CapturePolicy.LIVE)) {
                 // Known Stop owns disarm; other terminal paths own interruption reporting.
                 captureRestartChain = null
             }
@@ -4089,16 +4072,17 @@ open class ReverbService : Service() {
         if (!::captureIo.isInitialized) return@synchronized
         val current = captureIo.currentInput()
         val record = audioRecord
-        val enabled = record != null && current?.record === record && durableCaptureIntentAuthorityValid &&
-            durableListeningIntentEnabled && state == STATE_LISTENING && !persistenceFailureBlocked
+        val mode = recorderIngress()
         synchronized(captureIngressLock) {
-            captureIngress = if (record == null || current?.record !== record) null else CaptureIngressSnapshot(
-                record, audioRecordReleaseGeneration.get(), captureContinuityGeneration.get(),
-                listeningCommandGeneration.get(), activeBufferSlot, sampleRate, channelMode.channelCount,
-                pcmSampleFormat, enabled && !serviceDestroying, enabled,
+            val snapshot = if (record == null || current?.record !== record) null else CaptureIngressSnapshot(
+                AcceptedCaptureReadOwner(record, captureContinuityGeneration.get(), audioRecordReleaseGeneration.get(),
+                    listeningCommandGeneration.get()),
+                activeBufferSlot, sampleRate, channelMode.channelCount, pcmSampleFormat, mode,
             )
-            if (current != null && !enabled) captureIo.stopInput(preserveInFlight = false)
-            else if (current != null && serviceDestroying) captureIo.stopInput(preserveInFlight = true)
+            captureIngress = snapshot
+            if (current != null && snapshot?.mayStart != true) {
+                captureIo.stopInput(preserveInFlight = snapshot?.mayCommit == true)
+            }
         }
     }
 
@@ -4185,14 +4169,16 @@ open class ReverbService : Service() {
         try { captureIo.install(record, release, continuity, storage,
             admit = { ring -> synchronized(captureIngressLock) {
                 val accepted = captureIngress
-                if (accepted == null || accepted.input !== record || accepted.release != release || !accepted.mayStart) {
+                if (accepted == null || !accepted.mayStart || accepted.owner.input !== record ||
+                    accepted.owner.releaseGeneration != release) {
                     ring.stop(preserveInFlight = accepted?.mayCommit == true)
                     null
                 } else {
                     val visualizationEpoch = visualizationCallbacks.currentEpoch()
                     val requested = cadence.requested(accepted.sampleRate, visualizationEpoch != null,
                         appUiForeground || silenceSampleRequest?.running() == true)
-                    ring.reserve(CaptureReadIdentity(accepted.release, accepted.continuity, accepted.command,
+                    val owner = accepted.owner
+                    ring.reserve(CaptureReadIdentity(owner.releaseGeneration, owner.continuityGeneration, owner.commandGeneration,
                         accepted.destination.storageCode, accepted.sampleRate, accepted.channels,
                         accepted.sampleFormat.bytesPerSample, accepted.sampleFormat.storageCode.toInt(),
                         System.nanoTime(), visualizationEpoch), requested)
@@ -4200,8 +4186,8 @@ open class ReverbService : Service() {
             } },
             mayComplete = { lease -> synchronized(captureIngressLock) {
                 val current = captureIngress
-                current != null && current.input === record && current.release == release && current.mayCommit &&
-                    current.continuity == lease.identity.continuityGeneration
+                current != null && current.mayCommit && current.owner.input === record &&
+                    current.owner.releaseGeneration == release && current.owner.continuityGeneration == lease.identity.continuityGeneration
             } },
             captureClockRequested = { silenceSampleRequest?.running() == true },
         ) } catch (error: Exception) {
@@ -4228,8 +4214,11 @@ open class ReverbService : Service() {
         // Persistence failure poisons later PCM; Stop/teardown retain the already-completed prefix.
         if (!captureGateOutputMayCommit(id.continuityGeneration, persistenceInterruptedCaptureEpoch)) return
         val slot = checkNotNull(BufferSlot.fromStorageCode(id.destinationCode.toInt()))
-        val owner = AcceptedCaptureReadOwner(input.record,
-            id.continuityGeneration, input.releaseGeneration, id.commandGeneration, queued = true)
+        // A queued packet may outlive its publication. Never borrow a successor's command.
+        val owner = captureIngress?.owner?.takeIf {
+            it.input === input.record && it.releaseGeneration == input.releaseGeneration &&
+                it.continuityGeneration == id.continuityGeneration && it.commandGeneration == id.commandGeneration
+        } ?: AcceptedCaptureReadOwner(input.record, id.continuityGeneration, input.releaseGeneration, id.commandGeneration)
         val startedMillis = captureBatchStartedAtMillis(packet.endedAtMillis, packet.byteCount,
             id.frameBytes, id.sampleRate)
         if (awaitingCaptureReleaseGeneration == input.releaseGeneration) {
@@ -4255,9 +4244,9 @@ open class ReverbService : Service() {
         synchronized(listeningIntentLock) {
             val chain = captureRestartChain ?: return
             val id = packet.lease.identity
-            if (packet.byteCount <= 0 || chain.input !== input || id.inputEpoch != input.releaseGeneration ||
-                chain.continuityGeneration != id.continuityGeneration ||
-                !captureGateOutputMayCommit(id.continuityGeneration, persistenceInterruptedCaptureEpoch)) return
+            if (!CapturePolicy.replacementConsumed(packet.byteCount, chain.input === input,
+                    id.inputEpoch, input.releaseGeneration, chain.continuityGeneration,
+                    id.continuityGeneration, persistenceInterruptedCaptureEpoch)) return
             // The complete packet survived normal consumption. Old drained PCM, zero reads,
             // and worker/native startup alone must never reset the no-progress budget. A
             // concurrent or automatic Stop may already have revoked live capture authority.
@@ -4271,18 +4260,21 @@ open class ReverbService : Service() {
         if (captureIo.currentInput() !== input) return
         val owner = CaptureInputOperationOwner(input.record, input.continuityGeneration, input.releaseGeneration)
         if (error is NativeReadFailure && error.status == AudioRecord.ERROR_DEAD_OBJECT) {
-            val mayRetry = synchronized(listeningIntentLock) {
+            val exhaustedAt = synchronized(listeningIntentLock) {
                 if (continuingCaptureGeneration(owner) == null) return
                 val chain = captureRestartChain?.takeIf { it.continuityGeneration == owner.continuityGeneration }
                     ?: CaptureRestartChain(owner.continuityGeneration, error.observedAtMillis).also { captureRestartChain = it }
-                if (chain.attempts >= MAX_CAPTURE_RESTARTS_WITHOUT_PROGRESS) false
-                else { chain.attempts++; true }
+                val next = CapturePolicy.nextRestart(chain.attempts)
+                if (next == 0) chain.attempts else {
+                    chain.attempts = next
+                    null
+                }
             }
-            if (mayRetry) {
+            if (exhaustedAt == null) {
                 recoverAudioRecordOnAudioThread(owner)
             } else {
                 failListeningOnAudioThread(getString(R.string.audio_input_init_failed),
-                    IOException("Audio input made no PCM progress after $MAX_CAPTURE_RESTARTS_WITHOUT_PROGRESS restarts", error),
+                    IOException("Audio input made no PCM progress after $exhaustedAt restarts", error),
                     captureOwner = owner)
             }
         } else if (input.storage.ring.status().terminal == CapturePcmRing.Terminal.EXHAUSTED) {
@@ -5671,7 +5663,7 @@ open class ReverbService : Service() {
         // even when no storage work remains so that its retention lifetime can settle.
         scheduleRetentionMaintenanceIfNeeded()
         publishBufferClearTerminalState(operation, phase)
-        refreshForegroundAfterBufferClear()
+        refreshForegroundAfterWork(exportEnded = false)
     }
 
     private fun publishBufferClearTerminalState(
@@ -6639,10 +6631,7 @@ open class ReverbService : Service() {
         const val FOREGROUND_NOTIFICATION_ID = 458
         const val MIN_AUDIO_RECORD_BUFFER_SIZE = 16 * 1024
         const val CAPTURE_SCRATCH_BYTES = 768 * 1024
-        const val ACTIVE_PAYLOAD_SYNC_INTERVAL_NANOS = 1_000_000_000L
         private const val STOP_NATIVE_READ_TIMEOUT_MILLIS = 3_000L
-        // Allow three native replacements to produce PCM before taking the normal fatal path.
-        private const val MAX_CAPTURE_RESTARTS_WITHOUT_PROGRESS = 3
         private val stopReadWatchdog by lazy {
             ScheduledThreadPoolExecutor(1) { work ->
                 Thread(work, "reverb-stop-read-watchdog").apply { isDaemon = true }
@@ -6800,16 +6789,13 @@ internal fun automaticCaptureStopMayBegin(
     requestedGeneration: Long,
     currentGeneration: Long,
     recorderListening: Boolean,
-): Boolean = !serviceDestroying && requestedGeneration == currentGeneration && recorderListening
+): Boolean = CapturePolicy.automaticStop(serviceDestroying, requestedGeneration, currentGeneration, recorderListening)
 
 internal fun automaticCaptureStopDisposition(
     stopIntentPersisted: Boolean,
     incidentStopPersisted: Boolean,
-): AutomaticCaptureStopDisposition = when {
-    !stopIntentPersisted -> AutomaticCaptureStopDisposition.PERSISTENCE_FAILURE
-    !incidentStopPersisted -> AutomaticCaptureStopDisposition.INCIDENT_STATE_FAILURE
-    else -> AutomaticCaptureStopDisposition.KNOWN_STOP
-}
+): AutomaticCaptureStopDisposition =
+    AutomaticCaptureStopDisposition.entries[CapturePolicy.stopDisposition(stopIntentPersisted, incidentStopPersisted)]
 
 internal fun debugCommandRunsWithoutListening(
     action: String?,
@@ -6865,24 +6851,11 @@ internal data class ForegroundCaptureAttempt(
 
 /** One automatic eligibility retry per capture intent; explicit Start/Stop begins a new intent. */
 internal class ForegroundCaptureRetryGate {
-    var retryAvailable = false
-        private set
-    private var foregroundAttemptSpent = false
-
-    fun startFailed(foregroundAtAttempt: Boolean) {
-        foregroundAttemptSpent = foregroundAttemptSpent || foregroundAtAttempt
-        retryAvailable = !foregroundAttemptSpent
-    }
-
-    fun retryAccepted() {
-        foregroundAttemptSpent = true
-        retryAvailable = false
-    }
-
-    fun resetForExplicitIntent() {
-        foregroundAttemptSpent = false
-        retryAvailable = false
-    }
+    private var state = 0
+    val retryAvailable get() = state == 1
+    fun startFailed(foregroundAtAttempt: Boolean) { state = CapturePolicy.retryAfterFailure(state, foregroundAtAttempt) }
+    fun retryAccepted() { state = 2 }
+    fun resetForExplicitIntent() { state = 0 }
 }
 
 internal fun shouldRetrySuspendedListeningWithForegroundUi(
@@ -6992,11 +6965,8 @@ internal fun captureReaderTransition(
     currentGeneration: Long,
     listening: Boolean,
     recordRunning: Boolean,
-): CaptureReaderTransition = when {
-    requestedGeneration != currentGeneration || !listening -> CaptureReaderTransition.IGNORE
-    recordRunning -> CaptureReaderTransition.ADOPT
-    else -> CaptureReaderTransition.RESTART
-}
+): CaptureReaderTransition = CaptureReaderTransition.entries[
+    CapturePolicy.adoptReader(requestedGeneration, currentGeneration, listening, recordRunning)]
 
 internal fun exportCancellationAllowed(
     publicationStarted: Boolean,
@@ -7090,8 +7060,8 @@ internal fun acceptedCaptureDrainIsCurrent(
     inputStillOwned: Boolean,
     recorderListening: Boolean,
     listeningIntentEnabled: Boolean,
-): Boolean = readContinuity == currentContinuity && readCommand == currentCommand &&
-    readRelease == currentRelease && inputStillOwned && recorderListening && listeningIntentEnabled
+): Boolean = CapturePolicy.drainCurrent(readContinuity, currentContinuity, readCommand, currentCommand,
+    readRelease, currentRelease, inputStillOwned, recorderListening, listeningIntentEnabled)
 
 /** A persistence failure retires every remaining output callback from its accepted gate epoch. */
 internal fun captureGateOutputMayCommit(epoch: Long, persistenceInterruptedEpoch: Long): Boolean =

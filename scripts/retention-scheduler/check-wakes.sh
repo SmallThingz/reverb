@@ -27,5 +27,6 @@ git show "430e6f86b2026627936740f749a69d9a57fd76ab:$j/ReverbService.kt" >"$d/bef
     echo '}'
   done
 } >"$d/Handler.kt"
-"${KOTLINC:-kotlinc}" "$d/Handler.kt" scripts/retention-scheduler/Wakes.kt -d "$d/classes"
-"${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.WakesKt
+"${KOTLINC:-kotlinc}" "$j/CapturePolicy.kt" "$d/Handler.kt" scripts/retention-scheduler/Wakes.kt -d "$d/classes"
+scripts/build-host-jni.sh "$d"
+LD_LIBRARY_PATH="$d" "${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.WakesKt

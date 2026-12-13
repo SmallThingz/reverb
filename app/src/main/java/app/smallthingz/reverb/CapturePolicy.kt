@@ -19,6 +19,24 @@ internal object CapturePolicy {
         size: Boolean, loopSeconds: Long, loopBytes: Long, oneSeconds: Long, oneBytes: Long, frameBytes: Int,
         looping: Boolean, one: Boolean, hold: Boolean, gate: Boolean, recording: Boolean, unchanged: Boolean,
     ): Boolean
+    const val LIVE = 2
+    const val DRAIN = 1
+    external fun ingress(destroying: Boolean, listening: Boolean, authority: Boolean, enabled: Boolean, blocked: Boolean): Int
+    external fun adoptReader(requested: Long, current: Long, listening: Boolean, running: Boolean): Int
+    external fun nextRestart(attempts: Int): Int
+    external fun replacementConsumed(bytes: Int, sameInput: Boolean, epoch: Long, release: Long,
+        continuity: Long, packet: Long, interrupted: Long): Boolean
+    external fun drainCurrent(continuity: Long, currentContinuity: Long, command: Long, currentCommand: Long,
+        release: Long, currentRelease: Long, owned: Boolean, listening: Boolean, enabled: Boolean): Boolean
+    external fun drainOverflow(authority: Boolean, owned: Boolean, epoch: Long, interrupted: Long,
+        command: Long, currentCommand: Long, release: Long, currentRelease: Long, enabled: Boolean): Boolean
+    external fun syncDue(destroying: Boolean, listening: Boolean, attached: Boolean, previous: Long, now: Long): Boolean
+    const val DROP_FOREGROUND = 1
+    const val RESTORE_MIC = 2
+    external fun restoreForeground(exportEnded: Boolean, timedOut: Boolean, listening: Boolean, enabled: Boolean, blocked: Boolean): Int
+    external fun retryAfterFailure(state: Int, foreground: Boolean): Int
+    external fun automaticStop(destroying: Boolean, requested: Long, current: Long, listening: Boolean): Boolean
+    external fun stopDisposition(intent: Boolean, incident: Boolean): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
     external fun foregroundTable(): ByteArray
