@@ -241,3 +241,72 @@ pub extern "C" fn reverb_writer_recover(
         -1
     }
 }
+
+// RVIX v2 orders IDs on the u32 ring. Gaps are legal but a step of
+// half the ring or more is ambiguous, including the final next-ID step.
+fn forward(from: u32, to: u32) -> Option<i64> {
+    let step = to.wrapping_sub(from);
+    (1..0x8000_0000).contains(&step).then_some(i64::from(step))
+}
+
+fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64> {
+    let mut rows = block;
+    let mut prior = u32::try_from(previous).ok();
+    if prior.is_none() {
+        let header = block.get(..24)?;
+        if word(header, 0) != 0x52564958
+            || word(header, 4) != 2
+            || signed_long(header, 8) <= 0
+            || 28 + 48 * i64::from(word(header, 20)) != i64::from(length)
+        {
+            return None;
+        }
+        rows = &block[24..];
+    }
+    if next >= 0 {
+        rows = rows.get(..rows.len().checked_sub(4)?)?;
+    }
+    if rows.len() % 48 != 0 {
+        return None;
+    }
+    let mut span = 0;
+    for row in rows.chunks_exact(48) {
+        // Deliberately do not demand frames * stride == payload: a checkpoint
+        // may lag the active file. RVCH is authoritative for payload recovery.
+        if !matches!(word(row, 4), 1 | 2)
+            || !(0..=MAX_PAYLOAD).contains(&signed_long(row, 16))
+            || signed_long(row, 24) < 0
+            || (word(row, 32) as i32) <= 0
+            || !matches!(word(row, 36), 1 | 2)
+            || !(1..=3).contains(&word(row, 40))
+        {
+            return None;
+        }
+        let id = word(row, 0);
+        if let Some(from) = prior {
+            span += forward(from, id)?;
+        }
+        prior = Some(id);
+    }
+    if let (Some(last), Ok(end)) = (prior, u32::try_from(next)) {
+        forward(last, end)?;
+    }
+    Some(span)
+}
+
+/// Safety: JNI lends one record-aligned block (at most 64 KiB), immutable
+/// until return. Missing previous/next IDs denote the first/interior block.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_writer_index(
+    bytes: *const u8,
+    size: i32,
+    length: i32,
+    previous: i64,
+    next: i64,
+) -> i64 {
+    if !(1..=65536).contains(&size) || bytes.is_null() {
+        return -1;
+    }
+    let block = unsafe { core::slice::from_raw_parts(bytes, size as usize) };
+    index_span(block, length, previous, next).unwrap_or(-1)
+}

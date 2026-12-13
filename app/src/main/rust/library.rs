@@ -35,3 +35,39 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
         CloseMenuCollapseSelect => 8,
     }
 }
+
+use reverb_ui::{Position, Request};
+
+// Android keeps the request's identity and lifetime. No global state or native
+// handles. A keyed lookup is resolved just before this call, never at enqueue.
+#[no_mangle]
+pub extern "C" fn reverb_library_placement(count: i32, keyed: i32, index: i32) -> i32 {
+    let mut request = if keyed != 0 {
+        Request::Reveal(())
+    } else {
+        // Only the index affects clamping. Return KEEP to reuse the exact saved
+        // pair (including its offset) unless placement requires a new anchor.
+        Request::Restore(Position { index: index.max(0) as usize, offset: 0 })
+    };
+    match request.placement(count.max(0) as usize, Some(|_: &()| usize::try_from(index).ok())) {
+        None if matches!(request, Request::Idle) => -1, // expired
+        None => -2, // empty, wait
+        Some(p) if keyed == 0 && p.index == index.max(0) as usize => -3, // keep
+        Some(p) => p.index as i32, // new anchor, zero offset
+    }
+}
+
+// Return the original two signed JVM words, without allocating arrays on save.
+#[no_mangle]
+pub extern "C" fn reverb_library_save(
+    keyed: i32, index: i32, offset: i32, actual_index: i32, actual_offset: i32,
+) -> i64 {
+    let position = |index: i32, offset| Position { index: index as u32 as usize, offset };
+    let request = if keyed != 0 {
+        Request::Reveal(())
+    } else {
+        Request::Restore(position(index, offset))
+    };
+    let saved = request.save(Some(position(actual_index, actual_offset)));
+    ((saved.index as i64) << 32) | i64::from(saved.offset as u32)
+}

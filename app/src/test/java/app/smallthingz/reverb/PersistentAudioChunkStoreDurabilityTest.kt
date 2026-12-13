@@ -101,6 +101,22 @@ class PersistentAudioChunkStoreDurabilityTest {
             val slot = if (generation % 2 == 0L) BUFFER_INDEX_A_FILE_NAME else BUFFER_INDEX_B_FILE_NAME
             assertArrayEquals(expected.array(), File(root, slot).readBytes())
         }
+
+        // A missing row exactly at the second read block must still count
+        // as an interior gap. Falling back to a directory scan would hide it.
+        val missing = 1364
+        Files.delete(File(root, "chunks/$missing").toPath())
+        val incidents = mutableListOf<String>()
+        PersistentAudioChunkStore(root, null, true, onUnexpectedRecovery = incidents::add).use { reopened ->
+            reopened.configure(RetentionMode.SIZE, 4L * 1024 * 1024, 8_000, 1)
+            val pcm = ByteArray((count - 1) * 32) { offset ->
+                val row = offset / 32
+                val id = if (row < missing) row else row + 1
+                (id * 47 + (offset % 32) * 29).toByte()
+            }
+            assertArrayEquals(pcm, readAll(reopened))
+            assertEquals(listOf("Missing indexed audio chunks between recovered chunks: 1"), incidents)
+        }
     }
 
     @Test

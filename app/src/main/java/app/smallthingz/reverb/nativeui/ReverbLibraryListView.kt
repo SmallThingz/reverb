@@ -193,7 +193,7 @@ internal class ReverbLibraryListView(
         override fun onLayoutCompleted(state: RecyclerView.State) {
             super.onLayoutCompleted(state)
             if (!state.isPreLayout) {
-                pendingPosition.placed(placedPosition())
+                if (pendingPosition.hasRequest) pendingPosition.placed(placedPosition())
                 onViewportGeometryChanged()
                 scheduleExpansionReveal()
             }

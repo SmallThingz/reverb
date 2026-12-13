@@ -50,3 +50,18 @@ JNIEXPORT jlong JNICALL WRITER(recover)(JNIEnv *env, jobject self, jlong actual,
     (void)env; (void)self;
     return reverb_writer_recover(actual, frame, finalized, payload, frames);
 }
+
+extern int64_t reverb_writer_index(const uint8_t *, int32_t, int32_t, int64_t, int64_t);
+
+JNIEXPORT jlong JNICALL WRITER(indexSpan)(JNIEnv *env, jobject self, jbyteArray bytes,
+        jint length, jlong previous, jlong next) {
+    (void)self;
+    if (!bytes) return -1;
+    jsize size = (*env)->GetArrayLength(env, bytes);
+    if (size <= 0 || size > 65536) return -1;
+    void *block = (*env)->GetPrimitiveArrayCritical(env, bytes, NULL);
+    if (!block) return -2; // VM failure is not a damaged index.
+    jlong result = reverb_writer_index(block, size, length, previous, next);
+    (*env)->ReleasePrimitiveArrayCritical(env, bytes, block, JNI_ABORT);
+    return result;
+}

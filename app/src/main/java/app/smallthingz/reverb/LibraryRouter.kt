@@ -20,4 +20,10 @@ internal object LibraryRouter {
     init { System.loadLibrary("reverb_file_move") }
 
     external fun route(gesture: Int, flags: Int): Int
+
+    const val EXPIRED = -1
+    const val WAIT = -2
+    const val KEEP = -3
+    external fun placement(count: Int, keyed: Boolean, index: Int): Int
+    external fun save(keyed: Boolean, index: Int, offset: Int, actualIndex: Int, actualOffset: Int): Long
 }

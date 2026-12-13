@@ -183,4 +183,38 @@ class NativeLibraryScrollRestorationTest {
         assertEquals(false, owner.complete(cancelled, "must-not-rearm"))
         assertNull(owner.pendingRecordingId)
     }
+
+    @Test fun rustPlacementAndSaverMatchPinnedListAcrossCatalogChanges() {
+        val old = NativeListSavedPosition(Int.MAX_VALUE, Int.MAX_VALUE)
+        val actual = NativeListSavedPosition(5, 17)
+        for (key in listOf(null, "", " ", "recording")) {
+            val expected = smallthingz.ui.scroll.NativePendingListPosition(null)
+            val pending = NativePendingListPosition(null)
+            expected.request(old, key)
+            pending.request(old, key)
+            assertEquals(expected.pendingForPlacement(10), pending.pendingForPlacement(10))
+            for ((count, index) in listOf(8 to 3, 10 to 5, 9 to 4, 8 to 3, 3 to 3, 8 to 3, 0 to -1)) {
+                val lookup = { id: String -> assertEquals(key, id); index }
+                assertEquals(expected.pendingForPlacement(count, lookup), pending.pendingForPlacement(count, lookup))
+                assertEquals(expected.requestedKey, pending.requestedKey)
+                assertEquals(expected.save(null), pending.save(null))
+                assertEquals(expected.save(actual), pending.save(actual))
+            }
+            pending.placed(actual)
+            assertEquals(false, pending.hasRequest)
+            assertEquals(actual, pending.save(actual))
+        }
+    }
+
+    @Test fun missingKeyOnEmptyLayoutExpiresButNumericRestoreSurvives() {
+        val saved = NativeListSavedPosition(2, 81)
+        val pending = NativePendingListPosition(null)
+        pending.request(saved, "removed")
+        assertNull(pending.pendingForPlacement(0) { -1 })
+        assertNull(pending.pendingForPlacement(4) { error("expired key resolved again") })
+        pending.request(saved)
+        assertNull(pending.pendingForPlacement(0))
+        assertEquals(NativeListSavedPosition(0, 0), pending.pendingForPlacement(1))
+        assertEquals(saved, pending.pendingForPlacement(4))
+    }
 }
