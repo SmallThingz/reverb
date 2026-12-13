@@ -61,7 +61,7 @@ internal fun hasIllegalRecordingNameCharacters(name: String): Boolean =
     name.any { it in ILLEGAL_FILENAME_CHARS }
 
 private val SUPPORTED_RECORDING_EXTENSIONS = ExportFormat.entries.map { it.extension }
-private const val FILE_COPY_BUFFER_BYTES = 128 * 1024
+internal const val FILE_COPY_BUFFER_BYTES = 128 * 1024
 private const val VERIFIED_FILE_IDENTITY_QUERY = "reverb_identity"
 private const val STAGING_OUTPUT_PREFIX = "reverb-partial-"
 private const val STAGING_SESSION_SEPARATOR = "__"
@@ -5389,123 +5389,13 @@ internal data class RecoverableStagingWav(
 )
 
 internal fun readRecoverableStagingWavDurationMillis(input: InputStream): Long =
-    readCompleteWavStreamStructure(input)?.durationMillis ?: 0L
+    WavReader.stream(input)?.durationMillis ?: 0L
 
 internal fun readRecoverableStagingWav(input: InputStream): RecoverableStagingWav? {
     val digest = MessageDigest.getInstance("SHA-256")
-    val structure = readCompleteWavStreamStructure(DigestInputStream(input, digest)) ?: return null
+    val structure = WavReader.stream(DigestInputStream(input, digest)) ?: return null
     return RecoverableStagingWav(structure.durationMillis, CopyDigest(structure.byteCount, digest.digest()))
 }
-
-private data class WavStreamStructure(val durationMillis: Long, val byteCount: Long)
-
-private fun readCompleteWavStreamStructure(source: InputStream): WavStreamStructure? {
-    val riffHeader = ByteArray(12)
-    if (!source.readFully(riffHeader)) return null
-    if (!riffHeader.regionMatchesAscii(0, "RIFF") || !riffHeader.regionMatchesAscii(8, "WAVE")) {
-        return null
-    }
-    val expectedTotalBytes = littleEndianUnsignedInt(riffHeader, 4) + 8L
-    if (expectedTotalBytes < 44L) return null
-
-    var consumedBytes = 12L
-    var byteRate = 0L
-    var blockAlign = 0L
-    var dataSize = -1L
-    var sawFormat = false
-    var sawData = false
-    val chunkHeader = ByteArray(8)
-    val discardBuffer = ByteArray(FILE_COPY_BUFFER_BYTES)
-    while (consumedBytes < expectedTotalBytes) {
-        if (expectedTotalBytes - consumedBytes < chunkHeader.size) return null
-        if (!source.readFully(chunkHeader)) return null
-        consumedBytes += chunkHeader.size
-        val chunkSize = littleEndianUnsignedInt(chunkHeader, 4)
-        val paddedChunkSize = chunkSize + (chunkSize and 1L)
-        if (paddedChunkSize > expectedTotalBytes - consumedBytes) return null
-
-        if (chunkHeader.regionMatchesAscii(0, "fmt ")) {
-            if (sawFormat || chunkSize < 16L) return null
-            val format = ByteArray(16)
-            if (!source.readFully(format)) return null
-            consumedBytes += format.size
-            val formatTag = littleEndianUnsignedShort(format, 0)
-            val channelCount = littleEndianUnsignedShort(format, 2)
-            val sampleRate = littleEndianUnsignedInt(format, 4)
-            val declaredByteRate = littleEndianUnsignedInt(format, 8)
-            val declaredBlockAlign = littleEndianUnsignedShort(format, 12).toLong()
-            val bitsPerSample = littleEndianUnsignedShort(format, 14)
-            val sampleBytes = when {
-                formatTag == 1 && bitsPerSample == 8 -> 1L
-                formatTag == 1 && bitsPerSample == 16 -> 2L
-                formatTag == 3 && bitsPerSample == 32 -> 4L
-                else -> return null
-            }
-            if (channelCount !in 1..2 || sampleRate !in 1L..Int.MAX_VALUE.toLong()) return null
-            val expectedBlockAlign = channelCount.toLong() * sampleBytes
-            val expectedByteRate = sampleRate * expectedBlockAlign
-            if (declaredBlockAlign != expectedBlockAlign || declaredByteRate != expectedByteRate) {
-                return null
-            }
-            byteRate = declaredByteRate
-            blockAlign = declaredBlockAlign
-            sawFormat = true
-            val remainder = chunkSize - format.size.toLong()
-            if (!source.discardFully(remainder, discardBuffer)) return null
-            consumedBytes += remainder
-        } else {
-            if (chunkHeader.regionMatchesAscii(0, "data")) {
-                if (sawData) return null
-                dataSize = chunkSize
-                sawData = true
-            }
-            if (!source.discardFully(chunkSize, discardBuffer)) return null
-            consumedBytes += chunkSize
-        }
-        if ((chunkSize and 1L) != 0L) {
-            if (source.read() < 0) return null
-            consumedBytes++
-        }
-    }
-    if (consumedBytes != expectedTotalBytes || source.read() >= 0) return null
-    if (!sawFormat || !sawData || byteRate <= 0L || blockAlign <= 0L || dataSize <= 0L) return null
-    if (dataSize % blockAlign != 0L) return null
-    val durationMillis = (dataSize * 1000L / byteRate).takeIf { it > 0L } ?: return null
-    return WavStreamStructure(durationMillis, consumedBytes)
-}
-
-private fun InputStream.discardFully(byteCount: Long, buffer: ByteArray): Boolean {
-    var remaining = byteCount
-    while (remaining > 0L) {
-        val requested = minOf(buffer.size.toLong(), remaining).toInt()
-        val read = read(buffer, 0, requested)
-        if (read < 0) return false
-        if (read == 0) {
-            if (read() < 0) return false
-            remaining--
-        } else {
-            remaining -= read.toLong()
-        }
-    }
-    return true
-}
-
-private fun littleEndianInt(
-    data: ByteArray,
-    offset: Int,
-): Int {
-    return (data[offset].toInt() and 0xFF) or
-        ((data[offset + 1].toInt() and 0xFF) shl 8) or
-        ((data[offset + 2].toInt() and 0xFF) shl 16) or
-        ((data[offset + 3].toInt() and 0xFF) shl 24)
-}
-
-private fun littleEndianUnsignedInt(data: ByteArray, offset: Int): Long {
-    return littleEndianInt(data, offset).toLong() and 0xFFFF_FFFFL
-}
-
-private fun littleEndianUnsignedShort(data: ByteArray, offset: Int): Int =
-    (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
 
 private fun ByteArray.regionMatchesAscii(offset: Int, expected: String): Boolean {
     if (offset < 0 || expected.length > size - offset) return false
@@ -5515,10 +5405,10 @@ private fun ByteArray.regionMatchesAscii(offset: Int, expected: String): Boolean
     return true
 }
 
-private fun InputStream.readFully(buffer: ByteArray): Boolean {
+internal fun InputStream.readFully(buffer: ByteArray, count: Int = buffer.size): Boolean {
     var offset = 0
-    while (offset < buffer.size) {
-        val read = read(buffer, offset, buffer.size - offset)
+    while (offset < count) {
+        val read = read(buffer, offset, count - offset)
         if (read < 0) return false
         if (read == 0) {
             val value = read()

@@ -13,6 +13,14 @@ internal object CaptureWriter {
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
     external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
+    const val ACTIVE_BOUNDARY = -1L
+    const val RETIRE = -2L
+
+    /** Zero: settled. Positive: aligned prefix bytes to remove. Negative: action above. */
+    external fun loopCut(
+        mode: Int, limit: Long, used: Long, seconds: Double, frames: Long,
+        rate: Int, frame: Int, active: Boolean, exact: Boolean,
+    ): Long
     external fun oneShotSuffix(tile: LongArray, remaining: Int, mode: Int, limit: Long, deferred: Boolean): Int
     external fun window(
         tile: LongArray, rows: Int, mode: Int, clock: Int, start: Double, end: Double, endCap: Long,

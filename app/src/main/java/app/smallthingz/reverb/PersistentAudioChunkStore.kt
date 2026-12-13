@@ -85,12 +85,6 @@ internal fun oneShotWritableBytes(
 ): Long = CaptureWriter.available(retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes,
     retainedDurationSeconds, sampleRate, frameBytes)
 
-internal fun loopingDropChunkBytesForSize(
-    excessBytes: Long,
-    chunkPayloadBytes: Long,
-    frameBytes: Int,
-): Long = CaptureWriter.trim(CaptureWriter.LOOPING, excessBytes, 0L, 0.0, chunkPayloadBytes, 0, frameBytes)
-
 internal fun oneShotRetainedChunkBytesForTime(
     retentionSeconds: Long,
     retainedDurationBeforeChunk: Double,
@@ -1143,7 +1137,7 @@ internal class PersistentAudioChunkStore internal constructor(
         }
 
         val outcome = if (overwriteOldest) {
-            cleanupLoopingRetentionStepLocked()
+            applyLoopingRetentionLocked(exact = true, deferred = true)
         } else {
             applyOneShotRetentionLocked(deferred = true)
         }
@@ -2918,31 +2912,7 @@ internal class PersistentAudioChunkStore internal constructor(
             markRetentionMaintenancePendingLocked()
             return false
         }
-        if (overwriteOldest && retentionCleanupWillRetireChunkLocked()) syncActivePayloadLocked()
         return cleanupRetentionLocked()
-    }
-
-    private fun cleanupLoopingRetentionStepLocked(): RetentionStepOutcome {
-        if (!overwriteOldest || retentionValue <= 0L || !retentionExceededLocked()) return RetentionStepOutcome.BLOCKED
-        if (retentionCleanupWillRetireChunkLocked()) syncActivePayloadLocked()
-        val oldest = chunks.peekFirst() ?: return RetentionStepOutcome.BLOCKED
-        if (oldest === activeRecord) {
-            pendingLoopingRetentionTruncation = true
-            return RetentionStepOutcome.BLOCKED
-        }
-        val dropBytes = loopingDropBytesLocked(oldest)
-        if (dropBytes <= 0L) return RetentionStepOutcome.BLOCKED
-        if (dropBytes >= oldest.payloadBytes) {
-            removeFirstChunkForRetentionLocked(failOnCleanupError = true)
-            return RetentionStepOutcome.PROGRESSED
-        }
-        if (rangeProtectedLocked(oldest)) {
-            pendingLoopingRetentionTruncation = true
-            return RetentionStepOutcome.LEASE_BLOCKED
-        }
-
-        truncateLoopingChunkLocked(oldest, dropBytes)
-        return RetentionStepOutcome.PROGRESSED
     }
 
     private fun truncateOneShotRetentionLocked(): Boolean =
@@ -3199,40 +3169,46 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private fun cleanupRetentionLocked(
-        exactBoundary: Boolean = pendingLoopingRetentionTruncation,
-    ): Boolean {
-        if (!overwriteOldest) return false
-        var changed = false
-        if (exactBoundary) pendingLoopingRetentionTruncation = false
-        if (retentionValue <= 0L) {
-            // Zero retention disables capture. It is never an implicit destructive clear.
-            // Explicit clear() is the only operation allowed to remove all retained history.
-            return false
-        }
+    private fun cleanupRetentionLocked(exactBoundary: Boolean = pendingLoopingRetentionTruncation): Boolean =
+        overwriteOldest && applyLoopingRetentionLocked(exactBoundary, deferred = false) == RetentionStepOutcome.PROGRESSED
 
-        while (retentionExceededLocked() && chunks.isNotEmpty()) {
-            val oldest = chunks.getFirst()
-            if (oldest === activeRecord) {
-                if (exactBoundary) pendingLoopingRetentionTruncation = true
-                break
+    private fun applyLoopingRetentionLocked(exact: Boolean, deferred: Boolean): RetentionStepOutcome {
+        var outcome = RetentionStepOutcome.BLOCKED
+        while (true) {
+            val oldest = chunks.peekFirst()
+            // Disabled retention preserves all history. Avoid JNI for ordinary below-limit size writes.
+            if (oldest == null || retentionValue <= 0L ||
+                (retentionMode == RetentionMode.SIZE && retainedPayloadBytes <= retentionValue)
+            ) {
+                if (!deferred) pendingLoopingRetentionTruncation = false
+                return outcome
             }
-            val dropBytes = loopingDropBytesLocked(oldest)
-            if (dropBytes <= 0L) break
-            if (dropBytes >= oldest.payloadBytes || !exactBoundary) {
-                removeFirstChunkForRetentionLocked()
-                changed = true
-                continue
+            val cut = CaptureWriter.loopCut(
+                retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes, retainedDurationSeconds,
+                oldest.sampleFrames, oldest.sampleRate, oldest.frameBytes, oldest === activeRecord, exact,
+            )
+            if (cut == 0L || cut == CaptureWriter.ACTIVE_BOUNDARY) {
+                if (!deferred) pendingLoopingRetentionTruncation = exact && cut == CaptureWriter.ACTIVE_BOUNDARY
+                return outcome
             }
-            if (rangeProtectedLocked(oldest)) {
+
+            // Do not clear pending work before a successful force. A protected partial
+            // cut waits without forcing; a whole retirement keeps its pinned object.
+            if (activeRecord?.payloadBytes?.let { it > activeDurablePayloadBytes } == true &&
+                !(pendingLoopingRetentionTruncation && rangeProtectedLocked(oldest) && cut > 0L)
+            ) syncActivePayloadLocked()
+            if (!deferred) pendingLoopingRetentionTruncation = false
+            if (cut == CaptureWriter.RETIRE) {
+                removeFirstChunkForRetentionLocked(failOnCleanupError = deferred)
+            } else if (rangeProtectedLocked(oldest)) {
                 pendingLoopingRetentionTruncation = true
-                break
+                return if (deferred) RetentionStepOutcome.LEASE_BLOCKED else outcome
+            } else {
+                truncateLoopingChunkLocked(oldest, cut)
             }
-
-            truncateLoopingChunkLocked(oldest, dropBytes)
-            changed = true
+            outcome = RetentionStepOutcome.PROGRESSED
+            if (deferred) return outcome
         }
-        return changed
     }
 
     private fun truncateLoopingChunkLocked(record: ChunkRecord, dropBytes: Long) {
@@ -3244,15 +3220,6 @@ internal class PersistentAudioChunkStore internal constructor(
             sourcePayloadOffsetBytes = dropBytes,
             replacementCreatedAtMillis = safeAdd(record.createdAtMillis, advancedMillis),
         )
-    }
-
-    private fun loopingDropBytesLocked(record: ChunkRecord): Long = when (retentionMode) {
-        RetentionMode.SIZE -> loopingDropChunkBytesForSize(
-            excessBytes = (retainedPayloadBytes - retentionValue).coerceAtLeast(0L),
-            chunkPayloadBytes = record.payloadBytes,
-            frameBytes = record.frameBytes,
-        )
-        RetentionMode.TIME -> record.payloadBytes - retainedTimeBoundaryBytesLocked(record)
     }
 
     private fun retainedTimeBoundaryBytesLocked(record: ChunkRecord): Long = oneShotRetainedChunkBytesForTime(
@@ -3278,19 +3245,6 @@ internal class PersistentAudioChunkStore internal constructor(
                 else -> retainedTimeBoundaryBytesLocked(boundary) < boundary.payloadBytes
             }
         }
-    }
-
-    private fun retentionCleanupWillRetireChunkLocked(): Boolean {
-        if (!overwriteOldest || !retentionExceededLocked()) return false
-        val oldest = chunks.peekFirst() ?: return false
-        if (oldest === activeRecord) return false
-        val activeDirty = activeRecord?.payloadBytes?.let { it > activeDurablePayloadBytes } == true
-        if (!activeDirty) return false
-        if (pendingLoopingRetentionTruncation && rangeProtectedLocked(oldest)) {
-            val dropBytes = loopingDropBytesLocked(oldest)
-            if (dropBytes in 1 until oldest.payloadBytes) return false
-        }
-        return true
     }
 
     private fun writableBytesLocked(frameBytes: Int): Long {
@@ -3439,7 +3393,6 @@ internal class PersistentAudioChunkStore internal constructor(
                     changed = truncateOneShotRetentionLocked() || changed
                 }
                 if (pendingLoopingRetentionTruncation) {
-                    if (retentionCleanupWillRetireChunkLocked()) syncActivePayloadLocked()
                     changed = cleanupRetentionLocked(exactBoundary = true) || changed
                 }
                 if (changed) writeIndexLocked()

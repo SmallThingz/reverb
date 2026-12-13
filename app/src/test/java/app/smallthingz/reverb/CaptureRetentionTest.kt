@@ -17,6 +17,41 @@ internal fun oneShotRetainedChunkBytes(
     chunkPayloadBytes, 0, frameBytes)
 
 class CaptureRetentionTest {
+    @Test fun loopingPlanMatchesOriginalAdmissionAndDropAtMixedRateBoundaries() {
+        val random = Random(38183)
+        repeat(2000) { index ->
+            val rate = listOf(8000, 11025, 44100, 48000).random(random)
+            val width = 1 shl random.nextInt(4)
+            val frames = if (index % 19 == 0) 0L else random.nextLong(1, 131073)
+            val payload = frames * width
+            val used = payload + random.nextLong(1, 50000)
+            val limit = random.nextLong(1, 12)
+            val seconds = limit + random.nextInt(-2, 5) / rate.toDouble() + frames.toDouble() / rate
+            for (mode in RetentionMode.entries) {
+                val timed = mode == RetentionMode.TIME
+                val bound = if (timed) limit else random.nextLong(1, used + 2000)
+                val drop = if (timed) {
+                    payload - oneShotRetainedChunkBytesForTime(
+                        bound, (seconds - frames.toDouble() / rate).coerceAtLeast(0.0), frames, rate, width,
+                    )
+                } else loopingDropChunkBytesForSize((used - bound).coerceAtLeast(0L), payload, width)
+                val exceeded = if (!timed) used > bound else if (payload == 0L) seconds > bound else drop > 0
+                for (active in listOf(true, false)) for (exact in listOf(true, false)) {
+                    val expected = when {
+                        !exceeded -> 0L
+                        active -> CaptureWriter.ACTIVE_BOUNDARY
+                        drop <= 0L -> 0L
+                        !exact || drop == payload -> CaptureWriter.RETIRE
+                        else -> drop
+                    }
+                    assertEquals(expected, CaptureWriter.loopCut(
+                        mode.storageCode.toInt(), bound, used, seconds, frames, rate, width, active, exact,
+                    ))
+                }
+            }
+        }
+    }
+
     @Test fun batchedCutoffMatchesOriginalScalarWalkAcrossMixedBoundaries() {
         val random = Random(87122)
         val tile = LongArray(198)
@@ -135,3 +170,9 @@ class CaptureRetentionTest {
         }
     }
 }
+
+internal fun loopingDropChunkBytesForSize(
+    excessBytes: Long,
+    chunkPayloadBytes: Long,
+    frameBytes: Int,
+): Long = CaptureWriter.trim(CaptureWriter.LOOPING, excessBytes, 0L, 0.0, chunkPayloadBytes, 0, frameBytes)

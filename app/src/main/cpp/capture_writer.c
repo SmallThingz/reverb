@@ -110,3 +110,11 @@ JNIEXPORT jint JNICALL WRITER(oneShotSuffix)(JNIEnv *env, jobject self, jlongArr
     (*env)->ReleasePrimitiveArrayCritical(env, data, tile, 0);
     return result;
 }
+
+extern int64_t reverb_writer_loop_cut(int32_t, int64_t, int64_t, double, int64_t,
+        int32_t, int32_t, uint8_t, uint8_t);
+JNIEXPORT jlong JNICALL WRITER(loopCut)(JNIEnv *env, jobject self, jint mode, jlong limit,
+        jlong used, jdouble seconds, jlong frames, jint rate, jint frame, jboolean active, jboolean exact) {
+    (void)env; (void)self;
+    return reverb_writer_loop_cut(mode, limit, used, seconds, frames, rate, frame, active, exact);
+}

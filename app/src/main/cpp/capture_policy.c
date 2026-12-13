@@ -95,3 +95,18 @@ JNIEXPORT jbyteArray JNICALL POLICY(foregroundTable)(JNIEnv *env, jobject self) 
     (void)self;
     return copy_policy(env, REVERB_FOREGROUND, sizeof REVERB_FOREGROUND);
 }
+
+extern jint reverb_retention_transition(jlong *, jint, jlong, jboolean);
+
+JNIEXPORT jint JNICALL POLICY(retentionTransition)(JNIEnv *env, jobject self, jlongArray state,
+        jint event, jlong id, jboolean flag) {
+    (void)self;
+    // The service monitor owns this fixed state. No pinned arrays or native handles.
+    if (!state || (*env)->GetArrayLength(env, state) != 5) return -1;
+    jlong words[5];
+    (*env)->GetLongArrayRegion(env, state, 0, 5, words);
+    if ((*env)->ExceptionCheck(env)) return -1;
+    const jint result = reverb_retention_transition(words, event, id, flag);
+    (*env)->SetLongArrayRegion(env, state, 0, 5, words);
+    return result;
+}

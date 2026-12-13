@@ -1,0 +1,128 @@
+//! Retention worker ownership. The private JVM monitor serializes transitions
+//! with owner queries. No native heap, persistent handles, platform calls or I/O.
+const ACTIVE: i64 = 1;
+const QUEUED: i64 = 2;
+const BLOCKED: i64 = 4;
+const RECHECK: i64 = 8;
+
+// JNI passes five initialized i64 words. Flags, not sentinel IDs, distinguish
+// unowned work even when a generation or ticket wraps through zero.
+#[repr(C)]
+pub struct Scheduler {
+    flags: i64,
+    pass: i64,
+    generation: i64,
+    admission: i64,
+    claimed_admission: i64,
+}
+
+impl Scheduler {
+    fn retire(&mut self) {
+        self.flags &= BLOCKED;
+    }
+
+    fn claim(&mut self) -> i32 {
+        self.pass = self.pass.wrapping_add(1);
+        self.claimed_admission = self.admission;
+        self.flags = (self.flags | QUEUED) & !RECHECK;
+        1
+    }
+
+    fn observe(&mut self, needed: bool) -> i32 {
+        if self.flags & BLOCKED != 0 {
+            return 0;
+        }
+        if self.flags & QUEUED != 0 {
+            // A release, Clear or changed limit may race the worker's store probe.
+            // Even a negative observation must prevent this pass from parking.
+            self.flags |= ACTIVE | RECHECK;
+            return 0;
+        }
+        if self.flags & ACTIVE == 0 {
+            if !needed {
+                return 0;
+            }
+            self.flags |= ACTIVE;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        // A stale negative probe can't retire a proven backlog.
+        self.claim()
+    }
+
+    fn settle(&mut self, owns: bool, more: bool) -> i32 {
+        // RetentionPassCompletion order. WAIT_FOR_LEASE is a candidate: Kotlin
+        // samples live capture under the same lock, after publishing this state.
+        if !owns {
+            return 0; // stale
+        }
+        let recheck = self.flags & RECHECK != 0 || self.claimed_admission != self.admission;
+        self.retire();
+        if !more || self.flags & BLOCKED != 0 {
+            return 1; // complete
+        }
+        self.flags |= ACTIVE;
+        if recheck {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn fail(&mut self, owns: bool) -> i32 {
+        // RetentionPassFailure order. A stale failure cannot poison a newer config.
+        if !owns {
+            return 3; // ignored
+        }
+        self.retire();
+        if self.flags & BLOCKED != 0 {
+            return 1; // already blocked
+        }
+        if self.claimed_admission != self.admission {
+            self.flags |= ACTIVE;
+            return 2; // superseded: retain lifetime for a fresh worker
+        }
+        self.flags |= BLOCKED;
+        0
+    }
+}
+
+// IDs mirror the event constants in RetentionMaintenanceScheduler.kt.
+#[no_mangle]
+pub extern "C" fn reverb_retention_transition(
+    state: &mut Scheduler,
+    event: i32,
+    id: i64,
+    flag: u8,
+) -> i32 {
+    let owns = state.flags & QUEUED != 0 && state.pass == id;
+    match event {
+        0 => {
+            // Only completed configuration reopens failed maintenance. A queued
+            // worker retains physical ownership until its terminal callback.
+            state.admission = state.admission.wrapping_add(1);
+            state.flags &= !BLOCKED;
+            if state.flags & ACTIVE != 0 {
+                state.flags |= RECHECK;
+            }
+        }
+        1 if id == state.admission && state.flags & BLOCKED == 0 => {
+            state.flags |= BLOCKED;
+            if state.flags & QUEUED == 0 {
+                state.flags &= !ACTIVE;
+            }
+        }
+        2 => {
+            state.retire();
+            state.admission = state.admission.wrapping_add(1);
+        }
+        3 => return state.observe(flag != 0),
+        4 if id == state.admission => return state.observe(flag != 0),
+        5 if state.flags & (BLOCKED | ACTIVE | QUEUED) == ACTIVE => return state.claim(),
+        6 => return state.settle(owns, flag != 0),
+        7 if owns => state.retire(),
+        8 => return state.fail(owns),
+        9 if state.flags & ACTIVE != 0 && id == state.generation => state.retire(),
+        _ => return 0,
+    }
+    1
+}

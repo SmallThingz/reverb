@@ -1,155 +1,90 @@
 package app.smallthingz.reverb
 
+/**
+ * Rust owns transitions. A single private monitor makes the committed words and
+ * all owner queries atomic. Polls (including the clean durability tick) never
+ * enter JNI. No native handle or teardown order is required.
+ */
 internal class RetentionMaintenanceSchedulerState {
-    private val lock = Any()
-    private var active = false
-    private var queuedPassId: Long? = null
-    private var nextPassId = 1L
-    private var activeGeneration = 0L
-    private var admissionGeneration = 0L
-    private var queuedAdmissionGeneration: Long? = null
-    private var failureBlocked = false
-    private var recheckPending = false
-
-    /** Only a completed configuration reopens failed maintenance; cleanup is never recovery. */
-    fun rearmAfterConfiguration() = synchronized(lock) {
-        admissionGeneration++
-        failureBlocked = false
-        if (active) recheckPending = true
-        // A queued/running pass still owns its physical work and foreground lifetime.
+    private val state = LongArray(5) // flags, pass, lifetime, admission, claimed admission
+    private companion object {
+        const val ACTIVE = 1L
+        const val QUEUED = 2L
+        const val BLOCKED = 4L
+        const val REARM = 0
+        const val FAIL_OBSERVATION = 1
+        const val CLEAR = 2
+        const val OBSERVE = 3
+        const val OBSERVE_GENERATION = 4
+        const val RETRY = 5
+        const val SETTLE = 6
+        const val CANCEL = 7
+        const val FAIL = 8
+        const val CLEAR_GENERATION = 9
     }
 
-    fun observationGeneration(): Long? = synchronized(lock) {
-        admissionGeneration.takeUnless { failureBlocked }
+    private fun transition(event: Int, id: Long = 0, flag: Boolean = false): Int =
+        CapturePolicy.retentionTransition(state, event, id, flag).also { check(it >= 0) }
+
+    fun rearmAfterConfiguration() {
+        synchronized(state) { transition(REARM) }
     }
 
-    fun failObservation(generation: Long): Boolean = synchronized(lock) {
-        if (generation != admissionGeneration || failureBlocked) return@synchronized false
-        failureBlocked = true
-        // Inspection may overlap a worker. Keep that real owner until its terminal callback.
-        if (queuedPassId == null) active = false
-        true
+    fun observationGeneration(): Long? = synchronized(state) {
+        if (state[0] and BLOCKED == 0L) state[3] else null
     }
 
-    fun isActive(): Boolean = synchronized(lock) { active }
+    fun failObservation(generation: Long): Boolean = synchronized(state) {
+        transition(FAIL_OBSERVATION, generation) != 0
+    }
+
+    fun isActive(): Boolean = synchronized(state) { state[0] and ACTIVE != 0L }
 
     fun clear() {
-        synchronized(lock) {
-            retirePassLocked()
-            admissionGeneration++
-        }
+        synchronized(state) { transition(CLEAR) }
     }
 
-    /**
-     * Reconciles a fresh store observation with scheduler ownership.
-     *
-     * Queued/running work and a previously proven backlog both outrank a later negative
-     * observation: that observation may have been sampled before the previous pass published
-     * needsMore=true. Only an accepted completePass(..., false) or explicit clear() may retire
-     * known backlog.
-     */
-    fun claimObservedNeed(needed: Boolean, observedGeneration: Long? = null): Long? = synchronized(lock) {
-        if (failureBlocked || (observedGeneration != null && observedGeneration != admissionGeneration)) {
-            return@synchronized null
-        }
-        if (queuedPassId != null) {
-            // A release/configuration may arrive after a worker sampled its blocked store.
-            // Remember even a negative observation: Clear or Off may have removed the backlog.
-            recheckPending = true
-            active = true
-            return@synchronized null
-        }
-        if (active) {
-            // A fresh worker, rather than this possibly stale observation, retires ownership.
-            return@synchronized claimPassLocked()
-        }
-        if (!needed) return@synchronized null
-        active = true
-        activeGeneration++
-        claimPassLocked()
+    fun claimObservedNeed(needed: Boolean, observedGeneration: Long? = null): Long? = synchronized(state) {
+        val claimed = if (observedGeneration == null) transition(OBSERVE, flag = needed)
+            else transition(OBSERVE_GENERATION, observedGeneration, needed)
+        if (claimed != 0) state[1] else null
     }
 
-    /** Claims the next pass for an already-known backlog, such as a lease-blocked retry. */
-    fun claimActiveRetry(): Long? = synchronized(lock) {
-        if (failureBlocked || !active || queuedPassId != null) return@synchronized null
-        claimPassLocked()
+    fun claimActiveRetry(): Long? = synchronized(state) {
+        if (transition(RETRY) != 0) state[1] else null
     }
 
-    /**
-     * Releases exactly the pass that was claimed. A clear/new claim invalidates an older worker,
-     * so its late completion cannot resurrect backlog or revoke ownership from newer work.
-     */
     fun completePass(passId: Long, needsMore: Boolean): Boolean =
         settlePass(passId, needsMore, mayWaitForLease = { false }) != RetentionPassCompletion.STALE
 
-    /** Park only if no wake/configuration crossed this pass and capture still permits waiting. */
     fun settlePass(
         passId: Long,
         needsMore: Boolean,
         mayWaitForLease: () -> Boolean,
-    ): RetentionPassCompletion = synchronized(lock) {
-        if (queuedPassId != passId) return@synchronized RetentionPassCompletion.STALE
-        val mustRecheck = recheckPending || queuedAdmissionGeneration != admissionGeneration
-        queuedPassId = null
-        queuedAdmissionGeneration = null
-        recheckPending = false
-        active = needsMore && !failureBlocked
-        when {
-            !active -> RetentionPassCompletion.COMPLETE
-            !mustRecheck && mayWaitForLease() -> RetentionPassCompletion.WAIT_FOR_LEASE
-            else -> RetentionPassCompletion.RETRY
-        }
+    ): RetentionPassCompletion = synchronized(state) {
+        val outcome = RetentionPassCompletion.entries[transition(SETTLE, passId, needsMore)]
+        // Only ask the live recorder after the old ticket is retired. A reentrant
+        // callback can install a new owner; never write stale state on its return.
+        if (outcome == RetentionPassCompletion.WAIT_FOR_LEASE && !mayWaitForLease())
+            RetentionPassCompletion.RETRY else outcome
     }
 
-    fun ownsPass(passId: Long): Boolean = synchronized(lock) { active && queuedPassId == passId }
-
-    fun cancelPass(passId: Long): Boolean = synchronized(lock) {
-        if (queuedPassId != passId) return@synchronized false
-        retirePassLocked()
-        true
+    fun ownsPass(passId: Long): Boolean = synchronized(state) {
+        state[0] and QUEUED != 0L && state[1] == passId
     }
 
-    /** A late failure cannot poison a configuration that completed after this pass was claimed. */
-    fun failPass(passId: Long): RetentionPassFailure = synchronized(lock) {
-        if (queuedPassId != passId) return@synchronized RetentionPassFailure.IGNORED
-        val superseded = queuedAdmissionGeneration != admissionGeneration
-        retirePassLocked()
-        when {
-            failureBlocked -> RetentionPassFailure.ALREADY_BLOCKED
-            superseded -> {
-                // Configuration may have observed backlog while this pass still owned the queue.
-                // Keep lifetime until a fresh-generation pass can recheck the configured stores.
-                active = true
-                RetentionPassFailure.SUPERSEDED
-            }
-            else -> {
-                failureBlocked = true
-                RetentionPassFailure.BLOCKED
-            }
-        }
+    fun cancelPass(passId: Long): Boolean = synchronized(state) { transition(CANCEL, passId) != 0 }
+
+    fun failPass(passId: Long): RetentionPassFailure = synchronized(state) {
+        RetentionPassFailure.entries[transition(FAIL, passId)]
     }
 
-    fun currentGeneration(): Long? = synchronized(lock) { activeGeneration.takeIf { active } }
-
-    fun clearGeneration(generation: Long): Boolean = synchronized(lock) {
-        if (!active || activeGeneration != generation) return@synchronized false
-        retirePassLocked()
-        true
+    fun currentGeneration(): Long? = synchronized(state) {
+        if (state[0] and ACTIVE != 0L) state[2] else null
     }
 
-    private fun retirePassLocked() {
-        active = false
-        queuedPassId = null
-        queuedAdmissionGeneration = null
-        recheckPending = false
-    }
-
-    private fun claimPassLocked(): Long {
-        val passId = nextPassId++
-        queuedPassId = passId
-        queuedAdmissionGeneration = admissionGeneration
-        recheckPending = false
-        return passId
+    fun clearGeneration(generation: Long): Boolean = synchronized(state) {
+        transition(CLEAR_GENERATION, generation) != 0
     }
 }
 

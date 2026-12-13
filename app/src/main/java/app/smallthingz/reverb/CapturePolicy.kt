@@ -22,6 +22,7 @@ internal object CapturePolicy {
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
     external fun foregroundTable(): ByteArray
+    external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
     external fun order(rates: IntArray, preference: Int): Int
 }
 

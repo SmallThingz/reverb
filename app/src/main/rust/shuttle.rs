@@ -74,5 +74,6 @@ mod visualization;
 mod visualization_ffi;
 mod wav;
 mod pcm;
+mod retention_scheduler;
 mod capture_policy;
 mod capture_writer;

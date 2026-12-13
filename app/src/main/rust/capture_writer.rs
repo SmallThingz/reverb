@@ -600,3 +600,45 @@ pub unsafe extern "C" fn reverb_writer_suffix(
     let tile = unsafe { core::slice::from_raw_parts_mut(data, 6 + rows as usize * 4) };
     one_shot_suffix(tile, remaining, mode, limit, deferred != 0).unwrap_or(-2)
 }
+
+// A live boundary cannot be shortened. Non-exact capture cleanup retires
+// whole sealed chunks; maintenance and explicit resize preserve the suffix.
+#[no_mangle]
+pub extern "C" fn reverb_writer_loop_cut(
+    mode: i32,
+    limit: i64,
+    used: i64,
+    seconds: f64,
+    frames: i64,
+    rate: i32,
+    frame: i32,
+    active: u8,
+    exact: u8,
+) -> i64 {
+    if limit <= 0 || frame <= 0 || rate <= 0 || frames < 0 {
+        return 0;
+    }
+    let Some(payload) = frames.checked_mul(frame as i64) else {
+        return 0;
+    };
+    let drop = match mode {
+        0 if used > limit => reverb_writer_trim(LOOPING, used - limit, 0, 0.0, payload, 0, frame),
+        TIME => {
+            let before = (seconds - frames as f64 / rate as f64).max(0.0);
+            payload - reverb_writer_trim(TIME, limit, 0, before, frames, rate, frame)
+        }
+        _ => return 0,
+    };
+    if payload == 0 && active != 0 && (mode == 0 || seconds > limit as f64) {
+        return -1;
+    }
+    if drop == 0 {
+        0
+    } else if active != 0 {
+        -1
+    } else if exact == 0 || drop == payload {
+        -2
+    } else {
+        drop
+    }
+}
