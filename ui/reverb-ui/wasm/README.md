@@ -232,6 +232,13 @@ synthetic i64 sequence numbers and flags (bits 0–9): resolved, once enabled,
 full, loop enabled, established baseline, page chosen, previously listening,
 listening, active, changed buffer. Returns -1 for a stale sample; otherwise
 bits 1–3 are normalized flags, 4 means follow active, 5 means initial default.
+Input bits 10/11 indicate export/attached receipt. Bits 12–13 are empty,
+saving, locked, saved (0–3). Result bits 6–7 keep, discover, check for
+lock or clear; bit 8 shows busy. No actual recording is supplied.
+`home_clock(facts)` takes live owner, resumed, attached view, connected service
+and fresh connection. Result zero parks both UI timers. Otherwise the low
+two 10-bit fields give normal and active-clear milliseconds, bit 20 requests
+an immediate refresh. No browser timer is required.
 `home_poses()` packs two-bit poses (ready, recording, filled, disabled) indexed
 by enabled, active recording, one-shot and full in bits 0–3 respectively.
 `home_surface(facts)` takes range, saving range, visible, changed slot, mounted

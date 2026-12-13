@@ -10,6 +10,7 @@ const FINISH: i32 = 8;
 const SHORT_WAIT: i32 = 16;
 const BOUNDARY: i32 = 32;
 const ISOLATE: i32 = 64;
+pub const PARK: i32 = 128;
 
 /// The three optional inputs use NaN for no position. Waits have no payload.
 pub fn plan(
@@ -68,6 +69,9 @@ pub fn plan(
             flags |= FINISH;
         }
         if cadenced && fresh { flags |= SHORT_WAIT; }
+        // A stale, primed gesture cannot advance with time alone. After
+        // FINISH drains any tail, only a new command or retirement can act.
+        if primed && age >= 24_000_000 { flags |= PARK; }
         return (flags | WAIT, [0.0; 4]);
     };
     let length = GRAIN * pitch;
@@ -137,4 +141,39 @@ pub fn pressure(
         _ => {}
     }
     false
+}
+
+#[link(name = "m")]
+unsafe extern "C" {
+    fn log(x: f64) -> f64;
+}
+
+/// One immutable source-gesture decision. Preserve a zero-crossing's last
+/// queued direction until a real reversal. The standalone renderer also
+/// accepts rates outside the gesture clamp (without changing its 3x pitch cap).
+pub fn command(
+    source: f32, bounded: bool, start: f64, end: f64,
+    old_start: f64, old_end: f64, previous: i32,
+) -> i64 {
+    let rate = if !source.is_finite() { 0.0 }
+        else if bounded { source.clamp(-4096.0, 4096.0) }
+        else { source };
+    let direction = if rate > 0.0 { 1 } else if rate < 0.0 { -1 } else { previous };
+    let reverses = previous != 0 && direction != previous;
+    let retires = reverses || start > old_start || end < old_end;
+
+    let speed = rate.abs();
+    let pitch = if speed <= 1.0 { 1.0 } else {
+        // Match Float.log2: round once after the double log quotient.
+        let octaves = unsafe { log(f64::from(speed)) } / core::f64::consts::LN_2;
+        (1.0 + octaves as f32 * 0.06).min(3.0)
+    };
+    let unity = (speed - 1.0).abs() <= 0.0001;
+    let continuous = (f64::from(speed) - f64::from(pitch)).abs() * HOP <= f64::from(pitch) * OVERLAP;
+    // Lower word: exact signed rate. Upper word: the pitch offset in [0, 0xc00000]
+    // plus one flag byte. No second managed object, array or retained JNI handle.
+    let flags = (direction + 1) | (retires as i32) << 2 | (reverses as i32) << 3
+        | (unity as i32) << 4 | (continuous as i32) << 5;
+    let offset = pitch.to_bits() - 1.0_f32.to_bits();
+    (i64::from(flags) << 56) | (i64::from(offset) << 32) | i64::from(rate.to_bits())
 }

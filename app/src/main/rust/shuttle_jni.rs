@@ -244,3 +244,11 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_pressure(
         changed as u8
     }).unwrap_or(0)
 }
+
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_commandStep(
+    _: Env, _: Object, rate: f32, bounded: u8, start: f64, end: f64,
+    old_start: f64, old_end: f64, direction: i32,
+) -> i64 {
+    crate::grain::command(rate, bounded != 0, start, end, old_start, old_end, direction)
+}

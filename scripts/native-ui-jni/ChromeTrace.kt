@@ -67,7 +67,8 @@ fun main() {
             println(LibraryRouter.retentionForm(facts, rate, 4, time, 0, bytes, 0))
     println(LibraryRouter.route(0x484f0000, 0))
     for (facts in 0..2047) println(LibraryRouter.route(0x484f0001, facts))
-    for (facts in 0..1023) for (sequence in -1L..1L)
+    for (facts in 0..31) println(LibraryRouter.route(0x484f0002, facts))
+    for (facts in 0..16383) for (sequence in -1L..1L)
         println(LibraryRouter.homeSnapshot(1, 1, sequence, 0, facts))
     for (saved in 0L..15L) {
         val initial = LibraryRouter.navigate(saved, 0, -1, 0f, 0f)

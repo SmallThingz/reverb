@@ -27,7 +27,6 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
-import kotlin.math.log2
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -36,8 +35,11 @@ private class PreviewTrackScrubHandle(
     private val owner: PreviewTrackQuietOwner,
     private val track: AudioTrack,
     private val controlExecutor: Executor,
+    private val wakeups: ShuttleWakeups,
 ) : RecordingScrubQuietHandle {
-    override fun retire() { owner.retire() }
+    override fun retire() {
+        try { owner.retire() } finally { wakeups.signal() }
+    }
     override fun requestQuiet() {
         owner.dispatchSilence {
             controlExecutor.execute { owner.silence({ track.pause() }, { track.flush() }) }
@@ -58,7 +60,6 @@ private const val SHUTTLE_CROSSFADE_SECONDS = 0.008
 private const val SHUTTLE_GRAIN_EDGE_SECONDS = 0.002
 private const val SHUTTLE_SOURCE_HOP_SECONDS = SHUTTLE_GRAIN_OUTPUT_SECONDS - SHUTTLE_CROSSFADE_SECONDS
 private const val SHUTTLE_MAX_TARGET_ERROR_SECONDS = SHUTTLE_SOURCE_HOP_SECONDS * 4.0
-private const val SHUTTLE_UNITY_RATE_TOLERANCE = 0.0001f
 private const val SHUTTLE_SOURCE_HOP_NANOS = 16_000_000L
 private const val SHUTTLE_UNITY_PROJECTION_NANOS = 24_000_000L
 private const val SHUTTLE_UNITY_WINDOW_SECONDS = 0.040
@@ -66,10 +67,7 @@ private const val SHUTTLE_UNITY_WINDOW_GUARD_SECONDS = 0.004
 private const val SHUTTLE_UNITY_EDGE_SECONDS = 0.002
 private const val SHUTTLE_TAIL_WAIT_NANOS = 20_000_000L
 private const val SHUTTLE_RENDER_DEADLINE_NANOS = 16_000_000L
-private const val SHUTTLE_MAX_SOURCE_RATE = 4_096f
-private const val SHUTTLE_MIN_AUDIBLE_SPEED = 1f
 private const val SHUTTLE_MAX_AUDIBLE_SPEED = 3f
-private const val SHUTTLE_PITCH_GAIN_PER_OCTAVE = 0.06f
 private const val SHUTTLE_MAX_SOURCE_GRAIN_SECONDS =
     SHUTTLE_GRAIN_OUTPUT_SECONDS * SHUTTLE_MAX_AUDIBLE_SPEED
 private const val SHUTTLE_CACHE_HALF_SPAN_SECONDS =
@@ -106,36 +104,31 @@ internal data class ShuttleUnityBlock(
     val reachesBoundary: Boolean get() = if (reverse) firstFrame == lowerFrame else endFrame == upperFrame
 }
 
-internal fun shuttleUsesUnityStream(sourceSecondsPerWallSecond: Float): Boolean =
-    abs(abs(sourceSecondsPerWallSecond) - 1f) <= SHUTTLE_UNITY_RATE_TOLERANCE
-
-/** The two source hops can join while their difference still fits within the audible overlap. */
-internal fun shuttleUsesContinuousGrains(rate: Float): Boolean =
-    shuttleUsesContinuousGrains(rate, shuttleAudibleSpeed(rate))
-
-private fun shuttleUsesContinuousGrains(rate: Float, speed: Float): Boolean {
-    if (!rate.isFinite()) return false
-    val pitch = speed.toDouble()
-    val hopDifference = abs(abs(rate).toDouble() - pitch) * SHUTTLE_SOURCE_HOP_SECONDS
-    return hopDifference <= pitch * SHUTTLE_CROSSFADE_SECONDS
-}
+internal fun shuttleUsesUnityStream(rate: Float): Boolean = ShuttleMotion.standalone(rate).unity
+internal fun shuttleUsesContinuousGrains(rate: Float): Boolean = ShuttleMotion.standalone(rate).continuous
 
 internal class ShuttleUnityMode {
     private var continuousGrainsActive = false
-    private var unitySinceNanos: Long? = null
+    private var unitySinceNanos = 0L
+    private var timingUnity = false
 
-    fun usesUnityStream(rate: Float, observedNanos: Long,
-                        continuousGrains: Boolean = shuttleUsesContinuousGrains(rate)): Boolean {
-        if (!shuttleUsesUnityStream(rate)) {
-            continuousGrainsActive = continuousGrains
-            unitySinceNanos = null
+    fun usesUnityStream(rate: Float, observedNanos: Long): Boolean =
+        usesUnityStream(ShuttleMotion.standalone(rate), observedNanos)
+
+    fun usesUnityStream(motion: ShuttleMotion, observedNanos: Long): Boolean {
+        if (!motion.unity) {
+            continuousGrainsActive = motion.continuous
+            timingUnity = false
             return false
         }
         if (!continuousGrainsActive) return true
-        val firstUnity = unitySinceNanos ?: observedNanos.also { unitySinceNanos = it }
-        if (observedNanos - firstUnity < SHUTTLE_SOURCE_HOP_NANOS) return false
+        if (!timingUnity) {
+            timingUnity = true
+            unitySinceNanos = observedNanos
+        }
+        if (observedNanos - unitySinceNanos < SHUTTLE_SOURCE_HOP_NANOS) return false
         continuousGrainsActive = false
-        unitySinceNanos = null
+        timingUnity = false
         return true
     }
 }
@@ -455,7 +448,7 @@ private inline fun selectShuttlePcm16(
     input: ByteArray, windowStartSeconds: Double, rangeStartSeconds: Double, rangeEndSeconds: Double,
     sampleRate: Int, channelCount: Int, previousTail: ByteArray?, signedRate: Float,
     selectedStartSeconds: Double, selectedEndSeconds: Double, noinline onSourceSlice: ((Int, Int) -> Unit)?,
-    maximumContinuousShiftFrames: Int?, emit: (Int, Int, Int) -> ByteArray,
+    maximumContinuousShiftFrames: Int?, pitch: Float, emit: (Int, Int, Int) -> ByteArray,
 ): ByteArray {
     val frameBytes = pcm16FrameBytes(channelCount)
     val frameCount = input.size / frameBytes
@@ -488,6 +481,7 @@ private inline fun selectShuttlePcm16(
             selectedEndFrame = floor((selectedEndSeconds - windowStartSeconds) * sampleRate).toInt()
                 .coerceIn(0, frameCount),
             maximumContinuousShiftFrames = maximumContinuousShiftFrames,
+            speed = pitch,
         )
     } else startFrame
     val alignedEnd = alignedStart + endFrame - startFrame
@@ -511,6 +505,7 @@ internal fun sliceShuttlePcm16(
 ): ByteArray = selectShuttlePcm16(
     input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds, sampleRate, channelCount,
     previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice, maximumContinuousShiftFrames,
+    shuttleAudibleSpeed(signedRate),
 ) { first, end, stride ->
     input.copyOfRange(first * stride, end * stride)
 }
@@ -544,14 +539,16 @@ internal fun renderShuttlePcm16(
     onSourceSlice: ((Int, Int) -> Unit)? = null,
     maximumContinuousShiftFrames: Int? = null,
     returned: ByteArray? = null,
+    pitch: Float = shuttleAudibleSpeed(signedRate),
 ): ByteArray = selectShuttlePcm16(
     input, windowStartSeconds, rangeStartSeconds, rangeEndSeconds, sampleRate, channelCount,
     previousTail, signedRate, selectedStartSeconds, selectedEndSeconds, onSourceSlice, maximumContinuousShiftFrames,
+    pitch,
 ) { first, end, stride ->
     // Rust copies only the admitted region into worker-owned FIR scratch.
     // Forward passthrough must still detach its output from the source cache.
     val owned = returned?.takeUnless { it === previousTail }
-    filteredShuttlePcm16(input, first, end - first, signedRate, channelCount, owned)
+    filteredShuttlePcm16(input, first, end - first, signedRate, channelCount, owned, pitch)
         ?: input.copyInto(ShuttlePcmNative.packet(input, owned, (end - first) * stride), 0, first * stride, end * stride)
 }
 
@@ -575,10 +572,9 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
 
 private fun filteredShuttlePcm16(
     input: ByteArray, firstFrame: Int, inputFrames: Int, signedRate: Float, channelCount: Int,
-    returned: ByteArray? = null,
+    returned: ByteArray? = null, speed: Float = shuttleAudibleSpeed(signedRate),
 ): ByteArray? {
     if (inputFrames <= 0 || !signedRate.isFinite()) return ByteArray(0)
-    val speed = shuttleAudibleSpeed(signedRate)
     val reverse = signedRate < 0f
     if (!reverse && speed <= 1.0001f) return null
 
@@ -590,20 +586,13 @@ private fun filteredShuttlePcm16(
 }
 
 /** The input is signed source seconds per wall second. The direction never affects pitch. */
-internal fun shuttleAudibleSpeed(signedRate: Float): Float {
-    val transportSpeed = if (signedRate.isFinite()) abs(signedRate) else 0f
-    if (transportSpeed <= 1f) return SHUTTLE_MIN_AUDIBLE_SPEED
-    return (1f + log2(transportSpeed) * SHUTTLE_PITCH_GAIN_PER_OCTAVE)
-        .coerceAtMost(SHUTTLE_MAX_AUDIBLE_SPEED)
-}
+internal fun shuttleAudibleSpeed(signedRate: Float): Float = ShuttleMotion.standalone(signedRate).pitch
 
 internal fun sanitizedShuttlePositionSeconds(positionSeconds: Double): Double =
     positionSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
 
 internal fun sanitizedShuttleSourceRate(sourceRate: Float): Float =
-    sourceRate.takeIf { it.isFinite() }
-        ?.coerceIn(-SHUTTLE_MAX_SOURCE_RATE, SHUTTLE_MAX_SOURCE_RATE)
-        ?: 0f
+    ShuttleMotion.standalone(sourceRate, bounded = true).rate
 
 internal fun shuttleSampleRateCandidates(preferredMinBufferBytes: Int): List<Int> =
     if (preferredMinBufferBytes > 0) {
@@ -938,17 +927,6 @@ internal class TimelineAudioPreviewController(
         override fun close() { if (ownsReader) reader.close() }
     }
 
-    private data class ShuttleCommand(
-        val positionSeconds: Double,
-        val rate: Float,
-        val admission: ShuttlePlaybackAdmission,
-        val observedNanos: Long,
-        val transportEpoch: Long = 0L,
-    ) {
-        val startSeconds: Double get() = admission.startSeconds
-        val endSeconds: Double get() = admission.endSeconds
-    }
-
     private interface PreviewPcmStream : Closeable {
         val sampleRate: Int
         val channelCount: Int
@@ -1076,7 +1054,7 @@ internal class TimelineAudioPreviewController(
         val pcm: ByteArray,
     )
 
-    private val shuttleCommand = AtomicReference<ShuttleCommand?>(null)
+    private val shuttleCommand = ShuttleCommands()
     private var restartShuttle: ((ShuttleCommand) -> Unit)? = null
 
     private val activeShuttleToken = AtomicLong(0L)
@@ -1248,17 +1226,7 @@ internal class TimelineAudioPreviewController(
         cancelCurrent()
         val token = generation.incrementAndGet()
         activeShuttleToken.set(token)
-        shuttleCommand.set(
-            ShuttleCommand(
-                positionSeconds = sanitizedShuttlePositionSeconds(atSeconds),
-                rate = sanitizedShuttleSourceRate(rate),
-                admission = ShuttlePlaybackAdmission(0.0, 0.0, 0).updated(
-                    fromSeconds.coerceAtLeast(0.0), untilSeconds.coerceAtLeast(fromSeconds),
-                    sanitizedShuttleSourceRate(rate),
-                ),
-                observedNanos = shuttleNowNanos(),
-            ),
-        )
+        shuttleCommand.set(ShuttleCommand(atSeconds, rate, fromSeconds, untilSeconds, null, shuttleNowNanos))
         restartShuttle = { command ->
             startShuttleInternal(command.positionSeconds, command.rate, command.startSeconds, command.endSeconds,
                 sourceFactory, onStarted, onFailureAfterStart, onSourceCloseFailure, ordinaryAuthority)
@@ -1287,24 +1255,15 @@ internal class TimelineAudioPreviewController(
                       fromSeconds: Double = 0.0, untilSeconds: Double = Double.POSITIVE_INFINITY) {
         val token = activeShuttleToken.get()
         if (closed || token == 0L || generation.get() != token) return
-        val previous = shuttleCommand.get()
-        val boundedRate = sanitizedShuttleSourceRate(rate)
-        val admission = (previous?.admission ?: ShuttlePlaybackAdmission(0.0, 0.0, 0)).updated(
-            fromSeconds.coerceAtLeast(0.0), untilSeconds.coerceAtLeast(fromSeconds), boundedRate,
-        )
-        val revokesQueue = previous != null && admission.requiresRetirementOf(previous.admission)
-        val reverses = previous != null && previous.admission.direction != 0 &&
-            admission.direction != 0 && admission.direction != previous.admission.direction
-        val next = ShuttleCommand(sanitizedShuttlePositionSeconds(atSeconds), boundedRate, admission,
-            shuttleNowNanos(), (previous?.transportEpoch ?: 0L) + if (revokesQueue) 1L else 0L)
-        if (reverses) {
+        val next = ShuttleCommand(atSeconds, rate, fromSeconds, untilSeconds, shuttleCommand.get(), shuttleNowNanos)
+        if (next.motion.reverses) {
             restartShuttle?.invoke(next)
         } else synchronized(trackLock) {
             shuttleCommand.set(next)
             // Moving an edit boundary can contract every frame. Revoke the old queue,
             // but keep its physical owner: control pauses, joins the old write, and flushes
             // before the worker can prime this epoch. Expansion preserves queued support.
-            if (revokesQueue) activeTrack?.let { requestShuttleTransportReset(it, next.transportEpoch) }
+            if (next.motion.retires) activeTrack?.let { requestShuttleTransportReset(it, next.transportEpoch) }
         }
     }
 
@@ -1385,12 +1344,19 @@ internal class TimelineAudioPreviewController(
                 owner.failTransport(error)
                 retireTrack(track)
                 reportTrackReleaseFailure(error)
+            } finally {
+                shuttleCommand.wakeups.signal()
             }
         }
         if (executeIfAccepted(controlExecutor, reset)) return
         runCleanupReportingThrowable(
             { Thread(reset, "Reverb-range-preview-reset-fallback").apply { isDaemon = true }.start() },
-            { error -> owner.failTransport(error); owner.cleanupRejected(); reportTrackReleaseFailure(error) },
+            { error ->
+                owner.failTransport(error)
+                shuttleCommand.wakeups.signal()
+                owner.cleanupRejected()
+                reportTrackReleaseFailure(error)
+            },
         )
     }
 
@@ -1453,7 +1419,7 @@ internal class TimelineAudioPreviewController(
             }
             track = shuttleTrack
             if (ordinaryAuthority != null) {
-                val handle = PreviewTrackScrubHandle(quietOwner(shuttleTrack), shuttleTrack, controlExecutor)
+                val handle = PreviewTrackScrubHandle(quietOwner(shuttleTrack), shuttleTrack, controlExecutor, shuttleCommand.wakeups)
                 authorityHandle = handle
                 if (!ordinaryAuthority.attach(handle)) throw PreviewCancelled()
             }
@@ -1593,7 +1559,7 @@ internal class TimelineAudioPreviewController(
             }
 
             fun renderGrain(startSeconds: Double, endSeconds: Double, anchorSeconds: Double,
-                            lower: Double, upper: Double, rate: Float, continuousGrains: Boolean): ByteArray? {
+                            lower: Double, upper: Double, rate: Float, pitch: Float, continuousGrains: Boolean): ByteArray? {
                 val toleranceSeconds = 0.5 / shuttleSampleRate.toDouble()
                 var window = sourceWindow
                 if (
@@ -1636,7 +1602,7 @@ internal class TimelineAudioPreviewController(
                 val continuousShift = if (continuousGrains && (magnitude != 1f || retainedShift >= 0.5)) {
                     // A tighter hop at a new rate must still be able to reach the phase
                     // already in the unsubmitted tail. The search keeps its 4 ms hard cap.
-                    val slip = abs(magnitude - shuttleAudibleSpeed(rate)) * SHUTTLE_SOURCE_HOP_SECONDS * shuttleSampleRate
+                    val slip = abs(magnitude - pitch) * SHUTTLE_SOURCE_HOP_SECONDS * shuttleSampleRate
                     ceil(maxOf(slip * 2, retainedShift)).toInt() + 2
                 } else null
                 val measure = budget.phaseAlignmentEnabled && (magnitude > 1f || continuousShift != null) &&
@@ -1662,6 +1628,7 @@ internal class TimelineAudioPreviewController(
                             },
                             maximumContinuousShiftFrames = continuousShift,
                             returned = grainSlot.take(),
+                            pitch = pitch,
                         )
                     }
                 }
@@ -1670,7 +1637,7 @@ internal class TimelineAudioPreviewController(
                     val renderNanos = now - renderStarted
                     val latest = shuttleCommand.get()
                     if (renderNanos >= SHUTTLE_RENDER_DEADLINE_NANOS && latest != null &&
-                        (abs(latest.rate) > 1f || continuousShift != null && shuttleUsesContinuousGrains(latest.rate))) {
+                        (abs(latest.rate) > 1f || continuousShift != null && latest.motion.continuous)) {
                         observeNativeQueue { frames, _, _ ->
                             budget.observeGrainRender(now, now - latest.observedNanos, frames, renderNanos)
                         }
@@ -1680,14 +1647,15 @@ internal class TimelineAudioPreviewController(
             }
 
             while (isShuttleCurrent(token, ordinaryAuthority)) {
+                val observed = shuttleCommand.wakeups.revision
                 checkTransportCurrent()
                 val command = shuttleCommand.get() ?: break
                 if (command.transportEpoch != transportEpoch) throw ShuttleTransportChanged
                 val rate = command.rate
                 val magnitude = abs(rate)
-                val pitch = shuttleAudibleSpeed(rate)
-                val continuousGrains = shuttleUsesContinuousGrains(rate, pitch)
-                val useUnityStream = unityMode.usesUnityStream(rate, command.observedNanos, continuousGrains)
+                val pitch = command.motion.pitch
+                val continuousGrains = command.motion.continuous
+                val useUnityStream = unityMode.usesUnityStream(command.motion, command.observedNanos)
                 // The gesture already has a dead zone. Any reported nonzero rate can
                 // audition once, then sparse playback waits for actual source movement.
                 if (magnitude == 0f) {
@@ -1701,7 +1669,7 @@ internal class TimelineAudioPreviewController(
                     budget.discardUnityPressure()
                     previousDirection = 0
                     settleWriteIdle()
-                    Thread.sleep(8L)
+                    shuttleCommand.wakeups.awaitChange(observed)
                     continue
                 }
 
@@ -1764,7 +1732,10 @@ internal class TimelineAudioPreviewController(
                         write(unityTail.finishWhenWaiting(now, commandAge))
                         // A scheduling/lookahead wait is not proof that output is no longer owed.
                         if (admittedUpper <= admittedLower) settleWriteIdle()
-                        Thread.sleep(if (commandAge > SHUTTLE_UNITY_PROJECTION_NANOS) 8L else 2L)
+                        // Once projection and the pending taper have both expired,
+                        // another poll cannot move this cursor without a new gesture.
+                        if (commandAge > SHUTTLE_UNITY_PROJECTION_NANOS) shuttleCommand.wakeups.awaitChange(observed)
+                        else Thread.sleep(2L)
                         continue
                     }
                     if (block.fadeIn) write(unityTail.finish())
@@ -1784,7 +1755,7 @@ internal class TimelineAudioPreviewController(
                         unityBlocksSinceObservation = 0
                         val sampledAt = shuttleNowNanos()
                         val latest = shuttleCommand.get()
-                        if (latest != null && shuttleUsesUnityStream(latest.rate)) {
+                        if (latest != null && latest.motion.unity) {
                             observeNativeQueue { frames, underruns, playedFrames ->
                                 budget.observeUnity(sampledAt, sampledAt - latest.observedNanos, frames, underruns)
                                 if (budget.extraUnityLookaheadFrames > 0) {
@@ -1848,7 +1819,8 @@ internal class TimelineAudioPreviewController(
                         lastWaitWasFresh = fresh
                         onShuttleTargetWait.invoke(rate)
                     }
-                    Thread.sleep(if (plan and ShuttlePcmNative.SHORT_WAIT != 0) 2L else 8L)
+                    if (plan and ShuttlePcmNative.PARK != 0) shuttleCommand.wakeups.awaitChange(observed)
+                    else Thread.sleep(if (plan and ShuttlePcmNative.SHORT_WAIT != 0) 2L else 8L)
                     continue
                 }
                 val anchor = Double.fromBits(grainInterval[0])
@@ -1863,7 +1835,7 @@ internal class TimelineAudioPreviewController(
                     continue
                 }
 
-                val accelerated = renderGrain(start, end, anchor, lower, upper, rate, continuousGrains)
+                val accelerated = renderGrain(start, end, anchor, lower, upper, rate, pitch, continuousGrains)
                 if (accelerated == null) {
                     finishPendingTail()
                     previousAnchorSeconds = null
@@ -1932,7 +1904,10 @@ internal class TimelineAudioPreviewController(
                 // Register quiet proof before detaching: ordinary resume must never see a
                 // ticketless retiring track after its authority registration disappears.
                 track?.let { quietOwner(it).retire() }
-                authorityHandle?.let { ordinaryAuthority?.detach(it) }
+                authorityHandle?.let {
+                    ordinaryAuthority?.detach(it)
+                    shuttleCommand.wakeups.signal()
+                }
                 // Register proof ownership before a fallback can request normal playback.
                 failure?.let { error ->
                     postShuttleFailureRecovery(token, ordinaryAuthority, onFailureAfterStart, error, startedCallbackSent,

@@ -345,6 +345,9 @@ class ReliabilityInstrumentation : Instrumentation() {
             } else if (requestedTest == "recording_name_matrix") {
                 executed++
                 verifyRecordingNameMatrix(report)
+            } else if (requestedTest == "shuttle_idle_costs") {
+                executed++
+                verifyShuttleIdleCosts(report)
             } else if (requestedTest == "shuttle_grain_costs") {
                 executed++
                 verifyShuttleGrainCosts(report)

@@ -580,27 +580,16 @@ internal fun recordingDatabaseMigrationSteps(
     oldVersion: Int,
     newVersion: Int,
 ): List<RecordingDatabaseMigrationStep> {
-    require(oldVersion > 0) { "Invalid recording database version: $oldVersion" }
-    require(newVersion >= oldVersion) { "Database downgrade is not a migration" }
-    require(newVersion <= RecordingDatabase.DATABASE_VERSION) {
-        "Unsupported future recording database version: $newVersion"
-    }
-    if (oldVersion == newVersion) return emptyList()
-    return buildList {
-        if (oldVersion < 2 && newVersion >= 2) {
-            add(RecordingDatabaseMigrationStep.ADD_LAST_SEEN)
-            add(RecordingDatabaseMigrationStep.ADD_MISSING_SINCE)
-        }
-        if (oldVersion < 3 && newVersion >= 3) {
-            add(RecordingDatabaseMigrationStep.ADD_FILE_IDENTITY)
-        }
-        if (oldVersion < 4 && newVersion >= 4) {
-            add(RecordingDatabaseMigrationStep.ADD_WAVEFORM_CACHE)
-        }
-        if (oldVersion < 5 && newVersion >= 5) {
-            add(RecordingDatabaseMigrationStep.ADD_STORAGE_TYPE_CODE)
+    val steps = CatalogWire.migration(oldVersion, newVersion)
+    require(steps >= 0) {
+        when (steps) {
+            -1 -> "Invalid recording database version: $oldVersion"
+            -2 -> "Database downgrade is not a migration"
+            else -> "Unsupported future recording database version: $newVersion"
         }
     }
+    if (steps == 0) return emptyList()
+    return RecordingDatabaseMigrationStep.entries.filterIndexed { index, _ -> steps and (1 shl index) != 0 }
 }
 
 internal fun recordingDatabaseMigrationSql(
@@ -663,25 +652,24 @@ internal fun resolveRecordingCatalogStorageType(
     storageCode: Int,
     legacyValue: String?,
 ): RecordingStorageType? {
-    val encoded = RecordingStorageType.fromStorageCode(storageCode)
-    val legacyText = legacyValue?.takeIf { it.isNotBlank() } ?: return encoded
-    val legacy = RecordingStorageType.fromLegacyName(legacyText)
-        ?: legacyText.toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
-        ?: return null
-    return when {
-        encoded == null -> legacy
-        encoded == legacy -> encoded
+    val legacy = legacyValue?.takeUnless { it.isBlank() }
+    val code = CatalogWire.storage(storageCode, legacy)
+    // Non-ASCII digits must be accepted by the running platform's Character.digit.
+    val resolved = if (code == -1) {
+        CatalogWire.storage(storageCode, legacy?.toIntOrNull()?.toString() ?: return null)
+    } else code
+    return when (resolved) {
+        1 -> RecordingStorageType.FILE
+        2 -> RecordingStorageType.DOCUMENT
+        3 -> RecordingStorageType.MEDIASTORE
         else -> null
     }
 }
 
 internal const val MAX_RECORDING_CATALOG_DIRECTORY_QUERY_ARGS = 900
 
-internal fun recordingCatalogOutsideDirectoriesSelection(directoryCount: Int): String {
-    require(directoryCount in 1..MAX_RECORDING_CATALOG_DIRECTORY_QUERY_ARGS)
-    return RecordingDatabase.COLUMN_DIRECTORY_ID + " NOT IN (" +
-        List(directoryCount) { "?" }.joinToString(", ") + ")"
-}
+internal fun recordingCatalogOutsideDirectoriesSelection(directoryCount: Int): String =
+    requireNotNull(CatalogWire.outside(directoryCount)) { "Failed requirement." }
 
 internal const val MAX_RECORDING_CATALOG_INITIAL_CAPACITY = 1_024
 internal const val MAX_RECORDING_CATALOG_TEXT_CHARS = 32 * 1_024
@@ -792,15 +780,10 @@ internal fun recordingCatalogCoreFieldsAreValid(
     createdAtMillis: Long,
     lastSeenAtMillis: Long,
     missingSinceMillis: Long?,
-): Boolean = !id.isNullOrBlank() &&
-    !displayName.isNullOrBlank() &&
-    !directoryId.isNullOrBlank() &&
-    startedAtMillis >= 0L &&
-    durationMillis >= 0L &&
-    sizeBytes >= 0L &&
-    createdAtMillis >= 0L &&
-    lastSeenAtMillis >= 0L &&
-    (missingSinceMillis == null || missingSinceMillis >= 0L)
+): Boolean = CatalogWire.core(
+    !id.isNullOrBlank() && !displayName.isNullOrBlank() && !directoryId.isNullOrBlank(),
+    startedAtMillis, durationMillis, sizeBytes, createdAtMillis, lastSeenAtMillis, missingSinceMillis ?: 0L,
+)
 
 internal fun recordingCatalogLocationIsValid(
     storageType: RecordingStorageType,
@@ -845,19 +828,21 @@ private fun readRecordings(
     fun textColumn(index: Int, maxChars: Int = MAX_RECORDING_CATALOG_TEXT_CHARS): String? =
         recordingCatalogTextColumn(cursor.getType(index), maxChars) { cursor.getString(index) }
 
-    fun integerColumn(index: Int): Long? =
-        recordingCatalogIntegerColumn(cursor.getType(index)) { cursor.getLong(index) }
+    // Required geometry is nonnegative. A negative sentinel avoids boxing every Long
+    // and still rejects a wrong SQLite type without attempting a coercing cursor read.
+    fun requiredInteger(index: Int): Long =
+        if (cursor.getType(index) == Cursor.FIELD_TYPE_INTEGER) cursor.getLong(index) else -1L
 
     val result = ArrayList<RecordingEntity>(recordingCatalogInitialCapacity(cursor.count))
     while (cursor.moveToNext()) {
         val id = textColumn(idIndex)
         val displayName = textColumn(displayNameIndex)
         val directoryId = textColumn(directoryIdIndex)
-        val startedAtMillis = integerColumn(startedAtMillisIndex)
-        val durationMillis = integerColumn(durationMillisIndex)
-        val sizeBytes = integerColumn(sizeBytesIndex)
-        val createdAtMillis = integerColumn(createdAtMillisIndex)
-        val lastSeenAtMillis = integerColumn(lastSeenAtMillisIndex)
+        val startedAtMillis = requiredInteger(startedAtMillisIndex)
+        val durationMillis = requiredInteger(durationMillisIndex)
+        val sizeBytes = requiredInteger(sizeBytesIndex)
+        val createdAtMillis = requiredInteger(createdAtMillisIndex)
+        val lastSeenAtMillis = requiredInteger(lastSeenAtMillisIndex)
         val missingSinceMillis = when (cursor.getType(missingSinceMillisIndex)) {
             Cursor.FIELD_TYPE_NULL -> null
             Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(missingSinceMillisIndex)
@@ -867,9 +852,7 @@ private fun readRecordings(
             }
         }
 
-        if (startedAtMillis == null || durationMillis == null || sizeBytes == null ||
-            createdAtMillis == null || lastSeenAtMillis == null ||
-            !recordingCatalogCoreFieldsAreValid(
+        if (!recordingCatalogCoreFieldsAreValid(
                 id = id,
                 displayName = displayName,
                 directoryId = directoryId,
@@ -885,8 +868,10 @@ private fun readRecordings(
             continue
         }
 
-        val storageCode = integerColumn(storageTypeCodeIndex)
-        if (storageCode == null || storageCode !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+        // Unlike geometry, an unknown negative code may be repaired by a valid legacy name.
+        val storageCode = if (cursor.getType(storageTypeCodeIndex) == Cursor.FIELD_TYPE_INTEGER)
+            cursor.getLong(storageTypeCodeIndex) else Long.MIN_VALUE
+        if (storageCode !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
             Log.w("RecordingDatabase", "Skipping catalog row with malformed storage code: $id")
             continue
         }

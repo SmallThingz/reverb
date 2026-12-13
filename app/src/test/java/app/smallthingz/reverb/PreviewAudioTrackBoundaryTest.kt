@@ -611,6 +611,42 @@ class PreviewAudioTrackBoundaryTest {
         assertEquals(listOf("write", "pause", "flush", "release"), PreviewBoundaryTrackShadow.single().events.map { it.first })
     }
 
+    @Test fun drainedShuttleParksUntilChangedThenReleasesOnCancellationOrAuthorityRevocation() {
+        for (revoke in listOf(false, true)) {
+            val clock = java.util.concurrent.atomic.AtomicLong()
+            val waits = java.util.concurrent.LinkedBlockingQueue<Thread>()
+            fixture(false, shuttleSource = true, shuttleClock = clock::get,
+                onShuttleTargetWait = { waits.offer(Thread.currentThread()) }) { controller, recording ->
+                val authority = RecordingScrubAuthority(RecordingScrubKey(7L, 3L))
+                val started = CountDownLatch(1)
+                fun awaitDrained() {
+                    val worker = checkNotNull(waits.poll(10, TimeUnit.SECONDS)) { "Missing fresh wait" }
+                    clock.addAndGet(32_000_000L)
+                    assertSame("Missing stale wait", worker, waits.poll(10, TimeUnit.SECONDS))
+                    val deadline = HostTestDeadline(10_000)
+                    while (worker.state != Thread.State.WAITING && deadline.hasTimeLeft()) Thread.sleep(1L)
+                    assertEquals("No timer should be armed once the tail drains", Thread.State.WAITING, worker.state)
+                }
+                controller.startRecordingShuttle(RuntimeEnvironment.getApplication(), recording, .010, .91f,
+                    onStarted = { started.countDown() }, fromSeconds = .010, untilSeconds = .070,
+                    ordinaryAuthority = authority)
+                awaitMain(started)
+                awaitDrained()
+                val track = PreviewBoundaryTrackShadow.single()
+                val first = track.acceptedBytes()
+                assertTrue(first.isNotEmpty())
+                controller.updateShuttle(.040, .89f, .010, .070)
+                awaitDrained()
+                val second = track.acceptedBytes()
+                assertTrue(second.size > first.size)
+                assertArrayEquals(first, second.copyOf(first.size))
+                if (revoke) authority.revoke() else controller.stopShuttle()
+                await(PreviewBoundaryTrackShadow.released, "idle track release")
+                assertArrayEquals(second, track.acceptedBytes())
+            }
+        }
+    }
+
     @Test fun replacementSourceOpenFailureRequestsRecoveryAfterAcknowledgedSuspension() {
         val originalWaiting = CountDownLatch(1)
         val originalCanExit = CountDownLatch(1)

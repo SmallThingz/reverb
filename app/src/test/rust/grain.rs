@@ -44,3 +44,33 @@ fn stale_command_can_prime_once_but_not_drive_open_loop() {
     assert_eq!((from, to), (0.976, 1.0));
     assert_ne!(step(true).0 & grain::WAIT, 0);
 }
+
+#[test]
+fn gestures_keep_queued_direction_across_invalid_rate_and_stop() {
+    let grant = |rate, old| grain::command(rate, true, 0.0, 6.0, 0.0, 6.0, old);
+    let flags = |word: i64| word >> 56;
+    for rate in [0.0, -0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        let stopped = grant(rate, -1);
+        assert_eq!(flags(stopped), 0);
+        assert_eq!(stopped as u32, if rate.is_finite() { rate.to_bits() } else { 0 });
+    }
+    assert_eq!(flags(grant(1.0, -1)), 2 | 4 | 8 | 16 | 32);
+    assert_eq!(flags(grant(-1.0, 0)), 16 | 32);
+    assert_eq!(flags(grain::command(0.25, true, 0.1, 6.0, 0.0, 5.0, 1)), 2 | 4);
+    assert_eq!(grant(f32::MAX, 0) as u32, 4096_f32.to_bits());
+    assert_eq!(grant(-f32::MAX, 0) as u32, (-4096_f32).to_bits());
+}
+
+#[test]
+fn parking_never_suppresses_a_prime_or_fresh_deadline() {
+    for age in [-1, 0, 23_999_999, 24_000_000, 24_000_001, i64::MAX] {
+        for rate in [-9.0, -0.9, 0.2, 0.9, 1.5, 4.0] {
+            for primed in [false, true] {
+                let flags = grain::plan(0.5, 0.0, 1.0, rate, 1.0, true, age,
+                    0, primed, 0.5, f64::NAN, f64::NAN).0;
+                assert_eq!(flags & grain::PARK != 0, primed && age >= 24_000_000);
+                if flags & grain::PARK != 0 { assert_ne!(flags & grain::WAIT, 0); }
+            }
+        }
+    }
+}

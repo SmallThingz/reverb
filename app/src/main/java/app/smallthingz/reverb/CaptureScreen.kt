@@ -257,23 +257,20 @@ internal sealed interface CaptureSaveStatus {
 internal fun markExportCancelRequested(status: CaptureSaveStatus?): CaptureSaveStatus? =
     if (status is CaptureSaveStatus.Saving) status.copy(cancellable = false) else status
 
-internal fun reconcileCaptureExportStatus(
-    exporting: Boolean,
-    receiverAttached: Boolean,
-    status: CaptureSaveStatus?,
-    cancellable: Boolean = true,
-): CaptureSaveStatus? = when {
-    exporting && status == null -> CaptureSaveStatus.Saving(cancellable = cancellable)
-    exporting && status is CaptureSaveStatus.Saving && status.cancellable && !cancellable -> status.copy(cancellable = false)
-    !exporting && !receiverAttached && status is CaptureSaveStatus.Saving -> null
-    else -> status
-}
+internal fun homeFeedbackFlags(exporting: Boolean, attached: Boolean, status: CaptureSaveStatus?): Int =
+    (if (exporting) 1024 else 0) or (if (attached) 2048 else 0) or when (status) {
+        null -> 0
+        is CaptureSaveStatus.Saving -> if (status.cancellable) 4096 else 8192
+        is CaptureSaveStatus.Saved -> 12288
+    }
 
-internal fun captureExportUiBusy(
-    exporting: Boolean,
-    receiverAttached: Boolean,
-    status: CaptureSaveStatus?,
-): Boolean = exporting || (receiverAttached && status is CaptureSaveStatus.Saving)
+internal inline fun homeFeedback(plan: Int, status: CaptureSaveStatus?, cancellable: () -> Boolean): CaptureSaveStatus? =
+    when (plan ushr 6 and 3) {
+        1 -> CaptureSaveStatus.Saving(cancellable())
+        2 -> if (cancellable()) status else markExportCancelRequested(status)
+        3 -> null
+        else -> status
+    }
 
 internal fun captureServiceInteractionReady(
     serviceConnected: Boolean,

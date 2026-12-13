@@ -48,6 +48,7 @@ internal object ShuttlePcmNative {
     const val SHORT_WAIT = 16
     const val BOUNDARY = 32
     const val ISOLATE = 64
+    const val PARK = 128
 
     // Positions are full-precision seconds; NaN represents an absent anchor.
     external fun grainStep(
@@ -59,6 +60,10 @@ internal object ShuttlePcmNative {
     external fun pressure(
         state: LongArray, sampleRate: Int, event: Int, now: Long, age: Long, queued: Long, sample: Long,
     ): Boolean
+
+    external fun commandStep(
+        rate: Float, bounded: Boolean, start: Double, end: Double, oldStart: Double, oldEnd: Double, direction: Int,
+    ): Long
 
     external fun unityStep(
         sampleRate: Int, reverse: Boolean, anchored: Boolean, previous: Long,

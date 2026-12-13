@@ -9,6 +9,7 @@ import smallthingz.ui.runtime.withFrameNanos
 import smallthingz.ui.platform.AccessibilityManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import app.smallthingz.reverb.ReverbService.BufferSlot
 import app.smallthingz.reverb.nativeui.ReverbHomeActions
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,6 +134,7 @@ internal class NativeCaptureUiOwner(
     private val bookkeeping = Bookkeeping()
     private val mutableState = MutableStateFlow(snapshot())
     val state: StateFlow<NativeCaptureUiState> = mutableState.asStateFlow()
+    private val clock = DisplayClock()
     private var clearPoll: Job? = null
     private var clearPollService: ReverbService? = null
     private var clearPollOperationId: Long? = null
@@ -162,6 +165,8 @@ internal class NativeCaptureUiOwner(
     fun attach() {
         check(screenAlive.get() && !attached)
         attached = true
+        view.addOnAttachStateChangeListener(clock)
+        lifecycleOwner.lifecycle.addObserver(clock)
         view.viewTreeObserver.addOnWindowFocusChangeListener(focus)
         binding = serviceUiOwner.bind(context, lifecycleOwner, view, screenAlive::get,
             object : CaptureServiceUiOwner.BindingCallbacks {
@@ -211,18 +216,48 @@ internal class NativeCaptureUiOwner(
                 }
             }
         }
-        scope.launch {
-            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
-                    service?.let { recorder ->
-                        requestRecorderState(recorder, periodic = true)
-                        recorder.consumePendingError()?.let { errorMessage = it; publish() }
-                    }
-                    delay(500L)
-                }
+        publish()
+    }
+
+    /** Only the UI owns these ticks. No idle wakeups waiting for a service.
+     * Keep a single callback rather than allocating a continuation every tick. */
+    private inner class DisplayClock : Runnable, View.OnAttachStateChangeListener, LifecycleEventObserver {
+        var plan = 0
+            private set
+
+        fun update(connected: Boolean = false) {
+            if (plan != 0) view.removeCallbacks(this)
+            plan = LibraryRouter.route(0x484f0002, (if (attached && screenAlive.get()) 1 else 0) or
+                (if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) 2 else 0) or
+                (if (view.isAttachedToWindow) 4 else 0) or (if (service != null) 8 else 0) or
+                (if (connected) 16 else 0))
+            if (plan != 0) view.postDelayed(this, if (plan and (1 shl 20) != 0) 0L else (plan and 1023).toLong())
+            restartClearPoll()
+        }
+
+        fun park() {
+            view.removeCallbacks(this)
+            plan = 0
+            restartClearPoll()
+        }
+
+        override fun onViewAttachedToWindow(v: View) = update()
+        override fun onViewDetachedFromWindow(v: View) = park()
+        override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> update()
+                Lifecycle.Event.ON_PAUSE -> park()
+                else -> Unit
             }
         }
-        publish()
+
+        override fun run() {
+            val recorder = service ?: return
+            if (plan == 0 || !scope.isActive) return
+            view.postDelayed(this, (plan and 1023).toLong())
+            requestRecorderState(recorder, periodic = true)
+            recorder.consumePendingError()?.let { errorMessage = it; publish() }
+        }
     }
 
     /** The navigation host calls this after visibility changes; it never starts/stops capture. */
@@ -306,7 +341,10 @@ internal class NativeCaptureUiOwner(
         captureCommandOwner = CaptureCommandUiOwner()
         pendingStatePoll = null
         service = next
-        if (attached && screenAlive.get()) replaceLeases()
+        if (attached && screenAlive.get()) {
+            replaceLeases()
+            clock.update(connected = next != null)
+        }
     }
     private fun replaceLeases() {
         foreground?.close()
@@ -394,7 +432,8 @@ internal class NativeCaptureUiOwner(
                     commandGeneration, bookkeeping.latestListeningCommandGeneration,
                     homeBufferFlags(retentionMode, oneShotIsEnabled, oneShotIsFull, loopingIsEnabled) or
                         homeSelectionFlags(bookkeeping.hasRecorderSelectionBaseline, bufferSelection != null,
-                            isListening, listeningEnabled, activeBufferSlot, activeBuffer))
+                            isListening, listeningEnabled, activeBufferSlot, activeBuffer) or
+                        homeFeedbackFlags(exporting, bookkeeping.activeSaveReceiver != null, saveStatus))
                 if (plan < 0) return
                 bookkeeping.latestListeningCommandGeneration = commandGeneration
                 isListening = listeningEnabled
@@ -405,10 +444,8 @@ internal class NativeCaptureUiOwner(
                 oneShotFull = plan and 4 != 0
                 loopingEnabled = plan and 8 != 0
                 resolvedRetentionMode = retentionMode
-                val receiverAttached = bookkeeping.activeSaveReceiver != null
-                saveStatus = reconcileCaptureExportStatus(exporting, receiverAttached, saveStatus,
-                    cancellable = recorder.currentExportCancellable())
-                isSaving = captureExportUiBusy(exporting, receiverAttached, saveStatus)
+                saveStatus = homeFeedback(plan, saveStatus) { recorder.currentExportCancellable() }
+                isSaving = plan and 256 != 0
                 serviceStateHydrated = true
                 bufferSelection = when (plan and 48) {
                     16 -> checkNotNull(activeBufferSlot)
@@ -430,13 +467,14 @@ internal class NativeCaptureUiOwner(
         if (this.bytes == bytes && this.seconds.toBits() == seconds.toBits()) this else BufferMetrics(seconds, bytes)
 
     private fun restartClearPoll() {
-        val recorder = service
+        val recorder = if (clock.plan == 0) null else service
         val operationId = activeClearOperationId
         if (recorder == clearPollService && operationId == clearPollOperationId) return
         clearPollService = recorder
         clearPollOperationId = operationId
         clearPoll?.cancel(); clearPoll = null
         if (recorder == null || operationId == null) return
+        val interval = (clock.plan ushr 10 and 1023).toLong()
         clearPoll = scope.launch {
             while (service === recorder && activeClearOperationId == operationId) {
                 val status = recorder.currentBufferClearStatus()
@@ -462,7 +500,7 @@ internal class NativeCaptureUiOwner(
                     return@launch
                 }
                 publish()
-                delay(100L)
+                delay(interval)
             }
         }
     }
@@ -677,6 +715,9 @@ internal class NativeCaptureUiOwner(
 
     override fun close() {
         if (!screenAlive.compareAndSet(true, false)) return
+        clock.park()
+        lifecycleOwner.lifecycle.removeObserver(clock)
+        view.removeOnAttachStateChangeListener(clock)
         pendingStatePoll = null
         captureCommandOwner.retire()
         scope.cancel()

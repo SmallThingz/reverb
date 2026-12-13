@@ -37,3 +37,16 @@ internal fun captureResolvedBufferState(
         homeBufferFlags(retentionMode, oneShotEnabled, oneShotFull, loopingEnabled))
     return CaptureResolvedBufferState(plan and 2 != 0, plan and 4 != 0, plan and 8 != 0)
 }
+
+internal fun reconcileCaptureExportStatus(
+    exporting: Boolean,
+    receiverAttached: Boolean,
+    status: CaptureSaveStatus?,
+    cancellable: Boolean = true,
+): CaptureSaveStatus? {
+    val plan = LibraryRouter.homeSnapshot(0, 0, 0, 0, homeFeedbackFlags(exporting, receiverAttached, status))
+    return homeFeedback(plan, status) { cancellable }
+}
+
+internal fun captureExportUiBusy(exporting: Boolean, receiverAttached: Boolean, status: CaptureSaveStatus?): Boolean =
+    LibraryRouter.homeSnapshot(0, 0, 0, 0, homeFeedbackFlags(exporting, receiverAttached, status)) and 256 != 0

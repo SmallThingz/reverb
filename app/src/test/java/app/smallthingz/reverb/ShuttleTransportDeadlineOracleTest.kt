@@ -70,14 +70,14 @@ class ShuttleTransportDeadlineOracleTest {
 
     @Test fun reversalThroughZeroRequiresNewQueueBeforeTheFirstOppositeRead() {
         for (direction in listOf(1, -1)) {
-            val initial = ShuttlePlaybackAdmission(1.0, 4.0, 0).updated(1.0, 4.0, direction.toFloat())
-            val faster = initial.updated(1.0, 4.0, direction * 12f)
-            assertFalse(faster.requiresRetirementOf(initial))
-            val parked = faster.updated(1.0, 4.0, 0f)
-            assertFalse(parked.requiresRetirementOf(faster))
+            val initial = ShuttleCommand(2.0, direction.toFloat(), 1.0, 4.0, null) { 0L }
+            val faster = ShuttleCommand(2.0, direction * 12f, 1.0, 4.0, initial) { 1L }
+            assertFalse(faster.motion.retires)
+            val parked = ShuttleCommand(2.0, 0f, 1.0, 4.0, faster) { 2L }
+            assertFalse(parked.motion.retires)
             assertNull(nextShuttleSourceAnchorSeconds(2.0, 2.0, 0f))
-            val reversed = parked.updated(1.0, 4.0, -direction.toFloat())
-            assertTrue(reversed.requiresRetirementOf(parked))
+            val reversed = ShuttleCommand(2.0, -direction.toFloat(), 1.0, 4.0, parked) { 3L }
+            assertTrue(reversed.motion.retires)
             val requestedAnchor = if (direction > 0) 2.375 else 1.625
             assertEquals(requestedAnchor, requireNotNull(nextShuttleSourceAnchorSeconds(null, requestedAnchor,
                 -direction.toFloat())), 0.0)

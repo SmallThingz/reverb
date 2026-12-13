@@ -2,6 +2,10 @@ package app.smallthingz.reverb
 
 import android.app.Activity
 import android.app.Application
+import android.content.ComponentName
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.ServiceConnection
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -161,6 +165,8 @@ class NativeCaptureBufferRestorationTest {
         }
     }
 
+    @Test fun displayClockParksOfflinePausedAndDetachedAndResumesOnce() = withFixture { it.verifyClock() }
+
     private fun withFixture(block: (Fixture) -> Unit) {
         val root = temporary.newFolder()
         val previousRoot = ServiceStateOsShadow.fixtureRoot
@@ -232,6 +238,69 @@ class NativeCaptureBufferRestorationTest {
             } finally {
                 board.removeView(main)
             }
+        }
+
+        fun verifyClock() {
+            lateinit var connection: ServiceConnection
+            val context = object : ContextWrapper(activity.get()) {
+                override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+                    connection = conn
+                    return true
+                }
+                override fun unbindService(conn: ServiceConnection) { assertSame(connection, conn) }
+            }
+            val component = ComponentName(context, ReverbService::class.java)
+            val root = FrameLayout(context)
+            board.addView(root)
+            val handler = checkNotNull(root.handler)
+            val owner = NativeCaptureUiOwner(context, lifecycleOwner, root, scope, accessibilityManager = null,
+                isSaveFeedbackVisible = { true }, onRecordingSaved = {}, onOpenLibrary = {}, onOpenBufferSettings = {})
+            val tick = field<Runnable>(owner, "clock")
+            val main = shadowOf(looper)
+            fun running() {
+                assertTrue(handler.hasCallbacks(tick))
+                assertTrue(field<Job>(owner, "clearPoll").isActive)
+                assertEquals(88L, owner.state.value.clearStatus?.operationId)
+            }
+            fun parked() {
+                assertFalse(handler.hasCallbacks(tick))
+                assertNull(field<Job?>(owner, "clearPoll"))
+                val before = audioPosts
+                main.idleFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(before, audioPosts)
+            }
+            owner.use {
+                owner.attach()
+                lifecycleOwner.lifecycle.currentState = Lifecycle.State.RESUMED
+                parked()
+                fun connect() {
+                    setServiceField("bufferClearStatus", BufferClearStatus(88L, LOOPING, BufferClearPhase.RUNNING))
+                    connection.onServiceConnected(component, service.BackgroundRecorderBinder())
+                    main.idle()
+                    assertTrue(owner.state.value.body.serviceStateHydrated)
+                    running()
+                    val before = audioPosts
+                    main.idleFor(499, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    assertEquals(before, audioPosts)
+                    main.idleFor(1, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    assertEquals(before + 1, audioPosts)
+                }
+                connect()
+                lifecycleOwner.lifecycle.currentState = Lifecycle.State.STARTED
+                parked()
+                lifecycleOwner.lifecycle.currentState = Lifecycle.State.RESUMED
+                main.idle()
+                running()
+                board.removeView(root)
+                parked()
+                board.addView(root)
+                main.idle()
+                running()
+                connection.onServiceDisconnected(component)
+                parked()
+                connect()
+            }
+            parked()
         }
 
         fun poll(owner: NativeCaptureUiOwner) {

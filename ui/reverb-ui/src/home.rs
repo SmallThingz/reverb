@@ -35,7 +35,29 @@ pub fn snapshot(connection: i64, current: i64, generation: i64, latest: i64, fac
     } else if has(LISTENING | ACTIVE) && (!has(WAS_LISTENING) || has(SWITCHED)) {
         result |= FOLLOW_ACTIVE;
     }
-    result
+    // Export presentation shares the same freshness check. Query the service's
+    // cancellation lock only on a cancellable or newly discovered active save.
+    let exporting = has(1024);
+    let attached = has(2048);
+    let status = facts >> 12 & 3;
+    let saving = status == 1 || status == 2;
+    let feedback = match (exporting, status) {
+        (true, 0) => 1,                   // discovered save
+        (true, 1) => 2,                   // cancellable; may become locked, never the reverse
+        (false, 1 | 2) if !attached => 3, // no receiver remains to clear the chip
+        _ => 0,
+    };
+    result | (feedback << 6) | (i32::from(exporting || attached && saving) << 8)
+}
+
+/// No background UI heartbeat. A connection callback explicitly hydrates
+/// immediately, so only view reattachment or foregrounding needs a prompt poll.
+pub fn clock(facts: i32) -> i32 {
+    if facts & 15 != 15 {
+        return 0;
+    }
+    let refresh = facts & 16 == 0;
+    500 | (100 << 10) | (i32::from(refresh) << 20)
 }
 
 /// Sixteen immutable two-bit poses for native flip frames. Compute once; no
@@ -77,6 +99,44 @@ pub fn surface(facts: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_timer_for_retired_background_detached_or_disconnected_home() {
+        for flags in 0..32 {
+            let period = clock(flags);
+            if flags & 15 != 15 {
+                assert_eq!(period, 0);
+            } else {
+                assert_eq!(period & 1023, 500);
+                assert_eq!((period >> 10) & 1023, 100);
+                assert_eq!(period >> 20 != 0, flags & 16 == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_never_unlocks_or_clobbers_a_saved_receipt() {
+        for status in 0..4 {
+            for flags in 0..4 {
+                let sample = (status << 12) | (flags << 10);
+                let plan = snapshot(0, 0, 0, 0, sample);
+                let saving = matches!(status, 1 | 2);
+                let busy = flags & 1 != 0 || flags & 2 != 0 && saving;
+                assert_eq!(plan & 256 != 0, busy);
+                assert_eq!(
+                    plan >> 6 & 3,
+                    if flags & 1 != 0 && status < 2 {
+                        status + 1
+                    } else if flags == 0 && saving {
+                        3
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(snapshot(0, 1, 0, 0, sample), -1);
+            }
+        }
+    }
 
     #[test]
     fn restored_page_is_not_a_recorder_command() {

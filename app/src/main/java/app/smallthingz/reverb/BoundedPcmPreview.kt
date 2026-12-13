@@ -7,23 +7,71 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
-/** The last nonzero direction also owns audio already queued when motion passes through zero. */
-internal data class ShuttlePlaybackAdmission(
-    val startSeconds: Double,
-    val endSeconds: Double,
-    val direction: Int,
-) {
-    fun updated(startSeconds: Double, endSeconds: Double, rate: Float) = ShuttlePlaybackAdmission(
-        startSeconds, endSeconds, when {
-            rate > 0f -> 1
-            rate < 0f -> -1
-            else -> direction
-        },
-    )
+/** The primitive commandStep result is stored inline, including direction through a stop. */
+@JvmInline
+internal value class ShuttleMotion(private val bits: Long) {
+    val rate: Float get() = Float.fromBits(bits.toInt())
+    val pitch: Float get() = Float.fromBits(1f.toRawBits() + ((bits ushr 32).toInt() and 0xffffff))
+    private val flags: Int get() = (bits ushr 56).toInt()
+    val direction: Int get() = (flags and 3) - 1
+    val retires: Boolean get() = flags and 4 != 0
+    val reverses: Boolean get() = flags and 8 != 0
+    val unity: Boolean get() = flags and 16 != 0
+    val continuous: Boolean get() = flags and 32 != 0
 
-    fun requiresRetirementOf(previous: ShuttlePlaybackAdmission): Boolean =
-        startSeconds > previous.startSeconds || endSeconds < previous.endSeconds ||
-            (previous.direction != 0 && direction != 0 && direction != previous.direction)
+    companion object {
+        fun standalone(rate: Float, bounded: Boolean = false) =
+            ShuttleMotion(ShuttlePcmNative.commandStep(rate, bounded, 0.0, 0.0, 0.0, 0.0, 0))
+    }
+}
+
+/** Published atomically. Neither the preceding command nor the clock is retained. */
+internal class ShuttleCommand(
+    at: Double, sourceRate: Float, from: Double, until: Double, previous: ShuttleCommand?, clock: () -> Long,
+) {
+    val startSeconds = from.coerceAtLeast(0.0)
+    val endSeconds = until.coerceAtLeast(from)
+    val motion: ShuttleMotion = ShuttleMotion(ShuttlePcmNative.commandStep(sourceRate, true, startSeconds, endSeconds,
+        previous?.startSeconds ?: startSeconds, previous?.endSeconds ?: endSeconds, if (previous == null) 0 else previous.motion.direction))
+    val positionSeconds = sanitizedShuttlePositionSeconds(at)
+    val rate get() = motion.rate
+    val observedNanos = clock()
+    val transportEpoch: Long = (previous?.transportEpoch ?: 0L) + if (motion.retires) 1L else 0L
+}
+
+/** Sample before validating the command, transport and authority. A signal
+ * before wait is remembered; wait releases the only lock held here. Native
+ * retirement handles retain only this counter, not a command, track or UI. */
+internal class ShuttleWakeups {
+    private val monitor = Object()
+    private var waiters = 0
+    @Volatile var revision = 0L
+        private set
+
+    fun signal() = synchronized(monitor) {
+        revision++
+        if (waiters != 0) monitor.notifyAll()
+    }
+
+    fun awaitChange(observed: Long) = synchronized(monitor) {
+        waiters++
+        try {
+            while (observed == revision) monitor.wait()
+        } finally {
+            waiters--
+        }
+    }
+}
+
+/** One latest immutable command. Reading the audio path never takes the monitor. */
+internal class ShuttleCommands {
+    val wakeups = ShuttleWakeups()
+    @Volatile private var latest: ShuttleCommand? = null
+    fun get() = latest
+    fun set(next: ShuttleCommand?) {
+        latest = next
+        wakeups.signal()
+    }
 }
 
 /** Worker completion is transport authority even while its UI completion callback is delayed. */

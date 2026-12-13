@@ -747,7 +747,7 @@ object RecordingRepository {
         val intent = createPendingDeletionIntent(context, source) ?: return@runCatching null
         val targetIdentity = target.fileIdentity.takeIf { it.isNotBlank() } ?: return@runCatching null
         val targetDigest = sha256StableRecording(context, target) ?: return@runCatching null
-        if (!pendingDeletionMatchesDigest(intent, targetDigest.byteCount, targetDigest.sha256.toHexString())) {
+        if (!pendingDeletionMatchesDigest(intent, targetDigest)) {
             return@runCatching null
         }
         intent.copy(
@@ -780,7 +780,7 @@ object RecordingRepository {
             fileIdentity = identity,
         )
         val digest = sha256StableRecording(context, target) ?: return@runCatching false
-        pendingDeletionMatchesDigest(intent, digest.byteCount, digest.sha256.toHexString())
+        pendingDeletionMatchesDigest(intent, digest)
     }.getOrDefault(false)
 
     private fun pendingDeletionMatchesCurrentAsset(
@@ -1501,14 +1501,12 @@ internal enum class MoveSourceCleanupAction { DELETE_SOURCE, COMPLETE, KEEP_SOUR
 internal fun moveSourceCleanupAction(
     assetState: RecordingAssetState,
     sameContentAsVerifiedTarget: Boolean,
-): MoveSourceCleanupAction = when (assetState) {
-    RecordingAssetState.MISSING -> MoveSourceCleanupAction.COMPLETE
-    RecordingAssetState.UNAVAILABLE -> MoveSourceCleanupAction.KEEP_SOURCE
-    RecordingAssetState.PRESENT -> if (sameContentAsVerifiedTarget) {
-        MoveSourceCleanupAction.DELETE_SOURCE
-    } else {
-        MoveSourceCleanupAction.KEEP_SOURCE
-    }
+): MoveSourceCleanupAction = when (DeletionWire.replay(
+    assetState == RecordingAssetState.PRESENT, assetState == RecordingAssetState.MISSING, sameContentAsVerifiedTarget,
+)) {
+    DeletionWire.MISSING -> MoveSourceCleanupAction.COMPLETE
+    DeletionWire.PRESENT -> MoveSourceCleanupAction.DELETE_SOURCE
+    else -> MoveSourceCleanupAction.KEEP_SOURCE
 }
 
 private const val PENDING_DELETION_V1_PREFIX = "v1|"
@@ -1540,7 +1538,7 @@ internal fun observeRecordingDeletionProof(
     readStableDigest: () -> CopyDigest?,
 ): RecordingDeletionProof = runCatching {
     val digest = readStableDigest() ?: return@runCatching RecordingDeletionProof.UNAVAILABLE
-    if (pendingDeletionMatchesDigest(original, digest.byteCount, digest.sha256.toHexString())) {
+    if (pendingDeletionMatchesDigest(original, digest)) {
         RecordingDeletionProof.MATCH
     } else RecordingDeletionProof.MISMATCH
 }.onFailure { failureObserved?.invoke(it) }.getOrDefault(RecordingDeletionProof.UNAVAILABLE)
@@ -1576,6 +1574,9 @@ internal fun revalidateConsentedDeletionIntent(
 private object DeletionWire {
     init { System.loadLibrary("reverb_file_move") }
     val encoder: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
+    const val PRESENT = 1
+    const val MISSING = 2
+    external fun replay(present: Boolean, missing: Boolean, evidence: Boolean): Int
     external fun version(source: Int, hasClaimFields: Boolean, token: Boolean, identity: Boolean,
         moving: Boolean, completeTarget: Boolean): Int
     external fun scan(raw: String, torn: Boolean): IntArray?
@@ -1799,6 +1800,15 @@ private fun publishOrphanedDeletionClaim(source: File, claim: File, restoreMove:
     return false
 }
 
+internal fun pendingDeletionMatchesDigest(intent: PendingDeletionIntent, digest: CopyDigest): Boolean {
+    if (intent.byteCount != digest.byteCount) return false
+    if (digest.sha256.size == 32) {
+        val result = CatalogWire.digest(intent.sha256Hex, digest.sha256)
+        if (result != -1) return result == 1
+    }
+    return pendingDeletionMatchesDigest(intent, digest.byteCount, digest.sha256.toHexString())
+}
+
 internal fun pendingDeletionMatchesDigest(
     intent: PendingDeletionIntent,
     byteCount: Long,
@@ -1815,7 +1825,7 @@ internal fun pendingFileDeletionMoveTargetIsCurrent(
     val identity = intent.moveTargetIdentity?.takeIf { it.isNotBlank() } ?: return false
     val current = readFingerprint(File(id)) ?: return false
     return fileIdentityMatches(identity, current.fileKey.orEmpty()) &&
-        pendingDeletionMatchesDigest(intent, current.digest.byteCount, current.digest.sha256.toHexString())
+        pendingDeletionMatchesDigest(intent, current.digest)
 }
 
 internal enum class FileDeletionClaimResult { DELETED, MISMATCH_PRESERVED, RETRY }
@@ -1825,16 +1835,14 @@ internal fun claimedFileReplayRetiresCatalog(result: FileDeletionClaimResult): B
 
 internal enum class ClaimedFileReplayAction { REPLAY, NO_CLAIM, WAIT }
 
-internal fun claimedFileReplayAction(observation: StoragePathObservation): ClaimedFileReplayAction =
-    when (observation.state) {
-        StoragePathState.MISSING -> ClaimedFileReplayAction.NO_CLAIM
-        StoragePathState.UNAVAILABLE -> ClaimedFileReplayAction.WAIT
-        StoragePathState.PRESENT -> if (observation.isRegularFile) {
-            ClaimedFileReplayAction.REPLAY
-        } else {
-            ClaimedFileReplayAction.WAIT
-        }
-    }
+internal fun claimedFileReplayAction(observation: StoragePathObservation): ClaimedFileReplayAction = when (
+    DeletionWire.replay(observation.state == StoragePathState.PRESENT,
+        observation.state == StoragePathState.MISSING, observation.isRegularFile)
+) {
+    DeletionWire.MISSING -> ClaimedFileReplayAction.NO_CLAIM
+    DeletionWire.PRESENT -> ClaimedFileReplayAction.REPLAY
+    else -> ClaimedFileReplayAction.WAIT
+}
 
 internal fun deletionClaimFile(intent: PendingDeletionIntent): File? {
     if (intent.storageType != RecordingStorageType.FILE) return null
@@ -1890,6 +1898,9 @@ internal fun deleteClaimedFile(
 }
 
 internal fun deletionClaimIdentityHasPinnedDescriptorAuthority(identity: String): Boolean {
+    val proof = CatalogWire.pinned(identity)
+    if (proof != -1) return proof == 1
+    // Unusual legacy digits must pass the running OS decimal parser.
     val parts = identity.split(':')
     return parts.size == 6 && parts[0] == "stat" &&
         parts.drop(1).all { component -> component.toLongOrNull() != null }
@@ -1928,11 +1939,7 @@ internal fun replayClaimedFileDeletion(
         ?: return FileDeletionClaimResult.RETRY
     val verifiedIdentity = verifiedClaim.fileKey ?: return FileDeletionClaimResult.RETRY
     if (!sameFileObjectAcrossRename(expectedIdentity, verifiedIdentity) ||
-        !pendingDeletionMatchesDigest(
-            intent,
-            verifiedClaim.digest.byteCount,
-            verifiedClaim.digest.sha256.toHexString(),
-        )
+        !pendingDeletionMatchesDigest(intent, verifiedClaim.digest)
     ) {
         return preserveMismatch()
     }
@@ -2005,25 +2012,25 @@ private fun restoreOrPublishMismatchedClaim(
 
 internal enum class PendingDeletionReplayAction { WAIT, ABANDON_INTENT, CLEAN_CATALOG }
 
+// The persisted phase is not evidence of absence: fresh observation always wins.
 internal fun pendingDeletionReplayAction(
-    intent: PendingDeletionIntent,
+    @Suppress("UNUSED_PARAMETER") intent: PendingDeletionIntent,
     assetState: RecordingAssetState,
-): PendingDeletionReplayAction = when {
-    assetState == RecordingAssetState.UNAVAILABLE -> PendingDeletionReplayAction.WAIT
-    assetState == RecordingAssetState.PRESENT -> PendingDeletionReplayAction.ABANDON_INTENT
-    intent.assetDeleted -> PendingDeletionReplayAction.CLEAN_CATALOG
-    else -> PendingDeletionReplayAction.CLEAN_CATALOG
+): PendingDeletionReplayAction = when (DeletionWire.replay(
+    assetState == RecordingAssetState.PRESENT, assetState == RecordingAssetState.MISSING, true,
+)) {
+    DeletionWire.PRESENT -> PendingDeletionReplayAction.ABANDON_INTENT
+    DeletionWire.MISSING -> PendingDeletionReplayAction.CLEAN_CATALOG
+    else -> PendingDeletionReplayAction.WAIT
 }
 
 internal fun ByteArray.toHexString(): String {
-    val digits = "0123456789abcdef"
-    val encoded = CharArray(size * 2)
-    for (index in indices) {
-        val value = this[index].toInt() and 0xff
-        encoded[index * 2] = digits[value ushr 4]
-        encoded[index * 2 + 1] = digits[value and 0x0f]
+    if (size <= 128) return CatalogWire.hex(this, 0, size)
+    return buildString(size * 2) {
+        for (offset in 0 until this@toHexString.size step 128) {
+            append(CatalogWire.hex(this@toHexString, offset, minOf(128, this@toHexString.size - offset)))
+        }
     }
-    return String(encoded)
 }
 
 internal fun isRecordingEligibleForMove(
@@ -2106,6 +2113,14 @@ internal object CatalogWire {
     const val SAME_ACTION = 2
     const val KEEP_METADATA = 4
     const val KEEP_SEEN = 8
+    external fun hex(bytes: ByteArray, offset: Int, count: Int): String
+    external fun digest(expected: String, bytes: ByteArray): Int
+    external fun pinned(raw: String): Int
+    external fun migration(old: Int, new: Int): Int
+    external fun core(named: Boolean, started: Long, duration: Long, bytes: Long,
+        created: Long, seen: Long, missing: Long): Boolean
+    external fun storage(code: Int, legacy: String?): Int
+    external fun outside(count: Int): String?
     external fun reconcile(file: Boolean, before: Boolean, after: Boolean,
         proof: Boolean, sameMetadata: Boolean, missing: Boolean): Int
     const val CATALOG = 0

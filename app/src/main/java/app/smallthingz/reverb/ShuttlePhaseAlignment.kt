@@ -16,6 +16,7 @@ internal fun alignedShuttleStartFrame(
     selectedFirstFrame: Int = 0,
     selectedEndFrame: Int = window.size / (channelCount * 2),
     maximumContinuousShiftFrames: Int? = null,
+    speed: Float = shuttleAudibleSpeed(signedRate),
 ): Int {
     val frameBytes = channelCount * 2
     require(channelCount in 1..2)
@@ -29,7 +30,6 @@ internal fun alignedShuttleStartFrame(
         nominalStart < selectedFirstFrame || nominalStart.toLong() + grainFrames > selectedEndFrame
     ) return nominalStart
     checkPcmConversionNotInterrupted()
-    val speed = shuttleAudibleSpeed(signedRate)
     val outputFrames = (grainFrames / speed).roundToInt().coerceIn(1, grainFrames)
     val overlap = minOf(previousTail.size / frameBytes, outputFrames / 3)
     if (overlap < 16 || outputFrames < 2) return nominalStart

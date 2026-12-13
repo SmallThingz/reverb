@@ -23,7 +23,7 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "activity,curve_controls,curve_drag,drag,home_clock,home_poses,home_snapshot,home_surface,incident,layout,library_binding,library_chrome,library_delta,library_host,library_pending,library_progress,library_reopen,main_layers,main_navigate,main_surfaces,onboarding_chrome,onboarding_page,player_chrome,player_controls,player_source,recording_menu,retention_amount,retention_form,seek,settings_actions,settings_chrome,settings_picker,settings_reconcile,settings_sections,tile_editor,tile_section,touch_axis") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
@@ -100,7 +100,8 @@ for (let flags = 0; flags < 32; flags++) for (const rate of [0, 48000]) for (con
         console.log(exports.retention_form(flags, rate, 4, time, 0, bytes, 0n));
 console.log(exports.home_poses());
 for (let flags = 0; flags < 2048; flags++) console.log(exports.home_surface(flags));
-for (let flags = 0; flags < 1024; flags++) for (const sequence of [-1n, 0n, 1n])
+for (let flags = 0; flags < 32; flags++) console.log(exports.home_clock(flags));
+for (let flags = 0; flags < 16384; flags++) for (const sequence of [-1n, 0n, 1n])
     console.log(exports.home_snapshot(1n, 1n, sequence, 0n, flags));
 for (let saved = 0n; saved < 16n; saved++) {
     const initial = exports.main_navigate(saved, 0, -1, 0, 0);

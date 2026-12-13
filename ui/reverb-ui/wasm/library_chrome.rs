@@ -163,6 +163,11 @@ pub extern "C" fn home_poses() -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn home_clock(facts: i32) -> i32 {
+    reverb_ui::home::clock(facts)
+}
+
+#[no_mangle]
 pub extern "C" fn home_surface(facts: i32) -> i32 {
     reverb_ui::home::surface(facts)
 }

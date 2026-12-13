@@ -9,6 +9,9 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x484f_0000 {
         return reverb_ui::home::poses();
     }
+    if gesture == 0x484f_0002 {
+        return reverb_ui::home::clock(flags);
+    }
     if gesture == 0x484f_0001 {
         return reverb_ui::home::surface(flags);
     }

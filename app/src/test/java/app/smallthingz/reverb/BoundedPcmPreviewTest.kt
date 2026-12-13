@@ -17,6 +17,9 @@ import org.junit.Test
 class BoundedPcmPreviewTest {
     private class Superseded : RuntimeException()
 
+    private fun ShuttleCommand.updated(start: Double, end: Double, rate: Float) =
+        ShuttleCommand(0.0, rate, start, end, this) { 0L }
+
     @Test fun legacyStartupFitsTheActualFirstTransferBeforePlayWithoutTinySteadyStateBuffer() {
         for (api in 28..30) for (writtenFrames in listOf(480, 768, 1_200, 1_536)) {
             val events = mutableListOf<String>()
@@ -51,42 +54,42 @@ class BoundedPcmPreviewTest {
 
     @Test fun expandingSelectedBoundsPreservesQueuedSupportAcrossRepeatedUpdates() {
         for (direction in listOf(-1, 1)) {
-            var admission = ShuttlePlaybackAdmission(5.0, 6.0, direction)
+            var admission = ShuttleCommand(0.0, direction.toFloat(), 5.0, 6.0, null) { 0L }
             repeat(30) {
                 val expanded = admission.updated(admission.startSeconds - 0.01, admission.endSeconds + 0.01,
                     direction.toFloat())
-                assertFalse("Expansion must retain track, epoch and cached source", expanded.requiresRetirementOf(admission))
+                assertFalse("Expansion must retain track, epoch and cached source", expanded.motion.retires)
                 admission = expanded
             }
             assertFalse(admission.updated(admission.startSeconds, admission.endSeconds, 0f)
-                .requiresRetirementOf(admission))
+                .motion.retires)
         }
     }
 
     @Test fun eitherExcludedEdgeStillRequiresRetirementEvenWhenTheOtherEdgeExpands() {
-        val selected = ShuttlePlaybackAdmission(5.0, 6.0, 1)
+        val selected = ShuttleCommand(0.0, 1f, 5.0, 6.0, null) { 0L }
         for ((start, end) in listOf(5.1 to 6.0, 5.0 to 5.9, 5.1 to 6.1, 4.9 to 5.9)) {
-            assertTrue(selected.updated(start, end, 1f).requiresRetirementOf(selected))
+            assertTrue(selected.updated(start, end, 1f).motion.retires)
         }
-        assertFalse(selected.updated(4.9, 6.0, 1f).requiresRetirementOf(selected))
-        assertFalse(selected.updated(5.0, 6.1, 1f).requiresRetirementOf(selected))
+        assertFalse(selected.updated(4.9, 6.0, 1f).motion.retires)
+        assertFalse(selected.updated(5.0, 6.1, 1f).motion.retires)
     }
 
     @Test fun directionReversalThroughZeroRetiresPreviouslyQueuedDirection() {
         for (direction in listOf(-1, 1)) {
-            val moving = ShuttlePlaybackAdmission(5.0, 6.0, direction)
+            val moving = ShuttleCommand(0.0, direction.toFloat(), 5.0, 6.0, null) { 0L }
             val zero = moving.updated(4.9, 6.1, 0f)
             val anotherZero = zero.updated(4.8, 6.2, -0f)
-            assertEquals(direction, anotherZero.direction)
-            assertFalse(zero.requiresRetirementOf(moving))
-            assertFalse(anotherZero.requiresRetirementOf(zero))
+            assertEquals(direction, anotherZero.motion.direction)
+            assertFalse(zero.motion.retires)
+            assertFalse(anotherZero.motion.retires)
             assertTrue(anotherZero.updated(4.7, 6.3, -direction.toFloat())
-                .requiresRetirementOf(anotherZero))
+                .motion.retires)
             assertFalse(anotherZero.updated(4.7, 6.3, direction.toFloat())
-                .requiresRetirementOf(anotherZero))
+                .motion.retires)
         }
-        val neverPlayed = ShuttlePlaybackAdmission(5.0, 6.0, 0)
-        assertFalse(neverPlayed.updated(5.0, 6.0, -1f).requiresRetirementOf(neverPlayed))
+        val neverPlayed = ShuttleCommand(0.0, 0f, 5.0, 6.0, null) { 0L }
+        assertFalse(neverPlayed.updated(5.0, 6.0, -1f).motion.retires)
     }
 
     @Test fun workerEndAllowsRestartBeforeDelayedUiCompletionAndOldEndCannotStopNewRun() {

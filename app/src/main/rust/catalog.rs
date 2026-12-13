@@ -117,3 +117,194 @@ unsafe extern "system" fn compare_file(
     .flatten()
     .unwrap_or(0)
 }
+
+// Schema v2 introduced two ordered changes. Later versions add one each.
+// Reject unknown versions rather than silently projecting a partial schema.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_migration"]
+extern "system" fn migration(_: Env, _: Object, old: i32, new: i32) -> i32 {
+    if old <= 0 {
+        return -1;
+    }
+    if new < old {
+        return -2;
+    }
+    if new > 5 {
+        return -3;
+    }
+    [2, 2, 3, 4, 5]
+        .into_iter()
+        .enumerate()
+        .fold(0, |steps, (index, version)| {
+            steps | (i32::from(old < version && version <= new) << index)
+        })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_core"]
+extern "system" fn core_fields(
+    _: Env,
+    _: Object,
+    named: u8,
+    started: i64,
+    duration: i64,
+    bytes: i64,
+    created: i64,
+    seen: i64,
+    missing: i64,
+) -> u8 {
+    // The sign bit also catches untyped required fields mapped to -1.
+    (named != 0 && (started | duration | bytes | created | seen | missing) >= 0) as u8
+}
+
+// A missing legacy spelling is fine. A malformed one is not, even with a
+// valid new code: never choose an authority for a contradictory catalog row.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_storage"]
+unsafe extern "system" fn storage(env: Env, _: Object, code: i32, legacy: Object) -> i32 {
+    let known = (1..=3).contains(&code);
+    if legacy.is_null() {
+        return if known { code } else { 0 };
+    }
+    utf16(env, legacy, |value| {
+        let old = if equal_ascii(value, b"FILE") {
+            1
+        } else if equal_ascii(value, b"DOCUMENT") {
+            2
+        } else if equal_ascii(value, b"MEDIASTORE") {
+            3
+        } else if value.iter().any(|&c| c >= 128) {
+            return PLATFORM_DECIMAL;
+        } else {
+            match number(value) {
+                Some(n @ 1..=3) => n as i32,
+                _ => return 0,
+            }
+        };
+        if known && old != code {
+            0
+        } else {
+            old
+        }
+    })
+    .unwrap_or(0)
+}
+
+// Static SQL syntax only; directory values are still bound by SQLite.
+// Produce one string without a list, intermediate placeholders or builder.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_outside"]
+unsafe extern "system" fn outside(env: Env, _: Object, count: i32) -> Object {
+    if !(1..=900).contains(&count) {
+        return core::ptr::null_mut();
+    }
+    const PREFIX: &[u8] = b"directoryId NOT IN (";
+    let mut sql = [b'?' as u16; PREFIX.len() + 900 * 3];
+    for (unit, byte) in sql.iter_mut().zip(PREFIX) {
+        *unit = u16::from(*byte);
+    }
+    let end = PREFIX.len() + count as usize * 3;
+    for arg in sql[PREFIX.len()..end].chunks_exact_mut(3) {
+        arg[1] = b',' as u16;
+        arg[2] = b' ' as u16;
+    }
+    sql[end - 2] = b')' as u16;
+    ((**env).new_string)(env, sql.as_ptr(), (end - 1) as i32)
+}
+
+// A pinned descriptor proof requires exactly five signed decimal stat fields,
+// including the timestamps. Do not conflate rename compatibility with authority.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_pinned"]
+unsafe extern "system" fn pinned(env: Env, _: Object, raw: Object) -> i32 {
+    utf16(env, raw, |value| {
+        let Some(parts) = fields::<5>(value, b"stat") else {
+            return 0;
+        };
+        if value.iter().any(|&c| c >= 128) {
+            return PLATFORM_DECIMAL;
+        }
+        i32::from(parts.into_iter().all(|part| number(part).is_some()))
+    })
+    .unwrap_or(0)
+}
+
+// Missing, present and unknown must remain distinct. Positive evidence permits
+// a replay attempt, not deletion: every effect still requires fresh authority.
+#[export_name = "Java_app_smallthingz_reverb_DeletionWire_replay"]
+extern "system" fn replay(_: Env, _: Object, present: u8, missing: u8, evidence: u8) -> i32 {
+    match (present != 0, missing != 0, evidence != 0) {
+        (true, false, true) => 1,
+        (false, true, _) => 2,
+        _ => 0,
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn digits(byte: u8) -> [u8; 2] {
+    [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
+}
+
+// Fixed scratch covers digests in one call, with no temporary JVM CharArray.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_hex"]
+unsafe extern "system" fn hex(
+    env: Env,
+    _: Object,
+    bytes: Object,
+    offset: i32,
+    count: i32,
+) -> Object {
+    let j = &**env;
+    if bytes.is_null()
+        || !(0..=128).contains(&count)
+        || offset < 0
+        || offset > (j.get_array_length)(env, bytes) - count
+    {
+        return core::ptr::null_mut();
+    }
+    let mut raw = [0u8; 128];
+    if count != 0 {
+        (j.get_byte_region)(env, bytes, offset, count, raw.as_mut_ptr().cast());
+        if (j.exception_check)(env) != 0 {
+            return core::ptr::null_mut();
+        }
+    }
+    let mut out = [0u16; 256];
+    for (i, &byte) in raw[..count as usize].iter().enumerate() {
+        let [hi, lo] = digits(byte);
+        out[2 * i] = u16::from(hi);
+        out[2 * i + 1] = u16::from(lo);
+    }
+    (j.new_string)(env, out.as_ptr(), count * 2)
+}
+
+// Compare the stable read directly against the stored spelling. A malformed
+// length is never a match. Non-ASCII case folding stays with the platform.
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_digest"]
+unsafe extern "system" fn digest(env: Env, _: Object, expected: Object, bytes: Object) -> i32 {
+    let j = &**env;
+    if expected.is_null()
+        || bytes.is_null()
+        || (j.get_string_length)(env, expected) != 64
+        || (j.get_array_length)(env, bytes) != 32
+    {
+        return 0;
+    }
+    let mut raw = [0u8; 32];
+    (j.get_byte_region)(env, bytes, 0, 32, raw.as_mut_ptr().cast());
+    if (j.exception_check)(env) != 0 {
+        return 0;
+    }
+    let mut stored = [0u16; 64];
+    (j.get_string_region)(env, expected, 0, 64, stored.as_mut_ptr());
+    if (j.exception_check)(env) != 0 {
+        return 0;
+    }
+    for (byte, pair) in raw.into_iter().zip(stored.chunks_exact(2)) {
+        if pair[0] | pair[1] >= 128 {
+            return -1;
+        }
+        let [hi, lo] = digits(byte);
+        if !hi.eq_ignore_ascii_case(&(pair[0] as u8)) || !lo.eq_ignore_ascii_case(&(pair[1] as u8))
+        {
+            return 0;
+        }
+    }
+    1
+}
