@@ -28,6 +28,7 @@ def releaseSigningReady =
         releaseKeyPassword
 
 def reverbRust = providers.gradleProperty('reverbRust').orNull == 'true'
+def rustVisual = reverbRust && providers.gradleProperty('reverbRustVisualization').orNull == 'true'
 android {
     namespace = 'app.smallthingz.reverb'
     compileSdk = 37
@@ -48,11 +49,13 @@ android {
     defaultConfig{
         applicationId "app.smallthingz.reverb"
         buildConfigField "boolean", "RUST_UI", reverbRust.toString()
+        buildConfigField "boolean", "RUST_VISUALIZATION", rustVisual.toString()
         minSdk = 28
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64', 'riscv64' }
         targetSdk = 37
         externalNativeBuild {
             cmake {
+                arguments "-DREVERB_RUST_VISUALIZATION=" + (rustVisual ? 'ON' : 'OFF')
                 arguments "-DREVERB_RUST_SHUTTLE=" + (reverbRust ? 'ON' : 'OFF')
             }
         }

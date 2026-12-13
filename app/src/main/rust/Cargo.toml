@@ -16,3 +16,6 @@ panic = "abort"
 
 [dependencies]
 reverb-ui = { path = "../../../../ui/reverb-ui" }
+
+[features]
+visualization = []

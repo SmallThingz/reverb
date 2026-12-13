@@ -424,7 +424,7 @@ open class ReverbService : Service() {
     }
 
     // Audio-owner-only; lifetimes without a visualizer never allocate FFT scratch.
-    private var visualizationAnalyzer: AudioVisualizationAnalyzer? = null
+    private var visualizationAnalyzer: VisualizationEngine? = null
     private var visualizationAnalyzerEpoch: Long? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val capturePolicyNotificationRefreshQueued = AtomicBoolean(false)
@@ -5003,13 +5003,24 @@ open class ReverbService : Service() {
         // A packet for this registration may have reached the audio owner before this reset was posted.
         if (epoch != null && visualizationAnalyzerEpoch == epoch) return
         val analyzer = if (createAnalyzer) visualizationAnalyzerForAudioOwner() else visualizationAnalyzer
-        analyzer?.reset()
+        if (BuildConfig.RUST_VISUALIZATION && epoch == null && analyzer is RustVisualization) {
+            // Drop both private direct buffers when the final lease goes away.
+            visualizationAnalyzer = null
+        } else {
+            analyzer?.reset()
+        }
         visualizationFaulted = false
         visualizationAnalyzerEpoch = epoch
     }
 
-    private fun visualizationAnalyzerForAudioOwner(): AudioVisualizationAnalyzer =
-        visualizationAnalyzer ?: AudioVisualizationAnalyzer().also { visualizationAnalyzer = it }
+    private fun visualizationAnalyzerForAudioOwner(): VisualizationEngine =
+        visualizationAnalyzer ?: (if (BuildConfig.RUST_VISUALIZATION) {
+            try {
+                RustVisualization()
+            } catch (_: UnsatisfiedLinkError) {
+                AudioVisualizationAnalyzer()
+            }
+        } else AudioVisualizationAnalyzer()).also { visualizationAnalyzer = it }
 
     private fun publishVisualization(array: ByteArray, offset: Int, count: Int,
         slot: BufferSlot, read: CaptureReadIdentity) {

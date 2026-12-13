@@ -16,7 +16,7 @@ import kotlin.math.sqrt
  * The recorder owns the microphone. This analyser taps the recorder's existing PCM
  * chunks, so enabling the visualizer never creates a second AudioRecord instance.
  */
-internal class AudioVisualizationAnalyzer {
+internal class AudioVisualizationAnalyzer : VisualizationEngine {
     private val real = FloatArray(FFT_SIZE)
     private val imaginary = FloatArray(FFT_SIZE)
     private val waveformSums = FloatArray(OUTPUT_BINS)
@@ -75,7 +75,7 @@ internal class AudioVisualizationAnalyzer {
     private var candidateRms = 0f
     private var noiseFloor = INITIAL_NOISE_FLOOR
 
-    fun reset() {
+    override fun reset() {
         real.fill(0f)
         imaginary.fill(0f)
         waveformSums.fill(0f)
@@ -87,17 +87,17 @@ internal class AudioVisualizationAnalyzer {
         noiseFloor = INITIAL_NOISE_FLOOR
     }
 
-    fun analyze(
+    override fun analyze(
         array: ByteArray,
         offset: Int,
         count: Int,
         sampleFormat: PcmSampleFormat,
         channelCount: Int,
         sampleRate: Int,
-        silenceSuppressed: Boolean = false,
-        bufferSlot: ReverbService.BufferSlot? = null,
-        captureCommandGeneration: Long = Long.MIN_VALUE,
-        captureContinuityGeneration: Long = Long.MIN_VALUE,
+        silenceSuppressed: Boolean,
+        bufferSlot: ReverbService.BufferSlot?,
+        captureCommandGeneration: Long,
+        captureContinuityGeneration: Long,
     ): ReverbService.VisualizationFrame {
         val channels = channelCount.coerceAtLeast(1)
         val bytesPerFrame = (sampleFormat.bytesPerSample * channels).coerceAtLeast(1)
@@ -469,4 +469,20 @@ internal class AudioVisualizationAnalyzer {
             return output
         }
     }
+}
+
+internal interface VisualizationEngine {
+    fun reset()
+    fun analyze(
+        array: ByteArray,
+        offset: Int,
+        count: Int,
+        sampleFormat: PcmSampleFormat,
+        channelCount: Int,
+        sampleRate: Int,
+        silenceSuppressed: Boolean = false,
+        bufferSlot: ReverbService.BufferSlot? = null,
+        captureCommandGeneration: Long = Long.MIN_VALUE,
+        captureContinuityGeneration: Long = Long.MIN_VALUE,
+    ): ReverbService.VisualizationFrame
 }
