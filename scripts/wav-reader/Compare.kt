@@ -111,6 +111,23 @@ fun main() {
                 }
             }
         }
+        for (format in PcmSampleFormat.entries) {
+            for (channels in 1..2) {
+                val width = channels * format.bytesPerSample
+                for (frames in listOf(1, 20, 777)) {
+                    val size = width * frames
+                    val bytes = rand.nextBytes(size)
+                    val native = buildWavHeaderBytes(8000, channels, format, size.toLong()) +
+                        bytes + ByteArray(size and 1)
+                    val formatChunk = fmt(format.storageCode, channels, 8000,
+                        if (format == PcmSampleFormat.PCM_FLOAT) 2 else 0, 0)
+                    val chunks = mutableListOf(formatChunk)
+                    if (format == PcmSampleFormat.PCM_FLOAT) chunks += chunk("fact", le(4) { it.putInt(frames) })
+                    chunks += chunk("data", bytes)
+                    check(native.contentEquals(wave(chunks)))
+                }
+            }
+        }
         val fixture = wave(listOf(fmt(2, 1, 8000, 0, 0), chunk("data", rand.nextBytes(14_000))))
         val want = MessageDigest.getInstance("SHA-256").digest(fixture)
         val digest = MessageDigest.getInstance("SHA-256")

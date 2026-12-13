@@ -24,6 +24,7 @@ KOTLIN
 sed -n '/^internal data class WavPcmLayout(/,/^}/p; /^internal class InvalidWavStructureException/p;
     /^internal fun requireReadAt(/,/^internal fun readFlacPcm16Range(/{ /^internal fun readFlacPcm16Range(/!p; }' "$j/RecordingWaveform.kt" >>"$d/Host.kt"
 grep "^internal fun readWavPcmLayout" "$j/RecordingWaveform.kt" >>"$d/Host.kt"
+sed -n '/^private object WavHeader {/,/^internal interface WavSeekableOutput/{ /^internal interface WavSeekableOutput/!p; }'     "$j/WavAudioFileWriter.kt" >>"$d/Host.kt"
 grep '^internal const val FILE_COPY_BUFFER_BYTES' "$j/RecordingFiles.kt" >>"$d/Host.kt"
 sed -n '/^internal fun InputStream.readFully(/,$p' "$j/RecordingFiles.kt" >>"$d/Host.kt"
 cat >"$d/Oracle.kt" <<'KOTLIN'

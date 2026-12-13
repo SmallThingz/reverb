@@ -32,8 +32,10 @@ target_sources(reverb_file_move PRIVATE silence.c)
 target_sources(reverb_file_move PRIVATE library_route.c visualization.c)
 target_sources(reverb_file_move PRIVATE capture_policy.c)
 target_sources(reverb_file_move PRIVATE capture_writer.c)
-target_sources(reverb_file_move PRIVATE wav.c)
 target_sources(reverb_file_move PRIVATE pcm.c)
+set(jni_map "${CMAKE_CURRENT_SOURCE_DIR}/jni_exports.map")
+set_property(TARGET reverb_file_move APPEND PROPERTY LINK_DEPENDS "${jni_map}")
+target_compile_options(reverb_file_move PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/jni_layout.h")
 set(cargo_dir "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(lib "${cargo_dir}/${triple}/release/libreverb_shuttle.a")
 # RISC-V Android is Tier 3. Build core from the same pinned compiler for every ABI.
@@ -48,11 +50,14 @@ add_custom_command(OUTPUT "${lib}"
         "${src}/retention_scheduler.rs"
         "${src}/capture_policy.rs"
         "${src}/capture_writer.rs"
-        "${src}/wav.rs"
+        "${src}/wav.rs" "${src}/wav_jni.rs"
         "${src}/pcm.rs"
         "${src}/phase.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")
-target_link_options(reverb_file_move PRIVATE "-Wl,--exclude-libs,libreverb_shuttle.a")
+target_link_options(reverb_file_move PRIVATE
+    "-Wl,--version-script=${jni_map}"
+    "-Wl,-u,Java_app_smallthingz_reverb_WavHeader_encode"
+    "-Wl,-u,Java_app_smallthingz_reverb_WavReader_scan")

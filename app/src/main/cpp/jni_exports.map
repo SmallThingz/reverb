@@ -1,0 +1,4 @@
+{
+    global: Java_app_smallthingz_reverb_*;
+    local: *;
+};
