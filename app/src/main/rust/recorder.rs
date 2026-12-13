@@ -336,7 +336,7 @@ pub extern "system" fn recovery_current(
 // The callback and method ID are local to one synchronous JNI frame. Never
 // execute another effect after a Java exception, including rollback: Android
 // exception policy lives in the effect itself, exactly as on the managed path.
-unsafe fn predicate(env: Env, target: Object) -> Option<impl Fn(i32) -> Option<bool>> {
+pub(crate) unsafe fn predicate(env: Env, target: Object) -> Option<impl Fn(i32) -> Option<bool>> {
     if target.is_null() {
         return None;
     }

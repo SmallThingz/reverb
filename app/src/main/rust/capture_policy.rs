@@ -1,4 +1,6 @@
 use crate::jni::{Env, Object};
+#[path = "retention_recovery.rs"]
+mod retention_recovery;
 
 // No hardware queries here. Keep Android's integer arithmetic, including wrapping on
 // an implausibly large reported minimum, and apply the same floor for probe and open.

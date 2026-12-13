@@ -12,10 +12,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.nio.file.Files
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.security.MessageDigest
-import java.util.zip.CRC32
 
 internal data class RetentionConfiguration(
     val mode: RetentionMode,
@@ -89,85 +86,36 @@ internal fun persistRetentionTransaction(
     restoreRecovery: () -> Boolean,
     restorePreferences: () -> Boolean,
 ): Boolean = withRetentionPersistenceLock {
-    val recoveryWritten = try {
-        writeNewRecovery()
-    } catch (error: Throwable) {
-        restoreRetentionTransactionAfterException(
-            primary = error,
-            restoreRecovery = restoreRecovery,
-            restorePreferences = null,
-        )
-        throw error
-    }
-    if (!recoveryWritten) {
-        restoreRetentionTransactionAfterFailure(
-            restoreRecovery = restoreRecovery,
-            restorePreferences = null,
-        )?.let { throw it }
-        return@withRetentionPersistenceLock false
-    }
-
-    val preferencesCommitted = try {
-        commitNewPreferences()
-    } catch (error: Throwable) {
-        restoreRetentionTransactionAfterException(
-            primary = error,
-            restoreRecovery = restoreRecovery,
-            restorePreferences = restorePreferences,
-        )
-        throw error
-    }
-    if (!preferencesCommitted) {
-        restoreRetentionTransactionAfterFailure(
-            restoreRecovery = restoreRecovery,
-            restorePreferences = restorePreferences,
-        )?.let { throw it }
-        return@withRetentionPersistenceLock false
-    }
-    true
-}
-
-private fun restoreRetentionTransactionAfterFailure(
-    restoreRecovery: () -> Boolean,
-    restorePreferences: (() -> Boolean)?,
-): Throwable? {
-    var failure: Throwable? = null
-
-    fun attempt(label: String, restore: () -> Boolean) {
+    // Rust selects the write/rollback order. Hold the original lock across the
+    // complete operation; retain Java throwable identities and suppression order.
+    var primary: Throwable? = null
+    var rollback: Throwable? = null
+    val committed = CapturePolicy.retentionCommit { step ->
         try {
-            if (!restore()) {
-                throw IllegalStateException("$label rollback returned false")
+            when (step) {
+                0 -> writeNewRecovery()
+                1 -> commitNewPreferences()
+                2 -> restoreRecovery().also { check(it) { "Retention recovery rollback returned false" } }
+                3 -> restorePreferences().also { check(it) { "Retention preferences rollback returned false" } }
+                else -> error("Invalid retention operation")
             }
-        } catch (restoreError: Throwable) {
-            val primary = failure
-            if (primary == null) {
-                failure = restoreError
-            } else if (restoreError !== primary) {
-                primary.addSuppressed(restoreError)
-            }
+        } catch (error: Throwable) {
+            val prior = rollback
+            if (step < 2) primary = error
+            else if (prior == null) rollback = error
+            else if (prior !== error) prior.addSuppressed(error)
+            false
         }
     }
-
-    attempt("Retention recovery", restoreRecovery)
-    restorePreferences?.let { restore -> attempt("Retention preferences", restore) }
-    return failure
-}
-
-private fun restoreRetentionTransactionAfterException(
-    primary: Throwable,
-    restoreRecovery: () -> Boolean,
-    restorePreferences: (() -> Boolean)?,
-) {
-    val rollbackFailure = restoreRetentionTransactionAfterFailure(
-        restoreRecovery = restoreRecovery,
-        restorePreferences = restorePreferences,
-    ) ?: return
-    if (rollbackFailure !== primary) {
-        primary.addSuppressed(rollbackFailure)
-        rollbackFailure.suppressed.forEach { suppressed ->
-            if (suppressed !== primary && suppressed !== rollbackFailure) primary.addSuppressed(suppressed)
+    primary?.let { error ->
+        rollback?.takeIf { it !== error }?.let { failed ->
+            error.addSuppressed(failed)
+            failed.suppressed.forEach { if (it !== error && it !== failed) error.addSuppressed(it) }
         }
+        throw error
     }
+    rollback?.let { throw it }
+    committed
 }
 
 internal fun defaultRetentionConfiguration(): RetentionConfiguration = RetentionConfiguration(
@@ -204,30 +152,13 @@ internal fun retentionConfigurationFromPreferences(
     recoveryFallback: RetentionConfiguration? = null,
     allowLegacyWithoutDigest: Boolean = true,
 ): RetentionConfiguration? {
-    if ((values.oneShotSeconds ?: 0L) < 0L ||
-        (values.oneShotSizeBytes ?: 0L) < 0L ||
-        (values.loopingSeconds ?: 0L) < 0L ||
-        (values.loopingSizeBytes ?: 0L) < 0L
-    ) {
-        return null
-    }
-    val mode = if (values.modePresent) {
-        values.modeCode?.let(RetentionMode::fromStorageOrNull) ?: return null
-    } else {
-        val completeSize = values.oneShotSizeBytes != null && values.loopingSizeBytes != null
-        val completeTime = values.oneShotSeconds != null && values.loopingSeconds != null
-        when {
-            completeSize && !completeTime -> RetentionMode.SIZE
-            completeTime && !completeSize -> RetentionMode.TIME
-            else -> return null
-        }
-    }
-
-    when (mode) {
-        RetentionMode.SIZE -> if (values.oneShotSizeBytes == null || values.loopingSizeBytes == null) return null
-        RetentionMode.TIME -> if (values.oneShotSeconds == null || values.loopingSeconds == null) return null
-    }
-
+    val mode = RetentionMode.fromStorageOrNull(CapturePolicy.retentionMode(
+        values.modePresent, values.modeCode ?: -1,
+        values.oneShotSizeBytes != null && values.loopingSizeBytes != null,
+        values.oneShotSeconds != null && values.loopingSeconds != null,
+        values.oneShotSeconds ?: 0L, values.oneShotSizeBytes ?: 0L,
+        values.loopingSeconds ?: 0L, values.loopingSizeBytes ?: 0L, values.digestPresent, allowLegacyWithoutDigest,
+    )) ?: return null
     val defaults = defaultRetentionConfiguration()
     val configuration = RetentionConfiguration(
         mode = mode,
@@ -244,12 +175,7 @@ internal fun retentionConfigurationFromPreferences(
             ?: recoveryFallback?.loopingSizeBytes
             ?: defaults.loopingSizeBytes,
     )
-    if (values.digestPresent) {
-        val observed = values.digest?.lowercase()?.takeIf(::isSha256Hex) ?: return null
-        if (observed != retentionConfigurationDigest(configuration)) return null
-    } else if (!allowLegacyWithoutDigest) {
-        return null
-    }
+    if (values.digestPresent && !retentionPreferenceDigestMatches(values, configuration)) return null
     return configuration
 }
 
@@ -320,11 +246,11 @@ internal fun preferredRetentionConfigurationForRead(
     verifiedPrimary: RetentionConfiguration?,
     recovery: RetentionConfiguration?,
     historyExists: Boolean,
-): RetentionConfiguration? = when {
-    verifiedPrimary != null && recovery != null && verifiedPrimary != recovery ->
-        if (historyExists) recovery else verifiedPrimary
-    verifiedPrimary != null -> verifiedPrimary
-    recovery != null -> recovery
+): RetentionConfiguration? = when (CapturePolicy.retentionSource(
+    verifiedPrimary != null, recovery != null, verifiedPrimary == recovery, historyExists, true,
+)) {
+    1 -> verifiedPrimary
+    2 -> recovery
     else -> null
 }
 
@@ -369,17 +295,18 @@ internal fun resolveRetentionConfiguration(
     primary: RetentionConfiguration?,
     recovery: RetentionConfiguration?,
     historyExists: Boolean,
-): ResolvedRetentionConfiguration? = when {
-    primary != null && recovery != null && primary != recovery && historyExists -> null
-    primary != null -> ResolvedRetentionConfiguration(primary, RetentionConfigurationSource.PREFERENCES)
-    recovery != null -> ResolvedRetentionConfiguration(recovery, RetentionConfigurationSource.RECOVERY)
-    historyExists -> null
-    else -> ResolvedRetentionConfiguration(defaultRetentionConfiguration(), RetentionConfigurationSource.DEFAULTS)
+): ResolvedRetentionConfiguration? = when (CapturePolicy.retentionSource(
+    primary != null, recovery != null, primary == recovery, historyExists, false,
+)) {
+    1 -> ResolvedRetentionConfiguration(checkNotNull(primary), RetentionConfigurationSource.PREFERENCES)
+    2 -> ResolvedRetentionConfiguration(checkNotNull(recovery), RetentionConfigurationSource.RECOVERY)
+    3 -> ResolvedRetentionConfiguration(defaultRetentionConfiguration(), RetentionConfigurationSource.DEFAULTS)
+    else -> null
 }
 
 internal fun retentionConfigurationDigest(configuration: RetentionConfiguration): String =
     MessageDigest.getInstance("SHA-256")
-        .digest(canonicalRetentionConfigurationBytes(configuration))
+        .digest(configuration.wireBytes(journal = false))
         .toHexString()
 
 internal fun retentionPreferenceDigestMatches(
@@ -394,53 +321,18 @@ internal fun retentionPreferenceDigestMatches(
 private fun isSha256Hex(value: String): Boolean =
     value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
-private fun canonicalRetentionConfigurationBytes(configuration: RetentionConfiguration): ByteArray {
-    require(configuration.oneShotSeconds >= 0L)
-    require(configuration.oneShotSizeBytes >= 0L)
-    require(configuration.loopingSeconds >= 0L)
-    require(configuration.loopingSizeBytes >= 0L)
-    return ByteArray(RETENTION_RECOVERY_CRC_OFFSET).also { bytes ->
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(RETENTION_RECOVERY_MAGIC)
-            putInt(RETENTION_RECOVERY_VERSION)
-            putInt(configuration.mode.storageCode.toInt())
-            putLong(configuration.oneShotSeconds)
-            putLong(configuration.oneShotSizeBytes)
-            putLong(configuration.loopingSeconds)
-            putLong(configuration.loopingSizeBytes)
-        }
-    }
-}
+private fun RetentionConfiguration.wireBytes(journal: Boolean) = requireNotNull(
+    CapturePolicy.retentionBytes(mode.storageCode.toInt(), oneShotSeconds, oneShotSizeBytes,
+        loopingSeconds, loopingSizeBytes, journal),
+) { "Invalid retention geometry" }
 
-internal fun encodeRetentionRecoveryConfiguration(configuration: RetentionConfiguration): ByteArray {
-    val bytes = canonicalRetentionConfigurationBytes(configuration).copyOf(RETENTION_RECOVERY_FILE_BYTES)
-    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        .putInt(RETENTION_RECOVERY_CRC_OFFSET, crc32(bytes, 0, RETENTION_RECOVERY_CRC_OFFSET))
-    return bytes
-}
+internal fun encodeRetentionRecoveryConfiguration(configuration: RetentionConfiguration): ByteArray =
+    configuration.wireBytes(journal = true)
 
 internal fun decodeRetentionRecoveryConfiguration(bytes: ByteArray): RetentionConfiguration? {
-    if (bytes.size != RETENTION_RECOVERY_FILE_BYTES) return null
-    if (readIntLittleEndian(bytes, 0) != RETENTION_RECOVERY_MAGIC) return null
-    if (readIntLittleEndian(bytes, 4) != RETENTION_RECOVERY_VERSION) return null
-    if (readIntLittleEndian(bytes, RETENTION_RECOVERY_CRC_OFFSET) != crc32(bytes, 0, RETENTION_RECOVERY_CRC_OFFSET)) {
-        return null
-    }
-    val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-    buffer.position(8)
-    val mode = RetentionMode.fromStorageOrNull(buffer.int) ?: return null
-    val oneShotSeconds = buffer.long
-    val oneShotSizeBytes = buffer.long
-    val loopingSeconds = buffer.long
-    val loopingSizeBytes = buffer.long
-    if (oneShotSeconds < 0L || oneShotSizeBytes < 0L || loopingSeconds < 0L || loopingSizeBytes < 0L) return null
-    return RetentionConfiguration(
-        mode = mode,
-        oneShotSeconds = oneShotSeconds,
-        oneShotSizeBytes = oneShotSizeBytes,
-        loopingSeconds = loopingSeconds,
-        loopingSizeBytes = loopingSizeBytes,
-    )
+    val fields = LongArray(4)
+    val mode = RetentionMode.fromStorageOrNull(CapturePolicy.readRetention(bytes, fields)) ?: return null
+    return RetentionConfiguration(mode, fields[0], fields[1], fields[2], fields[3])
 }
 
 internal fun readBoundedRetentionRecoveryBytes(input: InputStream): ByteArray? {
@@ -598,19 +490,5 @@ private fun syncRetentionRecoveryDirectory(context: Context): Boolean {
     )
 }
 
-private fun crc32(bytes: ByteArray, offset: Int, count: Int): Int = CRC32().run {
-    update(bytes, offset, count)
-    value.toInt()
-}
-
-private fun readIntLittleEndian(bytes: ByteArray, offset: Int): Int =
-    (bytes[offset].toInt() and 0xff) or
-        ((bytes[offset + 1].toInt() and 0xff) shl 8) or
-        ((bytes[offset + 2].toInt() and 0xff) shl 16) or
-        (bytes[offset + 3].toInt() shl 24)
-
 private const val RETENTION_RECOVERY_FILE_NAME = "retention-config.v1"
-private const val RETENTION_RECOVERY_MAGIC = 0x5254524e // RTRN
-private const val RETENTION_RECOVERY_VERSION = 1
-private const val RETENTION_RECOVERY_CRC_OFFSET = 44
 private const val RETENTION_RECOVERY_FILE_BYTES = 48

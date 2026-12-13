@@ -5937,14 +5937,14 @@ open class ReverbService : Service() {
 
             val preferencesMatch = resolved.source == RetentionConfigurationSource.PREFERENCES &&
                 retentionPreferenceDigestMatches(preferenceValues, resolvedConfiguration)
-            val alreadyPublished = recoveryRead.matchesPublication && recovery == resolvedConfiguration &&
-                preferencesMatch && preferenceValues.hasAllRetentionFields()
+            val publication = CapturePolicy.retentionPublication(preferencesMatch, recoveryRead.matchesPublication,
+                recovery == resolvedConfiguration, preferenceValues.hasAllRetentionFields())
             // This is a write-ahead durability barrier. No retention limit that can retire audio
             // reaches either chunk store until its exact configuration is independently recoverable.
-            if (!alreadyPublished && !writeRetentionRecoveryConfiguration(this, resolvedConfiguration)) {
+            if (publication and 1 != 0 && !writeRetentionRecoveryConfiguration(this, resolvedConfiguration)) {
                 throw IOException("Unable to persist retention recovery configuration")
             }
-            if (!preferencesMatch && !restoreRetentionConfigurationToPreferences(prefs, resolvedConfiguration)) {
+            if (publication and 2 != 0 && !restoreRetentionConfigurationToPreferences(prefs, resolvedConfiguration)) {
                 // The recovery journal is already durable, so this is not grounds to mutate or
                 // discard history. Keep using the journal and surface the preference failure.
                 reportError(getString(R.string.recorder_state_persist_failed))
@@ -5954,40 +5954,23 @@ open class ReverbService : Service() {
 
         val mode = configuration.mode
         val frameBytes = channelMode.channelCount * pcmSampleFormat.bytesPerSample
-        val retentionValue = normalizeRetentionValue(
-            mode,
-            when (mode) {
-                RetentionMode.SIZE -> configuration.loopingSizeBytes
-                RetentionMode.TIME -> configuration.loopingSeconds
-            },
-            frameBytes,
-        )
-        loopingBufferEnabled = retentionValue > 0L
-        loopingAudioChunkStore.configure(
-            requestedRetentionMode = mode,
-            requestedRetentionValue = retentionValue,
-            requestedSampleRate = sampleRate,
-            requestedChannelCount = channelMode.channelCount,
-            sampleFormat = pcmSampleFormat,
-            deferRetentionCleanup = true,
-        )
-        val oneShotRetentionValue = normalizeRetentionValue(
-            mode,
-            when (mode) {
-                RetentionMode.SIZE -> configuration.oneShotSizeBytes
-                RetentionMode.TIME -> configuration.oneShotSeconds
-            },
-            frameBytes,
-        )
-        oneShotBufferEnabled = oneShotRetentionValue > 0L
-        oneShotAudioChunkStore.configure(
-            requestedRetentionMode = mode,
-            requestedRetentionValue = oneShotRetentionValue,
-            requestedSampleRate = sampleRate,
-            requestedChannelCount = channelMode.channelCount,
-            sampleFormat = pcmSampleFormat,
-            deferRetentionCleanup = true,
-        )
+        fun configure(slot: BufferSlot, seconds: Long, bytes: Long) {
+            val limit = CapturePolicy.retentionValue(mode == RetentionMode.SIZE, seconds, bytes, frameBytes)
+            when (slot) {
+                BufferSlot.LOOPING -> loopingBufferEnabled = limit > 0L
+                BufferSlot.ONE_SHOT -> oneShotBufferEnabled = limit > 0L
+            }
+            chunkStore(slot).configure(
+                requestedRetentionMode = mode,
+                requestedRetentionValue = limit,
+                requestedSampleRate = sampleRate,
+                requestedChannelCount = channelMode.channelCount,
+                sampleFormat = pcmSampleFormat,
+                deferRetentionCleanup = true,
+            )
+        }
+        configure(BufferSlot.LOOPING, configuration.loopingSeconds, configuration.loopingSizeBytes)
+        configure(BufferSlot.ONE_SHOT, configuration.oneShotSeconds, configuration.oneShotSizeBytes)
         configuredRetentionMode = mode
         // Both stores accepted this complete configuration. Explicit Start reaches this same
         // boundary before microphone creation; failure cleanup never rearms maintenance.

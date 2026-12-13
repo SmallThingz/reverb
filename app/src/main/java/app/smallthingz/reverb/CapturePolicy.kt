@@ -83,6 +83,15 @@ internal object CapturePolicy {
     external fun recordingTiles(): ByteArray
     external fun saveStates(): ByteArray
     external fun foregroundTable(): ByteArray
+    external fun retentionBytes(mode: Int, oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long,
+        journal: Boolean): ByteArray?
+    external fun readRetention(input: ByteArray, fields: LongArray): Int
+    external fun retentionMode(explicit: Boolean, code: Int, sizeComplete: Boolean, timeComplete: Boolean,
+        oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long, digest: Boolean, legacy: Boolean): Int
+    external fun retentionSource(primary: Boolean, journal: Boolean, equal: Boolean, history: Boolean, display: Boolean): Int
+    external fun retentionPublication(preferences: Boolean, current: Boolean, equal: Boolean, complete: Boolean): Int
+    external fun retentionValue(size: Boolean, seconds: Long, bytes: Long, frame: Int): Long
+    external fun retentionCommit(effect: java.util.function.IntPredicate): Boolean
     external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
     external fun order(rates: IntArray, preference: Int): Int
 }
