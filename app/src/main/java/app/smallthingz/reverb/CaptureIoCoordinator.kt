@@ -333,7 +333,9 @@ internal class CaptureIoCoordinator(
                 ring.writerFailed()
                 onWriterFailure(error)
             } finally { ring.completePacket(packet) }
-            kickReader(current)
+            // A packet frees capacity, not an admission pause. Full rings fail rather than park.
+            // Native completion owns its next read (including the empty-read delay),
+            // and controls resume paused input. Do not race readPosted before reserve.
             // Newly admitted commands and native completions post their own wakeups.
             // This packet can also unblock a claimed fence or the final failure delivery.
             if (control != null || ring.hasQueuedPackets() ||

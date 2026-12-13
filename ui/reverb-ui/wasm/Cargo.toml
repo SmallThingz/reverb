@@ -1,0 +1,18 @@
+[package]
+name = "reverb-library-chrome"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "library_chrome.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+reverb-ui = { path = ".." }
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = true
+strip = true

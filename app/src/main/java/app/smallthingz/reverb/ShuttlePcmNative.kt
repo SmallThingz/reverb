@@ -52,7 +52,7 @@ internal object ShuttlePcmNative {
         var inUse = false
             private set
 
-        inline fun render(action: (Long) -> FloatArray): FloatArray {
+        inline fun render(action: (Long) -> FloatArray?): FloatArray? {
             check(!inUse) { "Nested shuttle scratch use" }
             inUse = true
             try {
@@ -72,16 +72,30 @@ internal object ShuttlePcmNative {
         }
     }
 
+    // Phase verification needs the exact unrounded FIR prefix, not a quantized signal.
     fun filter(
-        input: ByteArray,
-        firstSourceFrame: Int,
-        sourceFrames: Int,
-        channelCount: Int,
-        reverse: Boolean,
-        outputFrames: Int,
-        sampleFrames: Int,
-        sourceStep: Double,
-    ): FloatArray {
+        input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
+        reverse: Boolean, outputFrames: Int, sampleFrames: Int, sourceStep: Double,
+    ): FloatArray = checkNotNull(runFilter(input, firstSourceFrame, sourceFrames, channelCount, reverse,
+        outputFrames, sampleFrames, sourceStep, null))
+
+    fun render(
+        input: ByteArray, sourceFrames: Int, channelCount: Int, reverse: Boolean,
+        outputFrames: Int, sourceStep: Double,
+    ): ByteArray {
+        val output = ByteArray(outputFrames * channelCount * 2)
+        runFilter(input, 0, sourceFrames, channelCount, reverse, outputFrames, outputFrames, sourceStep, output)
+        // Packing is fused into each tile. Preserve the separate publication checks after
+        // releasing scratch, including reentrant admission and the terminal cancellation gate.
+        for (frame in 0 until outputFrames step 128) checkPcmConversionNotInterrupted()
+        checkPcmConversionNotInterrupted()
+        return output
+    }
+
+    private fun runFilter(
+        input: ByteArray, firstSourceFrame: Int, sourceFrames: Int, channelCount: Int,
+        reverse: Boolean, outputFrames: Int, sampleFrames: Int, sourceStep: Double, output: ByteArray?,
+    ): FloatArray? {
         require(channelCount in 1..2)
         require(firstSourceFrame >= 0 && sourceFrames > 0)
         require((firstSourceFrame.toLong() + sourceFrames) * channelCount * 2 <= input.size)
@@ -97,7 +111,7 @@ internal object ShuttlePcmNative {
         val result = try {
             scratch.render { handle ->
                 filterWithScratchNative(handle, input, firstSourceFrame, sourceFrames, channelCount, reverse,
-                    outputFrames, sampleFrames, sourceStep, admissionCheckpoint)
+                    outputFrames, sampleFrames, sourceStep, admissionCheckpoint, output)
             }
         } finally {
             if (run == null) scratch.close()
@@ -121,5 +135,6 @@ internal object ShuttlePcmNative {
         sampleFrames: Int,
         sourceStep: Double,
         checkpoint: Runnable,
-    ): FloatArray
+        output: ByteArray?,
+    ): FloatArray?
 }

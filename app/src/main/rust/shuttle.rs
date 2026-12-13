@@ -8,16 +8,27 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 /// Safety: called synchronously by shuttle_pcm.c with disjoint, aligned scratch regions.
 /// PCM contains frames × channels initialized i16 values, table has 32769 initialized
 /// floats; PCM has space for radius extra frames on each side. Output can hold (end - first) × channels floats, initially uninitialized.
+/// If non-null, packed points at (end - first) × channels PCM16 slots inside this
+/// block's output, at or before out. Write samples in order so no unread float is overwritten.
 /// JNI bounds: 1..=6913 frames, 1/2 channels, 0 <= first < end <= outputs <= frames,
 /// radius = 0 at unity, otherwise ceil(32 * step / 0.9) <= 214.
 #[no_mangle]
 pub unsafe extern "C" fn reverb_shuttle_tile(
     pcm: *mut i16, table: &[f32; 32769], out: *mut f32,
     frames: i32, channels: i32, reverse: i32, outputs: i32,
-    step: f64, radius: i32, first: i32, end: i32,
+    step: f64, radius: i32, first: i32, end: i32, packed: *mut [u8; 2],
 ) {
     let stride = if reverse == 0 { channels } else { -channels };
     let origin = if reverse == 0 { 0 } else { frames - 1 };
+    if radius == 0 && !packed.is_null() && frames == outputs {
+        // Reverse unity needs neither a float round-trip nor fractional positions.
+        for frame in first..end {
+            let src = pcm.offset((origin * channels + frame * stride) as isize);
+            let dst = packed.add(((frame - first) * channels) as usize);
+            src.cast::<[u8; 2]>().copy_to_nonoverlapping(dst, channels as usize);
+        }
+        return;
+    }
     if first == 0 {
         // Once per grain, extend each endpoint so the hot loop needs no per-tap clamp.
         for k in 1..=radius {
@@ -64,6 +75,12 @@ pub unsafe extern "C" fn reverb_shuttle_tile(
         }
         dst.write((sum[0] / norm) as f32);
         if channels == 2 { dst.add(1).write((sum[1] / norm) as f32); }
+    }
+    if !packed.is_null() {
+        for i in 0..((end - first) * channels) as usize {
+            let sample = pcm::nearest(out.add(i).read()).clamp(-32768, 32767) as i16;
+            packed.add(i).write(sample.to_le_bytes());
+        }
     }
 }
 

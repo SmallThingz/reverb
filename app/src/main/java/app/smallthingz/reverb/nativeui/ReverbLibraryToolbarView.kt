@@ -10,15 +10,16 @@ import android.view.ViewGroup
 import app.smallthingz.reverb.R
 
 internal data class LibraryToolbarState(
-    val selectedCount: Int,
-    val selectionHasBusyMutation: Boolean,
-    val acceptsDeletions: Boolean,
-    val hasIncidents: Boolean,
-    val showNormalTopBar: Boolean = true,
+    val chrome: LibraryChrome,
     val predictiveGestureActive: Boolean = false,
     val predictiveProgress: Float = 0f,
     val predictiveDirection: Float = 1f,
-)
+) {
+    // Isolated Android parity probes use the same projection without mounting the list.
+    constructor(selectedCount: Int, selectionHasBusyMutation: Boolean, acceptsDeletions: Boolean,
+        hasIncidents: Boolean, showNormalTopBar: Boolean = true) : this(LibraryChrome.project(
+        null, selectedCount, selectionHasBusyMutation, acceptsDeletions, hasIncidents, showNormalTopBar))
+}
 internal data class LibraryToolbarActions(
     val back: () -> Unit,
     val brand: () -> Unit,
@@ -39,10 +40,11 @@ internal class ReverbLibraryToolbarView(
     private val nativeInputRoot: View,
 ) : ViewGroup(context) {
     private var environment = initialEnvironment
-    private var state = LibraryToolbarState(0, false, true, false)
+    private lateinit var state: LibraryToolbarState
     private var actions: LibraryToolbarActions? = null
     private var normal: ReverbAppTopBarView? = null
-    private var selection: LibrarySelectionBar? = null
+    private var selection: ReverbSelectionToolbar? = null
+    private var buttons: Array<ReverbTopBarIconAction>? = null
     private var leftInset = 0
     private var rightInset = 0
     val contentHeightPx: Int get() = ReverbLibraryLayout.headerHeightPx(environment.textDensity.density)
@@ -60,9 +62,9 @@ internal class ReverbLibraryToolbarView(
         val previousSelection = selection
         state = value
         actions = callbacks
-        val selected = value.selectedCount > 0
+        val selected = value.chrome.selected
         val progress = if (value.predictiveGestureActive) value.predictiveProgress.coerceIn(0f, 1f) else 0f
-        val showNormal = if (selected) value.predictiveGestureActive && progress > 0f else value.showNormalTopBar
+        val showNormal = value.chrome.normal(progress > 0f)
         if (showNormal && normal == null) {
             normal = ReverbAppTopBarView(context, environment, nativeInputRoot).also { addView(it, 0) }
         } else if (!showNormal) {
@@ -70,17 +72,21 @@ internal class ReverbLibraryToolbarView(
             normal = null
         }
         if (selected && selection == null) {
-            selection = LibrarySelectionBar(context, environment, nativeInputRoot).also(::addView)
+            val slots = Array(3) { createButton(value.chrome.slot(it)) }
+            buttons = slots
+            selection = ReverbSelectionToolbar(context, environment.theme, slots[0],
+                listOf(slots[1], slots[2])).also(::addView)
         } else if (!selected) {
             selection?.let(::removeView)
             selection = null
+            buttons = null
         }
         normal?.setActionInsets(leftInset, rightInset)
-        normal?.bind(environment, value.hasIncidents,
+        normal?.bind(environment, value.chrome.incidents,
             ReverbAppTopBarActions(callbacks.brand, callbacks.incidents, callbacks.settings, callbacks.back),
             applyStatusBarPadding = false)
         selection?.setActionInsets(leftInset, rightInset)
-        selection?.bind(environment, value, callbacks)
+        selection?.let { bindSelection(it, value.chrome, callbacks) }
         applyMotion()
         requestLayout()
         return normal !== previousNormal || selection !== previousSelection
@@ -116,25 +122,33 @@ internal class ReverbLibraryToolbarView(
         ReverbLibraryLayout.layoutToolbar(this)
         applyMotion()
     }
-}
 
-private class LibrarySelectionBar(
-    context: Context,
-    environment: ReverbViewEnvironment,
-    inputRoot: View,
-    private val close: ReverbTopBarIconAction = ReverbTopBarIconAction(context, environment, inputRoot,
-        ReverbIcon.Close, R.string.clear_selection, true),
-    private val share: ReverbTopBarIconAction = ReverbTopBarIconAction(context, environment, inputRoot,
-        ReverbIcon.Share, R.string.share_recording, true, sharedSurface = true),
-    private val delete: ReverbTopBarIconAction = ReverbTopBarIconAction(context, environment, inputRoot,
-        ReverbIcon.Delete, R.string.delete_recording, true, sharedSurface = true),
-) : ReverbSelectionToolbar(context, environment.theme, close, listOf(share, delete)) {
-    fun bind(value: ReverbViewEnvironment, state: LibraryToolbarState, actions: LibraryToolbarActions) {
-        bindSelectionToolbar(value.theme,
-            resources.getQuantityString(R.plurals.recordings_selected, state.selectedCount, state.selectedCount))
-        close.bind(value, true, NativeToolbarActionTone.NEUTRAL, actions.clearSelection)
-        share.bind(value, !state.selectionHasBusyMutation, NativeToolbarActionTone.NEUTRAL, actions.shareSelection)
-        delete.bind(value, state.acceptsDeletions && !state.selectionHasBusyMutation,
-            NativeToolbarActionTone.DESTRUCTIVE, actions.deleteSelection)
+    /** All three slots keep their identity until the selection bar leaves the tree. */
+    private fun createButton(slot: Int): ReverbTopBarIconAction {
+        fun button(icon: ReverbIcon, label: Int) = ReverbTopBarIconAction(
+            context, environment, nativeInputRoot, icon, label, true, sharedSurface = slot and 16 != 0)
+        return when (slot and 3) {
+            1 -> button(ReverbIcon.Close, R.string.clear_selection)
+            2 -> button(ReverbIcon.Share, R.string.share_recording)
+            3 -> button(ReverbIcon.Delete, R.string.delete_recording)
+            else -> error("Invalid selection button")
+        }
+    }
+
+    private fun bindSelection(bar: ReverbSelectionToolbar, model: LibraryChrome, actions: LibraryToolbarActions) {
+        bar.bindSelectionToolbar(environment.theme,
+            resources.getQuantityString(R.plurals.recordings_selected, model.count, model.count))
+        val slots = checkNotNull(buttons)
+        for (index in slots.indices) {
+            val slot = model.slot(index)
+            val action = when (slot and 3) {
+                1 -> actions.clearSelection
+                2 -> actions.shareSelection
+                3 -> actions.deleteSelection
+                else -> error("Invalid selection button")
+            }
+            val tone = if (slot and 8 != 0) NativeToolbarActionTone.DESTRUCTIVE else NativeToolbarActionTone.NEUTRAL
+            slots[index].bind(environment, slot and 4 != 0, tone, action)
+        }
     }
 }

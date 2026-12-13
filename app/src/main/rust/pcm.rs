@@ -18,7 +18,7 @@ fn decode(bytes: &[u8], width: usize) -> f32 {
 }
 
 // JVM roundToInt: half ties go toward +infinity. Adding 0.5 first rounds some ULP neighbors twice.
-fn nearest(x: f32) -> i32 {
+pub(super) fn nearest(x: f32) -> i32 {
     let n = x as i32;
     let f = x - n as f32;
     n + (f >= 0.5) as i32 - (f < -0.5) as i32

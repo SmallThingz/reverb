@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
             for (int repeat=0; repeat<reps; ++repeat) {
                 reset_mock();
                 JNIEnv env = &jni_functions;
-                jfloatArray result = Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+                jfloatArray result = RAW_FILTER(
                     &env, NULL, handle, (jbyteArray)&input, 13, src, channels, reverse, dst, n, step, checkpoint);
                 if (!result || mock.pending || mock.native_mallocs || mock.native_frees ||
                     mock.byte_copies != 1 || mock.float_copies || mock.result_allocations != 1 ||

@@ -12,7 +12,7 @@ for mode in base rust; do
     source=$PWD/app/src/main/cpp/shuttle_pcm.c
     args=()
     case "$mode" in
-        base) source=$out/base.c ;;
+        base) source=$out/base.c; args=(-DLEGACY_RAW_FIR) ;;
         rust) args=("$out/cargo/release/libreverb_shuttle.a") ;;
     esac
     "${CC:-clang}" -O3 -std=c11 -Wall -Wextra -Werror \

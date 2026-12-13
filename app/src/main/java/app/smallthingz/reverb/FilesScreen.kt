@@ -177,9 +177,3 @@ internal fun librarySnapshotWithoutWaveformTrust(
     }
     return sanitized ?: recordings
 }
-
-internal fun libraryEmptyStateVisible(
-    hasLoaded: Boolean,
-    listEmpty: Boolean,
-    isRefreshing: Boolean,
-): Boolean = hasLoaded && listEmpty && !isRefreshing

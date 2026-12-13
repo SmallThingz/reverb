@@ -16,6 +16,13 @@ static void track_native_free(void *pointer);
 #include PRODUCTION_SOURCE
 #undef free
 
+/* The benchmark also compiles against the pre-migration, float-only JNI signature. */
+#ifdef LEGACY_RAW_FIR
+#define RAW_FILTER(...) Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(__VA_ARGS__)
+#else
+#define RAW_FILTER(...) Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(__VA_ARGS__, NULL)
+#endif
+
 typedef enum { ARRAY_BYTES, ARRAY_FLOATS, ARRAY_RESULT } ArrayKind;
 typedef struct {
     ArrayKind kind;
@@ -23,6 +30,7 @@ typedef struct {
     const jbyte *bytes;
     const jfloat *floats;
     jfloat *result;
+    jbyte *packed;
 } FakeArray;
 
 typedef enum { FAIL_NONE, FAIL_INPUT_COPY, FAIL_TABLE_COPY, FAIL_RESULT_ALLOC,
@@ -204,6 +212,15 @@ static void JNICALL fake_set_float_array_region(JNIEnv *env, jfloatArray array, 
     memcpy(result->result + start, source, (size_t)length * sizeof(jfloat));
 }
 
+static void JNICALL fake_set_byte_array_region(JNIEnv *env, jbyteArray array, jsize start,
+                                                jsize length, const jbyte *source) {
+    (void)env;
+    FakeArray *result = (FakeArray *)array;
+    if (!result->packed || start < 0 || length < 0 || start > result->length - length) abort();
+    mock.result_writes++;
+    memcpy(result->packed + start, source, (size_t)length);
+}
+
 static const struct JNINativeInterface_ jni_functions = {
     .FindClass = fake_find_class,
     .ThrowNew = fake_throw_new,
@@ -216,6 +233,7 @@ static const struct JNINativeInterface_ jni_functions = {
     .GetFloatArrayRegion = fake_get_float_array_region,
     .NewFloatArray = fake_new_float_array,
     .SetFloatArrayRegion = fake_set_float_array_region,
+    .SetByteArrayRegion = fake_set_byte_array_region,
 };
 
 static int failures, assertions;
@@ -254,7 +272,7 @@ static jfloatArray invoke(FakeArray *input, jint first, jint source_frames, jint
                           jboolean reverse, jint output_frames, jint sample_frames,
                           jdouble source_step, jlong handle, jobject checkpoint) {
     JNIEnv env = &jni_functions;
-    jfloatArray result = Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+    jfloatArray result = RAW_FILTER(
         &env, NULL, handle, (jbyteArray)input, first, source_frames, channels, reverse,
         output_frames, sample_frames, source_step, checkpoint);
     expect(mock.native_mallocs == 0 && mock.native_frees == 0 && mock.float_copies == 0,
@@ -486,6 +504,26 @@ int main(void) {
     for (int i = 0; max_ok && i < samples->length; i += 2)
         max_ok &= samples->result[i] == i / 2 && samples->result[i + 1] == -(i / 2);
     expect(max_ok, "maximum_source_and_output_count_step1_are_bounded");
+
+#ifndef LEGACY_RAW_FIR
+    JNIEnv env = &jni_functions;
+    jbyte bytes[6913 * 4];
+    FakeArray packed = { .length = sizeof(bytes) - 1, .packed = bytes };
+    reset_mock();
+    Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+        &env, NULL, handle, (jbyteArray)&max_input, 0, max_frames, 2, JNI_FALSE,
+        max_frames, max_frames, 1.0, checkpoint, (jbyteArray)&packed);
+    expect(has_exception("IllegalArgumentException") && !mock.byte_copies && !mock.callback_calls,
+           "packed_output_rejects_short_buffer_before_read");
+    reset_mock();
+    packed.length++;
+    output = Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
+        &env, NULL, handle, (jbyteArray)&max_input, 0, max_frames, 2, JNI_FALSE,
+        max_frames, max_frames, 1.0, checkpoint, (jbyteArray)&packed);
+    expect(!output && !mock.pending && !mock.native_mallocs && !mock.result_allocations &&
+           mock.byte_copies == 1 && mock.result_writes == 3 && !memcmp(bytes, max_pcm, sizeof(bytes)),
+           "packed_output_preserves_three_blocks_without_float_result");
+#endif
 
     for (int frame = 0; frame < max_frames; ++frame)
         for (int channel = 0; channel < 2; ++channel)

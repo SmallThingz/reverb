@@ -1,0 +1,14 @@
+//! UI-only smoke fixture. Link only reverb-ui, never the Android DSO or recorder.
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+/// Exact same model as Android. The host localizes the stable label tokens.
+#[no_mangle]
+pub extern "C" fn library_chrome(count: i32, facts: i32) -> i32 {
+    reverb_ui::library_chrome::project(count, facts)
+}

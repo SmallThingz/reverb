@@ -43,7 +43,7 @@ static int admitted(JNIEnv *env, jobject checkpoint, jmethodID run) {
 /* Geometry was checked at JNI admission. Rust owns the entire DSP tile, not JNI lifetimes. */
 extern void reverb_shuttle_tile(int16_t *pcm, const float *table, float *output,
         int source_frames, int channels, int reverse, int output_frames, double step,
-        int radius, int first, int end);
+        int radius, int first, int end, jbyte *packed);
 
 
 JNIEXPORT jlong JNICALL
@@ -82,13 +82,14 @@ JNIEXPORT jfloatArray JNICALL
 Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
         JNIEnv *env, jobject receiver, jlong handle, jbyteArray input, jint first_source_frame,
         jint source_frames, jint channels, jboolean reverse, jint output_frames,
-        jint sample_frames, jdouble source_step, jobject checkpoint) {
+        jint sample_frames, jdouble source_step, jobject checkpoint, jbyteArray output) {
     (void)receiver;
     if (handle == 0 || input == NULL || checkpoint == NULL ||
             channels < 1 || channels > SHUTTLE_MAX_CHANNELS || first_source_frame < 0 ||
             source_frames < 1 || source_frames > SHUTTLE_MAX_SOURCE_FRAMES ||
             output_frames < 1 || output_frames > source_frames ||
             sample_frames < 1 || sample_frames > output_frames ||
+            (output != NULL && (*env)->GetArrayLength(env, output) != sample_frames * channels * 2) ||
             !isfinite(source_step) || source_step < 1.0 || source_step > 6.0 ||
             (output_frames > 1 && source_step != (double)(source_frames - 1) / (output_frames - 1))) {
         throw_named(env, "java/lang/IllegalArgumentException", "Invalid shuttle FIR geometry");
@@ -116,16 +117,24 @@ Java_app_smallthingz_reverb_ShuttlePcmNative_filterWithScratchNative(
         int end = first + SHUTTLE_TILE_FRAMES - first % SHUTTLE_TILE_FRAMES;
         if (end > block + SHUTTLE_OUTPUT_BLOCK_FRAMES) end = block + SHUTTLE_OUTPUT_BLOCK_FRAMES;
         if (end > sample_frames) end = sample_frames;
-        reverb_shuttle_tile(pcm, scratch->table, scratch->output + (first - block) * channels,
-                source_frames, channels, reverse, output_frames, source_step, radius, first, end);
+        int offset = (first - block) * channels;
+        jbyte *packed = (jbyte *)scratch->output;
+        reverb_shuttle_tile(pcm, scratch->table, scratch->output + offset,
+                source_frames, channels, reverse, output_frames, source_step, radius, first, end,
+                output == NULL ? NULL : packed + offset * 2);
         first = end;
         if (end == sample_frames && !admitted(env, checkpoint, run)) return NULL;
         if (end < sample_frames && end - block < SHUTTLE_OUTPUT_BLOCK_FRAMES) continue;
-        if (result == NULL) {
-            result = (*env)->NewFloatArray(env, sample_frames * channels);
-            if (result == NULL) return NULL;
+        int samples = (end - block) * channels;
+        if (output != NULL) {
+            (*env)->SetByteArrayRegion(env, output, block * channels * 2, samples * 2, packed);
+        } else {
+            if (result == NULL) {
+                result = (*env)->NewFloatArray(env, sample_frames * channels);
+                if (result == NULL) return NULL;
+            }
+            (*env)->SetFloatArrayRegion(env, result, block * channels, samples, scratch->output);
         }
-        (*env)->SetFloatArrayRegion(env, result, block * channels, (end - block) * channels, scratch->output);
         if ((*env)->ExceptionCheck(env)) return NULL;
         block = end;
     }

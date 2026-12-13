@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import kotlin.math.roundToInt
+
 // Host-only oracle of the four pre-migration NativeLibraryController entry points.
 private fun checkRoutes() = with(LibraryRouter) {
     for (bits in 0..127) {
@@ -28,9 +30,10 @@ private fun checkRoutes() = with(LibraryRouter) {
 fun main() {
     checkRoutes()
     var counts = 0
+    var packedCount = 0
     ShuttlePcmNative.openRun().use {
         for ((frames, outputs) in listOf(4 to 1, 7 to 2, 31 to 31, 257 to 234,
-            2534 to 2304, 6912 to 2304, 6913 to 2306)) {
+            2534 to 2304, 6912 to 2304, 6913 to 2306, 6913 to 6913)) {
             for (channels in 1..2) for (reverse in listOf(false, true)) {
                 val first = 13
                 val input = ByteArray((frames + 26) * channels * 2) { (it * 73 + it / 3).toByte() }
@@ -43,15 +46,31 @@ fun main() {
                 for (n in listOf(outputs, minOf(17, outputs)).distinct()) {
                     val actual = ShuttlePcmNative.filter(input, first, frames, channels, reverse, outputs, n, step)
                     check(actual.size == n * channels)
+                    val packed = if (n != outputs) null else {
+                        val src = input.copyOfRange(first * channels * 2, (first + frames) * channels * 2)
+                        var checks = 0
+                        val bytes = withPcmConversionAdmission({ checks++ }) {
+                            ShuttlePcmNative.render(src, frames, channels, reverse, outputs, step)
+                        }
+                        // Warm scratch: outer pair, Kotlin pair, JNI pair, two tile passes and publication.
+                        check(checks == 7 + 2 * ((outputs + 127) / 128))
+                        check(bytes.size == actual.size * 2)
+                        bytes
+                    }
                     for (i in actual.indices) {
                         val position = if (outputs == 1) (frames / 2).toDouble()
                             else (i / channels).toDouble() * (frames - 1) / (outputs - 1)
                         check(actual[i].toRawBits() == reference.sample(position, i % channels).toRawBits())
+                        if (packed != null) {
+                            val value = actual[i].roundToInt().coerceIn(-32768, 32767)
+                            check(packed[2 * i] == value.toByte() && packed[2 * i + 1] == (value shr 8).toByte())
+                            packedCount++
+                        }
                         counts++
                     }
                 }
             }
         }
     }
-    println("512 Library gestures and $counts raw FIR floats matched")
+    println("512 Library gestures and $counts raw FIR floats, $packedCount PCM16 samples matched")
 }

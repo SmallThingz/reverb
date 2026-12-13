@@ -423,3 +423,63 @@ pub mod settings {
         }
     }
 }
+
+/// Renderer-independent Library chrome. The host retains the actual count
+/// for locale-sensitive plurals; no strings, recording ids or handles cross.
+pub mod library_chrome {
+    pub const EMPTY_LIST: i32 = 1;
+    pub const FAILED: i32 = 2;
+    pub const LOADED: i32 = 4;
+    pub const REFRESHING: i32 = 8;
+    pub const ACTIVE: i32 = 16;
+    pub const INLINE: i32 = 32;
+    pub const BUSY: i32 = 64;
+    pub const CAN_DELETE: i32 = 128;
+    pub const INCIDENTS: i32 = 256;
+    pub const NORMAL_BAR: i32 = 512;
+    pub const UNDO: i32 = 1024;
+
+    // Body token: 0 list, 1 loading, 2 refresh failed + Retry, 3 empty.
+    const NORMAL: i32 = 4;
+    const PREVIEW_NORMAL: i32 = 8;
+    const SELECTED: i32 = 16;
+    const ALERT: i32 = 32;
+    const INLINE_BACK: i32 = 64;
+    const SELECTION_BACK: i32 = 128;
+    const SHOW_UNDO: i32 = 256;
+
+    // Selection slots, in order: token (glyph, localized label and callback),
+    // enabled, destructive, grouped. Identities never vary during selection.
+    const CLEAR: i32 = 1;
+    const SHARE: i32 = 2;
+    const DELETE: i32 = 3;
+    const ENABLED: i32 = 4;
+    const DESTRUCTIVE: i32 = 8;
+    const GROUPED: i32 = 16;
+
+    pub fn project(count: i32, facts: i32) -> i32 {
+        let has = |flag| facts & flag != 0;
+        let mut model = if !has(EMPTY_LIST) { 0 }
+            else if has(FAILED) { 2 }
+            else if !has(LOADED) { 1 }
+            else if has(REFRESHING) { 0 }
+            else { 3 };
+        if has(INCIDENTS) { model |= ALERT; }
+        if has(UNDO) { model |= SHOW_UNDO; }
+        if count > 0 {
+            // Normal appears only during positive predictive progress. Project
+            // both poses now so the animator never calls native code per frame.
+            model |= SELECTED | PREVIEW_NORMAL;
+            if has(ACTIVE) { model |= SELECTION_BACK; }
+            let share = if has(BUSY) { 0 } else { ENABLED };
+            let delete = if has(CAN_DELETE) { share } else { 0 };
+            model |= (CLEAR | ENABLED) << 10;
+            model |= (SHARE | GROUPED | share) << 15;
+            model |= (DELETE | GROUPED | DESTRUCTIVE | delete) << 20;
+        } else {
+            if has(NORMAL_BAR) { model |= NORMAL | PREVIEW_NORMAL; }
+            if count == 0 && has(ACTIVE) && has(INLINE) { model |= INLINE_BACK; }
+        }
+        model
+    }
+}

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Linux with JDK, Kotlin, JUnit 4 and the pinned wasm32 Rust target.
+set -eu
+cd "$(dirname "$0")/../.."
+: "${JUNIT_CP:?set JUNIT_CP to JUnit 4 and Hamcrest}"
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+scripts/build-host-jni.sh "$d"
+j=app/src/main/java/app/smallthingz/reverb
+"${KOTLINC:-kotlinc}" -classpath "$JUNIT_CP" "$j/LibraryRouter.kt" "$j/nativeui/LibraryChrome.kt" \
+    app/src/reference/java/app/smallthingz/reverb/LibraryEmptyStateReference.kt \
+    app/src/test/java/app/smallthingz/reverb/nativeui/LibraryChromeTest.kt \
+    scripts/native-ui-jni/ChromeTrace.kt -d "$d/classes"
+export LD_LIBRARY_PATH="$d"
+"${KOTLIN:-kotlin}" -classpath "$d/classes:$JUNIT_CP" org.junit.runner.JUnitCore app.smallthingz.reverb.nativeui.LibraryChromeTest
+"${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.ChromeTraceKt > "$d/android.txt"
+rustup run nightly-2025-09-18 cargo build --manifest-path ui/reverb-ui/wasm/Cargo.toml --frozen \
+    --target wasm32-unknown-unknown --release --target-dir "$d/wasm"
+wasm="$d/wasm/wasm32-unknown-unknown/release/reverb_library_chrome.wasm"
+"${NODE:-node}" - "$wasm" <<'JS' > "$d/wasm.txt"
+const fs = require("node:fs");
+const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
+const exports = new WebAssembly.Instance(module).exports;
+const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
+if (functions.join() !== "library_chrome") throw Error("Unexpected callable export");
+for (const count of [-1, 0, 1, 2, 2147483647]) {
+    for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
+}
+JS
+cmp "$d/android.txt" "$d/wasm.txt"
+printf 'Matched %s chrome projections in JNI and Wasm\n' "$(wc -l < "$d/wasm.txt")"
+printf 'UI-only Wasm: %s bytes\n' "$(wc -c < "$wasm")"

@@ -3,6 +3,10 @@ use reverb_ui::{Action::*, Gesture::*, Row};
 
 #[no_mangle]
 pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
+    // Tagged chrome query: low 11 bits are presentation facts; the other word is the count.
+    if gesture & !0x7ff == 0x4c43_0000 {
+        return reverb_ui::library_chrome::project(flags, gesture & 0x7ff);
+    }
     let gesture = match gesture {
         0 => Tap,
         1 => LeadingHold,

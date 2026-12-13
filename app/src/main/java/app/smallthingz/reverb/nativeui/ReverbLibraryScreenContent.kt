@@ -30,7 +30,6 @@ import smallthingz.ui.input.phase.NativeViewPhasePointerNode
 import app.smallthingz.reverb.RecordingEntity
 import app.smallthingz.reverb.RecordingPlaybackRequest
 import app.smallthingz.reverb.R
-import app.smallthingz.reverb.libraryEmptyStateVisible
 import kotlinx.coroutines.CoroutineScope
 
 /** Already-consumed ScaffoldDefaults.contentWindowInsets; top is owned by the 66dp top bar. */
@@ -74,6 +73,7 @@ internal class ReverbLibraryScreenContent(
     private var environment = initialEnvironment
     private var input = initial
     private var presentation: NativeLibraryPresentation? = null
+    private var chrome: LibraryChrome? = null
     private var nodeInput: NativeLibraryScreenInput? = null
     private var closed = false
     private val scrollRestoration = NativeLibraryScrollRestoration(restoredScrollPosition.takeIf { initial.owner.active })
@@ -244,10 +244,8 @@ internal class ReverbLibraryScreenContent(
     private fun currentRecording(id: String): RecordingEntity? =
         presentation?.recordings?.firstOrNull { it.id == id }
 
-    private fun toolbarState(value: NativeLibraryPresentation) = LibraryToolbarState(
-        value.selectedCount, value.selectionHasBusyMutation, value.acceptsDeletions,
-        input.hasIncidents, input.showNormalTopBar, selectionBackActive,
-        selectionBackProgress, selectionBackDirection)
+    private fun toolbarState(model: LibraryChrome) = LibraryToolbarState(
+        model, selectionBackActive, selectionBackProgress, selectionBackDirection)
     private fun toolbarActions() = LibraryToolbarActions(
         input.dismiss, input.brand, input.incidents, input.settings,
         owner::clearSelection, owner::shareSelection, owner::deleteSelected)
@@ -263,6 +261,12 @@ internal class ReverbLibraryScreenContent(
         // still reconciles admission, toolbar/environment and callbacks through the normal path.
         val progressOnly = nodeInput === input && libraryOnlySaveProgressChanged(presentation, value)
         nodeInput = input
+        val model = LibraryChrome.project(chrome, value.selectedCount, value.selectionHasBusyMutation,
+            value.acceptsDeletions, input.hasIncidents, input.showNormalTopBar, value.list.items.isEmpty(),
+            value.loadFailed, value.hasLoaded, value.isRefreshing, input.owner.active,
+            value.list.expandedOwner != null || value.renameRecording != null || value.infoRecording != null,
+            value.undo != null)
+        chrome = model
         presentation = value
         if (pendingRevealNeedsReconciliation && value.hasLoaded) {
             // Restoring this UI request must never replay the already-consumed transport command.
@@ -271,20 +275,18 @@ internal class ReverbLibraryScreenContent(
         }
         pull.bind(value.isRefreshing) { owner.refresh(showSpinner = true, userInitiated = true) }
         renderInline(value)
-        fallbackBack.isEnabled = input.owner.active && value.selectedCount == 0 &&
-            (value.list.expandedOwner != null || value.renameRecording != null || value.infoRecording != null)
-        selectionBack.bind(input.owner.active && value.selectedCount > 0, owner::clearSelection)
+        fallbackBack.isEnabled = model.inlineBack
+        selectionBack.bind(model.selectionBack, owner::clearSelection)
         // Progress does not change toolbar state/actions. Predictive frames bind membership
         // immediately in selectionBackFrame; input/environment changes retain their own bind.
         val toolbarNodesChanged = if (progressOnly) false else {
             toolbar.setActionInsets(input.scaffoldInsets.left, input.scaffoldInsets.right)
-            toolbar.bind(toolbarState(value), toolbarActions())
+            toolbar.bind(toolbarState(model), toolbarActions())
         }
-        val mode = when {
-            value.list.items.isEmpty() && value.loadFailed -> LibraryBodyMode.FAILED
-            value.list.items.isEmpty() && !value.hasLoaded -> LibraryBodyMode.LOADING
-            libraryEmptyStateVisible(value.hasLoaded, value.list.items.isEmpty(), value.isRefreshing) ->
-                LibraryBodyMode.EMPTY
+        val mode = when (model.body) {
+            1 -> LibraryBodyMode.LOADING
+            2 -> LibraryBodyMode.FAILED
+            3 -> LibraryBodyMode.EMPTY
             else -> null
         }
         if (mode == null) {
@@ -322,11 +324,11 @@ internal class ReverbLibraryScreenContent(
             current.setPresentationActive(value.list.screenActive)
             current.bind(mode, restoredEmpty) { owner.refresh(showSpinner = true, userInitiated = true) }
         }
-        val notice = value.undo
-        if (notice == null) {
+        if (!model.undo) {
             undo?.let(body::removeView)
             undo = null
         } else {
+            val notice = checkNotNull(value.undo)
             val card = undo ?: ReverbLibraryUndoCard(context, environment, inputRoot).also {
                 undo = it
                 body.addView(it)
@@ -526,7 +528,7 @@ internal class ReverbLibraryScreenContent(
         selectionBackActive = active
         selectionBackProgress = progress
         selectionBackDirection = direction
-        presentation?.let {
+        chrome?.let {
             // Preview/cancel can add or retire the normal toolbar without an owner publication.
             if (toolbar.bind(toolbarState(it), toolbarActions())) changedNodes()
         }

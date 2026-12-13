@@ -632,12 +632,6 @@ internal fun renderShuttlePcm16(
     signedRate, channelCount,
 )
 
-private fun ByteArray.writePcm16(sample: Int, value: Int) {
-    val index = sample * 2
-    this[index] = (value and 0xff).toByte()
-    this[index + 1] = ((value ushr 8) and 0xff).toByte()
-}
-
 private fun copyShuttleEdges(input: ByteArray, channels: Int, edge: Int, mode: Int): ByteArray {
     val stride = pcm16FrameBytes(channels)
     val output = input.copyOf(input.size / stride * stride)
@@ -661,22 +655,9 @@ internal fun transformShuttlePcm16(input: ByteArray, signedRate: Float, channelC
 
     val outputFrames = (inputFrames.toFloat() / speed).roundToInt()
         .coerceIn(1, inputFrames)
-    val output = ByteArray(outputFrames * frameBytes)
-
-    fun write(frame: Int, channel: Int, value: Float) = output.writePcm16(
-        frame * channelCount + channel,
-        value.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()),
-    )
     val sourceStep = if (outputFrames == 1) speed.toDouble() else
         (inputFrames - 1).toDouble() / (outputFrames - 1)
-    val samples = ShuttlePcmNative.filter(input, 0, inputFrames, channelCount, reverse,
-        outputFrames, outputFrames, sourceStep)
-    for (frame in 0 until outputFrames) {
-        if ((frame and 127) == 0) checkPcmConversionNotInterrupted()
-        for (channel in 0 until channelCount) write(frame, channel, samples[frame * channelCount + channel])
-    }
-    checkPcmConversionNotInterrupted()
-    return output
+    return ShuttlePcmNative.render(input, inputFrames, channelCount, reverse, outputFrames, sourceStep)
 }
 
 /** The input is signed source seconds per wall second. The direction never affects pitch. */
