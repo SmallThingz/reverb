@@ -37,7 +37,6 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val ACK = 2
         private const val POLL = 3
         private const val TRANSFER = 4
-        private const val DONE = 5
         private const val FENCE = 6
         private const val OPTIONAL = 7
         private const val STOP_FENCE = 8
@@ -45,7 +44,6 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val PREPARE = 10
         private const val MAY_EXECUTE = 11
         private const val RELEASE_PAUSE = 12
-        private const val FINISH = 13
         private const val UNBLOCKS = 14
         private const val AFTER = 15
         private const val BEGIN_RELEASE = 16
@@ -61,6 +59,9 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val CLAIM_FAILURE = 27
         private const val READ_POSTED = 28
         private const val PROCESSED_FRAMES = 29
+        private const val SETTLE_FENCE = 30
+        private const val TAKE_FENCED = 31
+        private const val SETTLE_PACKET = 32
 
         init { System.loadLibrary("reverb_file_move") }
     }
@@ -202,11 +203,14 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         require(blocked.owner === this && blocked.completedAfter < 0)
         return control(UNBLOCKS, stop, blocked.id) != 0L
     }
-    @Synchronized fun completeFence(token: Fence) {
-        val finalSequence = control(AFTER, token)
-        control(FINISH, token)
-        token.completedAfter = finalSequence
+    private fun settleFence(token: Fence, requirePrefix: Boolean): Boolean? {
+        val health = control(SETTLE_FENCE, token, if (requirePrefix) 1 else 0)
+        if (health == 0L) return null
+        token.completedAfter = word(1)
+        return health == 1L
     }
+    @Synchronized fun retireFenceIfDrained(token: Fence) = settleFence(token, true)
+    @Synchronized fun completeFence(token: Fence) { settleFence(token, false) }
     @Synchronized fun releaseFencePause(token: Fence) { control(RELEASE_PAUSE, token) }
     @Synchronized fun beginForcedStopRelease() = step(BEGIN_RELEASE) == 1L
     @Synchronized fun finishForcedStopRelease() { check(step(END_RELEASE) == 1L) }
@@ -234,6 +238,12 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     @Synchronized fun takeForWriter(throughSequence: Long): Packet? =
         claim(TAKE, throughSequence)?.also { copyToScratch(it) }
 
+    @Synchronized fun takeForWriter(fence: Fence?): Packet? {
+        if (fence != null) require(fence.owner === this && fence.completedAfter < 0)
+        return claim(if (fence == null) TAKE else TAKE_FENCED, fence?.id ?: Long.MAX_VALUE)
+            ?.also { copyToScratch(it) }
+    }
+
     fun writerBytes(packet: Packet): ByteArray {
         check(packet === writing)
         return writerScratch
@@ -245,10 +255,15 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         copyToScratch(packet)
         return writerScratch
     }
-    @Synchronized fun completePacket(packet: Packet, delivered: Boolean = false) {
+    @Synchronized fun completePacket(
+        packet: Packet, delivered: Boolean = false, control: Boolean = false, failure: Boolean = false,
+    ): Boolean {
         require(writing === packet)
-        check(step(DONE, packet.lease.sequence, if (delivered) 1 else 0) == 1L)
+        val flags = (if (delivered) 1L else 0L) or (if (control) 2L else 0L) or (if (failure) 4L else 0L)
+        val result = step(SETTLE_PACKET, packet.lease.sequence, flags)
+        check(result > 0)
         writing = null
+        return result == 2L
     }
 
     @Synchronized fun stop(preserveInFlight: Boolean) { check(step(STOP, if (preserveInFlight) 1 else 0) == 1L) }

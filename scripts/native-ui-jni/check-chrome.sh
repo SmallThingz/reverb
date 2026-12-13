@@ -23,10 +23,11 @@ const module = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
 if (WebAssembly.Module.imports(module).length) throw Error("Unexpected Wasm import");
 const exports = new WebAssembly.Instance(module).exports;
 const functions = Object.keys(exports).filter(name => typeof exports[name] === "function");
-if (functions.sort().join() !== "curve_controls,curve_drag,drag,layout,library_chrome,main_layers,onboarding_chrome,player_chrome,recording_menu,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
+if (functions.sort().join() !== "curve_controls,curve_drag,drag,layout,library_chrome,library_pending,main_layers,onboarding_chrome,player_chrome,recording_menu,seek,settings_chrome,tile_editor,tile_section") throw Error("Unexpected callable export");
 for (const count of [-1, 0, 1, 2, 2147483647]) {
     for (let flags = 0; flags < 2048; flags++) console.log(exports.library_chrome(count, flags));
 }
+for (let flags = 0; flags < 128; flags++) console.log(exports.library_pending(flags));
 for (let flags = 0; flags < 64; flags++) console.log(exports.recording_menu(flags));
 for (let flags = 0; flags < 1024; flags++) console.log(exports.settings_chrome(flags));
 for (let flags = 0; flags < 4096; flags++) console.log(exports.onboarding_chrome(flags));

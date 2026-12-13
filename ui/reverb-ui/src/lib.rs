@@ -435,6 +435,35 @@ pub mod settings {
 /// Renderer-independent Library chrome. The host retains the actual count
 /// for locale-sensitive plurals; no strings, recording ids or handles cross.
 pub mod library_chrome {
+    /// Pending section, before date headers. One Retry for all visible
+    /// failures. A lone catalog error uses the full body action instead.
+    pub fn pending(facts: i32) -> i32 {
+        let rows = facts & 3 != 0; // pending or finished
+        let recovering = facts & 4 == 0;
+        let recovery_error = facts & 8 != 0;
+        let catalog_error = facts & 16 != 0;
+        let failed_job = facts & 32 != 0;
+        let interactive = facts & 64 != 0;
+        let inline = catalog_error && (rows || recovering || recovery_error);
+        let retry = failed_job || recovery_error || inline;
+        // Retry events use live failures, not a row retained during refresh.
+        let accept = interactive && (catalog_error || failed_job || recovery_error);
+        let banner = if recovery_error { 8 } else if recovering { 4 } else { 0 };
+        banner | (inline as i32) << 1 | retry as i32 | (accept as i32) << 4
+    }
+
+    #[test]
+    fn pending_failure_uses_one_retry_and_the_current_owner() {
+        for facts in 0..128 {
+            let plan = pending(facts);
+            let failed = facts & (8 | 16 | 32) != 0;
+            let empty_error = facts & 63 == (4 | 16);
+            assert_eq!(plan & 1 != 0, failed && !empty_error);
+            assert_eq!(plan & 16 != 0, failed && facts & 64 != 0);
+            assert_ne!(plan & 12, 12);
+        }
+    }
+
     pub const EMPTY_LIST: i32 = 1;
     pub const FAILED: i32 = 2;
     pub const LOADED: i32 = 4;

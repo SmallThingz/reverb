@@ -11,6 +11,35 @@ class CaptureRingOwnershipTest {
     private fun ring() = CapturePcmRing(CapturePcmBudget(2, 8, 26, 4))
     private val identity = CaptureReadIdentity(2, 3, 4, 1, 44_100, 1, 2, 2, 0)
 
+    @Test fun atomicSettlementUsesLivePrefixAndNeverRetiresABlockedFence() {
+        val ring = ring()
+        val source = ByteBuffer.allocateDirect(8)
+        fun append() {
+            assertTrue(ring.complete(ring.reserve(identity, 8)!!, source, 8, 0, null, 0))
+        }
+        append()
+        val first = ring.reserveFence(false)
+        append()
+        assertNull(ring.retireFenceIfDrained(first))
+        val packet = ring.takeForWriter(first)!!
+        assertNull(ring.retireFenceIfDrained(first))
+        assertTrue(ring.completePacket(packet))
+        assertNull(ring.takeForWriter(first))
+        assertEquals(true, ring.retireFenceIfDrained(first))
+        assertEquals(1L, first.afterSequence)
+        assertThrows(IllegalArgumentException::class.java) { ring.takeForWriter(first) }
+        val deferred = ring.reserveFence(true, deferPauseUntilPrefixDrained = true)
+        append()
+        val stop = ring.reserveStopFence(false)
+        assertTrue(ring.completePacket(ring.takeForWriter(deferred)!!))
+        assertTrue(ring.completePacket(ring.takeForWriter(deferred)!!, control = true))
+        assertEquals(true, ring.retireFenceIfDrained(deferred))
+        assertEquals(3L, deferred.afterSequence)
+        ring.stop(false)
+        assertEquals(false, ring.retireFenceIfDrained(stop))
+        assertFalse(ring.status().fence)
+    }
+
     @Test fun startupControlAndRetryOwnExactlyOneReadPost() {
         val ring = ring()
         assertFalse(ring.claimReadKick(pending = true))

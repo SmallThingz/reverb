@@ -77,19 +77,37 @@ internal fun buildPendingSaveSection(
     finishedRecordings: Map<String, String>,
     readiness: DurableSaveJobs.Readiness = DurableSaveJobs.Readiness(loaded = true),
     catalogFailureMessage: String? = null,
+): List<LibraryListItem> = libraryPrefix(pending, finishedRecordings, readiness, catalogFailureMessage, null)
+
+private fun prefixPlan(readiness: DurableSaveJobs.Readiness, catalogFailed: Boolean, failedJob: Boolean,
+    rows: Boolean = false, finished: Boolean = false, interactive: Boolean = false): Int =
+    LibraryRouter.route(0x4c530000, (if (rows) 1 else 0) or (if (finished) 2 else 0) or
+        (if (readiness.loaded) 4 else 0) or (if (readiness.recoveryFailure != null) 8 else 0) or
+        (if (catalogFailed) 16 else 0) or (if (failedJob) 32 else 0) or (if (interactive) 64 else 0))
+
+/** The full screen supplies resources for its leading recovery notice. */
+internal fun libraryPrefix(
+    pending: List<PendingSave>,
+    finished: Map<String, String>,
+    readiness: DurableSaveJobs.Readiness,
+    catalogMessage: String?,
+    resources: android.content.res.Resources?,
 ): List<LibraryListItem> {
-    val rows = buildPendingSaveItems(pending, finishedRecordings)
-    // A truly empty catalog failure keeps the existing full-body error and Retry.
-    val inlineCatalogFailure = catalogFailureMessage != null &&
-        (rows.isNotEmpty() || finishedRecordings.isNotEmpty() ||
-            !readiness.loaded || readiness.recoveryFailure != null)
-    val retry = readiness.recoveryFailure != null || inlineCatalogFailure ||
-        rows.any { it.save.phase == SavePhase.FAILED }
-    if (!retry) return rows
-    return listOfNotNull(
-        if (inlineCatalogFailure) LibraryListItem.SaveRecoveryStatus(checkNotNull(catalogFailureMessage), catalog = true) else null,
-        LibraryListItem.RetryFailedSaves,
-    ) + rows
+    val rows = buildPendingSaveItems(pending, finished)
+    val plan = prefixPlan(readiness, catalogMessage != null, rows.any { it.save.phase == SavePhase.FAILED },
+        rows.isNotEmpty(), finished.isNotEmpty())
+    val banner = when (plan and 12) {
+        4 -> resources?.getString(R.string.save_jobs_recovering)
+        8 -> resources?.getString(R.string.save_jobs_recovery_failed)
+        else -> null
+    }
+    if (banner == null && plan and 3 == 0) return rows
+    return buildList(rows.size + 3) {
+        if (banner != null) add(LibraryListItem.SaveRecoveryStatus(banner))
+        if (plan and 2 != 0) add(LibraryListItem.SaveRecoveryStatus(checkNotNull(catalogMessage), catalog = true))
+        if (plan and 1 != 0) add(LibraryListItem.RetryFailedSaves)
+        addAll(rows)
+    }
 }
 
 internal fun performLibraryFailedSaveRetry(
@@ -99,8 +117,8 @@ internal fun performLibraryFailedSaveRetry(
     catalogFailed: Boolean = false,
     retry: () -> Unit,
 ): Boolean {
-    if (!canInteract || (readiness.recoveryFailure == null && !catalogFailed &&
-            pending.none { it.phase == SavePhase.FAILED })) return false
+    if (!canInteract || prefixPlan(readiness, catalogFailed,
+            pending.any { it.phase == SavePhase.FAILED }, interactive = true) and 16 == 0) return false
     retry()
     return true
 }

@@ -28,7 +28,11 @@ pub(crate) struct Table {
     pub call_boolean_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
     _slots_40_to_62: [*const c_void; 23],
     pub call_void_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
-    _slots_64_to_170: [*const c_void; 107],
+    _slots_64_to_163: [*const c_void; 100],
+    pub get_string_length: unsafe extern "system" fn(Env, Object) -> i32,
+    pub get_string_chars: unsafe extern "system" fn(Env, Object, *mut u8) -> *const u16,
+    pub release_string_chars: unsafe extern "system" fn(Env, Object, *const u16),
+    _slots_167_to_170: [*const c_void; 4],
     pub get_array_length: unsafe extern "system" fn(Env, Object) -> i32,
     _slots_172_to_175: [*const c_void; 4],
     pub new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
@@ -56,7 +60,9 @@ pub(crate) struct Table {
     pub set_int_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i32),
     pub set_long_region: unsafe extern "system" fn(Env, Object, i32, i32, *const i64),
     pub set_float_region: unsafe extern "system" fn(Env, Object, i32, i32, *const f32),
-    _slots_214_to_221: [*const c_void; 8],
+    _slots_214_to_219: [*const c_void; 6],
+    pub get_string_region: unsafe extern "system" fn(Env, Object, i32, i32, *mut u16),
+    _slot_221: *const c_void,
     pub get_critical: unsafe extern "system" fn(Env, Object, *mut u8) -> Object,
     pub release_critical: unsafe extern "system" fn(Env, Object, Object, i32),
     _slots_224_to_227: [*const c_void; 4],
@@ -76,6 +82,10 @@ const _: () = {
     assert!(offset_of!(Table, get_method_id) == 33 * pointer);
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
     assert!(offset_of!(Table, call_void_a) == 63 * pointer);
+    assert!(offset_of!(Table, get_string_length) == 164 * pointer);
+    assert!(offset_of!(Table, get_string_chars) == 165 * pointer);
+    assert!(offset_of!(Table, release_string_chars) == 166 * pointer);
+    assert!(offset_of!(Table, get_string_region) == 220 * pointer);
     assert!(offset_of!(Table, get_array_length) == 171 * pointer);
     assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
     assert!(offset_of!(Table, new_int_array) == 179 * pointer);

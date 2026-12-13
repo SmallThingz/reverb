@@ -35,6 +35,9 @@ enum CaptureOp {
     /* A scheduled RESERVE consumes its pending post, including on refusal. */
     RETRY_READ=24, /* denied=0, otherwise delay (ms) + 1 */
     REVOKE=25, RETIRE=26, /* forced release; retire with a != 0 for matching input */
-    CLAIM_FAILURE=27, READ_POSTED=28, PROCESSED_FRAMES=29
+    CLAIM_FAILURE=27, READ_POSTED=28, PROCESSED_FRAMES=29,
+    SETTLE_FENCE=30, /* id, require prefix -> 0 blocked, 1 open, 2 terminal; reply[1] final boundary */
+    TAKE_FENCED=31, /* fence id -> TAKE through its current prefix */
+    SETTLE_PACKET=32 /* sequence, flags: delivered 1, control 2, failure 4 -> 1 idle, 2 wake writer */
 };
 #endif

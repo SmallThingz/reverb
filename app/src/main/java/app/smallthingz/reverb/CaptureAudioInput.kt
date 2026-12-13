@@ -28,6 +28,7 @@ internal interface CaptureAudioInput {
 
 internal class AndroidCaptureAudioInput(private val record: AudioRecord, private val frameBytes: Int) : CaptureAudioInput {
     private val timestamp = AudioTimestamp()
+    private val sampleStart = LongArray(1)
     private var framesRead = 0L
     private var lastReadFirstFrame = 0L
     private var timingValid = true
@@ -55,7 +56,7 @@ internal class AndroidCaptureAudioInput(private val record: AudioRecord, private
         return try {
             if (record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) null
             else captureReadStartNanos(lastReadFirstFrame, timestamp.framePosition, timestamp.nanoTime,
-                record.sampleRate)?.takeIf { it <= readEndedAtNanos }
+                record.sampleRate, readEndedAtNanos, sampleStart)
         } catch (_: Exception) { null }
     }
     override fun observeClientSilencing(
@@ -75,16 +76,9 @@ internal class AndroidCaptureAudioInput(private val record: AudioRecord, private
 /** Native overruns may make delivered-frame position lag capture position; never move it forward by guessing. */
 internal fun captureReadStartNanos(
     firstReadFrame: Long, timestampFrame: Long, timestampNanos: Long, sampleRate: Int,
-): Long? {
-    if (firstReadFrame < 0 || timestampFrame < 0 || timestampNanos == 0L || sampleRate <= 0) return null
-    return try {
-        val frames = Math.subtractExact(firstReadFrame, timestampFrame)
-        val seconds = Math.floorDiv(frames, sampleRate.toLong())
-        val remainder = Math.floorMod(frames, sampleRate.toLong())
-        Math.addExact(timestampNanos, Math.addExact(Math.multiplyExact(seconds, 1_000_000_000L),
-            remainder * 1_000_000_000L / sampleRate))
-    } catch (_: ArithmeticException) { null }
-}
+    readEnd: Long = Long.MAX_VALUE, result: LongArray = LongArray(1),
+): Long? = if (CapturePolicy.readStartNanos(firstReadFrame, timestampFrame, timestampNanos, sampleRate, readEnd, result))
+    result[0] else null
 
 /** Callback payload witnesses are admitted before returning to the framework callback. */
 @androidx.annotation.RequiresApi(29)

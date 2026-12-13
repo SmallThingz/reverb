@@ -19,6 +19,12 @@ two-bit glyph/label/action token (1 close/`clear_selection`, 2 share/`share_reco
 surface bits. Use the demo's local mock callbacks only. The model never performs
 an action. Android retains its XML locale resources, widget geometry and input owners.
 
+`library_pending(facts)` projects the prefix ahead of the date headers.
+Bits 0–6: pending rows, finished rows, recovery loaded, recovery failed,
+catalog failed, failed job, interactive. Result bits 0–4: inline Retry,
+inline catalog error, recovering, recovery error, current Retry allowed.
+Use only synthetic status values. This is not recovery or retry execution.
+
 `recording_menu(facts)` accepts the flags in `recording_menu`. The low two
 bits give hide, await layout, show/rebind, or replace, respectively. For the
 last two, read six 5-bit slots starting at bit 2. The low three bits of each

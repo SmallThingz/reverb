@@ -7,10 +7,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-internal const val SILENCE_SAMPLE_TIMED_MILLIS = 4_000L
-internal const val SILENCE_SAMPLE_EDGE_MILLIS = 500L
-internal const val SILENCE_SAMPLE_MINIMUM_HELD_INTERIOR_MILLIS = 500L
-internal const val SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS = 3_000L
+internal val SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS: Long
+    get() = CapturePolicy.sampleDeadline(0, false, false) / 1_000_000L
 internal const val SILENCE_SAMPLE_TIMING_UNAVAILABLE_MESSAGE = "Microphone timing is unavailable. Try again."
 
 internal data class SilenceSampleState(
@@ -41,7 +39,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private var unclockedPcmObserved = false
     private var clockedPcmObserved = false
     private val control = AtomicReference<Control>(if (held) Control.Held else Control.Timed)
-    private val mutableDeadline = MutableStateFlow(startedAtNanos + SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS * 1_000_000L)
+    private val mutableDeadline = MutableStateFlow(CapturePolicy.sampleDeadline(startedAtNanos, false, held))
     val deadlineNanos: StateFlow<Long> = mutableDeadline.asStateFlow()
     @Volatile private var controlWakeup: (() -> Unit)? = null
     private val mutableState = MutableStateFlow(SilenceSampleState(held = held))
@@ -50,12 +48,11 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private var sourceFormat: Triple<Int, Int, PcmSampleFormat>? = null
     private var heldAudio = held
     private var recorderCleanupRequired = false // Audio owner only; active capture borrows its recorder.
-    private var frames = 0L
-    private var analyzedFrames = 0L
-    private var lastPublishedFrames = 0L
+    // Audio owner only. Rust plans disjoint drain, analyze and copy spans; PCM stays in
+    // Android-owned arrays and no new packet buffers are allocated during a hold.
+    private val window = LongArray(15)
+    private var frameWidth = 1
     private var tail = ByteArray(0)
-    private var tailStart = 0
-    private var tailCount = 0
     private val peaks = FloatArray(SILENCE_GRAPH_BINS) { -120f }
 
     fun cancel() {
@@ -149,8 +146,7 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         val changed = synchronized(controlLock) {
             if (!running() || !control.compareAndSet(Control.Held, Control.Timed)) false
             else {
-                mutableDeadline.value = startedAtNanos +
-                    (if (audioAdmitted) 10_000L else SILENCE_SAMPLE_STARTUP_TIMEOUT_MILLIS) * 1_000_000L
+                mutableDeadline.value = CapturePolicy.sampleDeadline(startedAtNanos, audioAdmitted, false)
                 true
             }
         }
@@ -178,7 +174,9 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         require(rate > 0 && channels > 0)
         val frameBytes = Math.multiplyExact(channels, format.bytesPerSample)
         require(offset >= 0 && count >= 0 && offset <= bytes.size - count && count % frameBytes == 0)
-        val usableTiming = captureStartedAtNanos != null && captureStartedAtNanos <= readEndedAtNanos
+        val beforePress = CapturePolicy.samplePrefix(startedAtNanos, captureStartedAtNanos != null,
+            captureStartedAtNanos ?: 0L, readEndedAtNanos, rate, count / frameBytes)
+        val usableTiming = beforePress >= 0
         if (count > 0) synchronized(controlLock) {
             if (!running()) return
             if (usableTiming) clockedPcmObserved = true else unclockedPcmObserved = true
@@ -187,13 +185,6 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
             processPendingControl()
             return
         }
-        val captureStart = requireNotNull(captureStartedAtNanos)
-        val readFrames = count / frameBytes
-        val beforePress = if (captureStart < startedAtNanos) {
-            val delta = startedAtNanos - captureStart
-            val duration = (readFrames * 1_000_000_000L + rate - 1L) / rate
-            if (delta >= duration) readFrames else ((delta * rate + 999_999_999L) / 1_000_000_000L).toInt()
-        } else 0
         // This excludes queued pre-press PCM before the first 500ms is discarded.
         // A lagging native read position over-trims instead of admitting unproven audio.
         accept(bytes, offset + beforePress * frameBytes, count - beforePress * frameBytes,
@@ -220,23 +211,16 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
         if (!running()) return
 
         val released = control.get() as? Control.Released
-        // A blocking read can straddle release. Exclude its post-release frames before
-        // replacing the rolling tail. Delayed/backlogged delivery is trimmed conservatively.
-        val lateFrames = if (released != null && readEndedAtNanos > released.atNanos) {
-            val elapsed = (readEndedAtNanos - released.atNanos).coerceAtMost(60_000_000_000L)
-            (elapsed * rate + 999_999_999L) / 1_000_000_000L
-        } else 0L
-        val available = (count / frameBytes - lateFrames).coerceAtLeast(0L)
-        val limit = if (heldAudio) rate * 60L else rate * SILENCE_SAMPLE_TIMED_MILLIS / 1000L
-        val accepted = minOf(available, (limit - frames).coerceAtLeast(0L)).toInt()
-        if (accepted > 0 && analyzer == null) {
+        val plan = CapturePolicy.sampleWindow(window, PCM, rate, frameBytes, count, heldAudio,
+            released != null, released?.atNanos ?: 0L, readEndedAtNanos)
+        check(plan >= 0)
+        if (plan and ADMIT != 0) {
             val admitted = synchronized(controlLock) {
                 if (!running()) false else {
                     audioAdmitted = true
                     // Only actual usable PCM earns the longer sampling window. A stalled
                     // microphone bind/start must fail promptly even while the button is held.
-                    mutableDeadline.value = startedAtNanos +
-                        (if (control.get() is Control.Held) 60_000L else 10_000L) * 1_000_000L
+                    mutableDeadline.value = CapturePolicy.sampleDeadline(startedAtNanos, true, control.get() is Control.Held)
                     true
                 }
             }
@@ -244,26 +228,25 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
             initialize(rate, channels, format)
         }
 
-        val discard = minOf(accepted.toLong(), (edgeFrames(rate) - frames).coerceAtLeast(0L)).toInt()
-        val useful = accepted - discard
-        if (useful > 0) {
-            if (heldAudio) retainTail(bytes, offset + discard * frameBytes, useful * frameBytes)
-            else analyze(bytes, offset + discard * frameBytes, useful * frameBytes)
+        drainTail()
+        analyze(bytes, offset + window[ANALYZE_FROM].toInt(), window[ANALYZE_BYTES].toInt())
+        val copy = offset + window[COPY_FROM].toInt()
+        val split = copy + window[COPY_BYTES].toInt()
+        if (split != copy) bytes.copyInto(tail, window[COPY_TO].toInt(), copy, split)
+        if (window[COPY_WRAP] != 0L) bytes.copyInto(tail, 0, split, split + window[COPY_WRAP].toInt())
+
+        when {
+            control.get() is Control.Released -> finishHeldAudio()
+            plan and TIMEOUT != 0 -> fail("Sampling timed out. Try again.")
+            plan and FINISH != 0 -> finishAnalyzing()
+            plan and SHOW != 0 -> publish()
         }
-        frames += accepted
-
-        if (control.get() is Control.Released) {
-            finishHeldAudio()
-        } else if (frames >= limit) {
-            if (heldAudio) fail("Sampling timed out. Try again.") else finishAnalyzing()
-        } else if (frames - lastPublishedFrames >= rate / 10) publish()
     }
-
-    private fun edgeFrames(rate: Int): Long = (rate * SILENCE_SAMPLE_EDGE_MILLIS + 999L) / 1000L
 
     private fun initialize(rate: Int, channels: Int, format: PcmSampleFormat) {
         sourceFormat = Triple(rate, channels, format)
-        if (heldAudio) tail = ByteArray(edgeFrames(rate).toInt() * channels * format.bytesPerSample)
+        frameWidth = channels * format.bytesPerSample
+        if (heldAudio) tail = ByteArray(window[TAIL_BYTES].toInt())
         analyzer = SilenceGateStream(rate, channels, format, SilenceGateConfig(), object : SilenceGateOutput {
             override fun audio(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long) = Unit
             override fun gap() = Unit
@@ -276,61 +259,35 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
     private fun applyTimedConversion() {
         if (!heldAudio || control.get() !is Control.Timed) return
         heldAudio = false
-        val rate = sourceFormat?.first
-        if (rate != null && frames > rate * SILENCE_SAMPLE_TIMED_MILLIS / 1000L) {
+        val plan = controlPlan(TO_TAP)
+        if (plan and LATE_TAP != 0) {
             fail("Sample the room again.")
             return
         }
-        drainTail(tailCount)
+        drainTail()
         tail = ByteArray(0)
         publish()
-        if (rate != null && frames == rate * SILENCE_SAMPLE_TIMED_MILLIS / 1000L) finishAnalyzing()
+        if (plan and FINISH != 0) finishAnalyzing()
     }
 
-    /** Retain only 500ms of interleaved PCM, independent of the length of a hold. */
-    private fun retainTail(bytes: ByteArray, offset: Int, count: Int) {
-        if (count >= tail.size) {
-            drainTail(tailCount)
-            analyze(bytes, offset, count - tail.size)
-            bytes.copyInto(tail, 0, offset + count - tail.size, offset + count)
-            tailStart = 0
-            tailCount = tail.size
-            return
-        }
-        drainTail((tailCount + count - tail.size).coerceAtLeast(0))
-        val end = (tailStart + tailCount) % tail.size
-        val first = minOf(count, tail.size - end)
-        bytes.copyInto(tail, end, offset, offset + first)
-        bytes.copyInto(tail, 0, offset + first, offset + count)
-        tailCount += count
-    }
+    private fun controlPlan(event: Int): Int =
+        CapturePolicy.sampleWindow(window, event, sourceFormat?.first ?: 0, frameWidth, 0,
+            heldAudio, false, 0, 0).also { check(it >= 0) }
 
-    private fun drainTail(count: Int) {
-        if (count == 0) return
-        val first = minOf(count, tail.size - tailStart)
-        analyze(tail, tailStart, first)
-        analyze(tail, 0, count - first)
-        tailStart = (tailStart + count) % tail.size
-        tailCount -= count
+    private fun drainTail() {
+        analyze(tail, window[DRAIN_FROM].toInt(), window[DRAIN_BYTES].toInt())
+        analyze(tail, 0, window[DRAIN_WRAP].toInt())
     }
 
     private fun analyze(bytes: ByteArray, offset: Int, count: Int) {
-        if (count == 0) return
-        val (_, channels, format) = requireNotNull(sourceFormat)
-        requireNotNull(analyzer).accept(bytes, offset, count)
-        analyzedFrames += count / (channels * format.bytesPerSample)
+        if (count != 0) requireNotNull(analyzer).accept(bytes, offset, count)
     }
 
     private fun finishHeldAudio() {
         if (!running()) return
-        val rate = sourceFormat?.first ?: 0
         // This tail never enters the analyzer on hold release.
         tail = ByteArray(0)
-        tailStart = 0
-        tailCount = 0
-        if (rate == 0 || analyzedFrames < (rate * SILENCE_SAMPLE_MINIMUM_HELD_INTERIOR_MILLIS + 999L) / 1000L) {
-            publishTooShort()
-        } else finishAnalyzing()
+        if (controlPlan(RELEASE) and TOO_SHORT != 0) publishTooShort() else finishAnalyzing()
     }
 
     private fun publishTooShort() {
@@ -349,19 +306,40 @@ internal class SilenceSampleRequest(held: Boolean = false, private val startedAt
 
     private fun publish(complete: Boolean = false) {
         val rate = sourceFormat?.first ?: 0
-        lastPublishedFrames = frames
-        val elapsed = if (rate > 0) frames * 1000L / rate else 0L
-        val duration = if (heldAudio) SILENCE_SAMPLE_EDGE_MILLIS * 2 + SILENCE_SAMPLE_MINIMUM_HELD_INTERIOR_MILLIS
-            else SILENCE_SAMPLE_TIMED_MILLIS
-        val progress = if (complete) 1f else (elapsed.toFloat() / duration).coerceIn(0f, 0.99f)
+        val elapsed = window[ELAPSED]
+        val progress = if (complete) 1f else Float.fromBits(window[PROGRESS].toInt())
         val awaitingCleanup = complete && recorderCleanupRequired
         val observation = SilenceSampleState(progress, rate, peaks.toList(), complete && !awaitingCleanup,
             held = heldAudio, elapsedMillis = elapsed, awaitingRecorderCleanup = awaitingCleanup)
         mutableState.update { if (it.cancelled || it.error != null || cancelled.get()) it else observation }
     }
+
+    private companion object {
+        // The native planner owns words 0..2. Android applies the following output spans.
+        const val TAIL_BYTES = 3
+        const val ANALYZE_FROM = 4
+        const val ANALYZE_BYTES = 5
+        const val DRAIN_FROM = 6
+        const val DRAIN_BYTES = 7
+        const val DRAIN_WRAP = 8
+        const val COPY_FROM = 9
+        const val COPY_TO = 10
+        const val COPY_BYTES = 11
+        const val COPY_WRAP = 12
+        const val ELAPSED = 13
+        const val PROGRESS = 14
+
+        const val PCM = 0
+        const val TO_TAP = 1
+        const val RELEASE = 2
+        const val ADMIT = 1
+        const val SHOW = 2
+        const val FINISH = 4
+        const val TIMEOUT = 8
+        const val TOO_SHORT = 16
+        const val LATE_TAP = 32
+    }
 }
 
-internal fun silenceSampleRemainingMillis(deadlineNanos: Long, nowNanos: Long): Long {
-    val remaining = deadlineNanos - nowNanos
-    return if (remaining <= 0L) 0L else (remaining + 999_999L) / 1_000_000L
-}
+internal fun silenceSampleRemainingMillis(deadlineNanos: Long, nowNanos: Long): Long =
+    CapturePolicy.sampleRemaining(deadlineNanos, nowNanos)

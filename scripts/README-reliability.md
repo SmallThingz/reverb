@@ -11,11 +11,15 @@ The init script adds no runtime dependencies or changes to normal build settings
 
 ## Build and run
 
-Run from the repository root with an explicit device selected in `ANDROID_SERIAL`:
+Run from the repository root with an explicit device selected in `ANDROID_SERIAL`.
+Verify `adb shell pm path app.smallthingz.reverb.reliability` reports no installed
+copy before installing. Use the APK emitted by Gradle; some AGP versions put it
+in `app/build/intermediates/apk/reliability/` instead of `outputs/apk/`.
 
 ```sh
 ./gradlew -I scripts/reliability.gradle :app:assembleReliability
-adb -s "$ANDROID_SERIAL" install -r app/build/outputs/apk/reliability/app-reliability.apk
+QA_APK=/path/to/app-reliability.apk
+adb -s "$ANDROID_SERIAL" install -t "$QA_APK"
 adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
   app.smallthingz.reverb.reliability/app.smallthingz.reverb.ReliabilityInstrumentation
 ```
@@ -33,6 +37,15 @@ or `-e test wav_format_matrix` before the component name. Use
 `-e test compatibility_sweep` for the provider-metadata, directory, and delayed
 state-delivery regressions.
 Use `-e test provider_terminal_sweep` for deletion, cleanup and export-timeout checks.
+
+`-e test capture_ingest_benchmark` runs only the fake-input PCM queue benchmark.
+Keep the test source, Android build options and device fixed across variants, run
+them in alternating order, and require `PASS capture_ingest_benchmark cases=4
+exact_outputs=true`. Read the reported private JSON with `adb exec-out run-as
+app.smallthingz.reverb.reliability cat files/<reported-name>`. This fixture has no
+microphone, recorder service, disk sink, or real-time audio pacing. Its thread CPU
+and allocation results are not background process RAM, battery or energy results;
+see [the screen-off protocol](README-screen-off.md) for app-level measurements.
 
 ## Real process-death recovery
 

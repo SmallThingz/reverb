@@ -13,6 +13,11 @@ pub extern "C" fn library_chrome(count: i32, facts: i32) -> i32 {
     reverb_ui::library_chrome::project(count, facts)
 }
 
+#[no_mangle]
+pub extern "C" fn library_pending(facts: i32) -> i32 {
+    reverb_ui::library_chrome::pending(facts)
+}
+
 /// Presentation only. No pointer, recording identity or callback is supplied.
 #[no_mangle]
 pub extern "C" fn recording_menu(facts: i32) -> i32 {

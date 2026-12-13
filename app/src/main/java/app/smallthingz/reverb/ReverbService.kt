@@ -4631,11 +4631,11 @@ open class ReverbService : Service() {
     private fun bootCaptureIsCurrent(command: Long, continuity: Long, input: CaptureIoCoordinator.Input): Boolean =
         // Main-thread acknowledgement must never wait for a recorder preference commit/rollback.
         // These runtime fields are volatile; monotonic generations reject a superseded snapshot.
-        !serviceDestroying && !persistenceFailureBlocked && !foregroundStartBlocked && state == STATE_LISTENING &&
-            durableCaptureIntentAuthorityValid && durableListeningIntentEnabled &&
-            captureIo.currentInput() === input && audioRecord === input.record &&
-            foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0 &&
-            command == listeningCommandGeneration.get() && continuity == captureContinuityGeneration.get()
+        CapturePolicy.bootCurrent(serviceDestroying, persistenceFailureBlocked, foregroundStartBlocked,
+            state == STATE_LISTENING, durableCaptureIntentAuthorityValid, durableListeningIntentEnabled,
+            ::captureIo.isInitialized && captureIo.currentInput() === input, audioRecord === input.record,
+            foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0,
+            command, listeningCommandGeneration.get(), continuity, captureContinuityGeneration.get())
 
     internal fun confirmBootResumeCapture(afterNanos: Long,
         confirmed: () -> Unit): java.io.Closeable {

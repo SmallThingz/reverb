@@ -32,6 +32,9 @@ const RETIRE: i32 = 26;
 const CLAIM_FAILURE: i32 = 27;
 const READ_POSTED: i32 = 28;
 const PROCESSED_FRAMES: i32 = 29;
+const SETTLE_FENCE: i32 = 30;
+const TAKE_FENCED: i32 = 31;
+const SETTLE_PACKET: i32 = 32;
 const EMPTY_RETRY_MS: i64 = 20;
 
 const MAX_PACKETS: usize = 514;
@@ -374,7 +377,7 @@ impl Ring {
         oldest.is_none_or(|p| p.sequence > f.after)
     }
 
-    fn control(&mut self, op: i32, id: i64, other: i64) -> i64 {
+    fn control(&mut self, op: i32, id: i64, other: i64, output: &mut [i64; 13]) -> i64 {
         let Some(index) = self.find(id) else {
             return INVALID;
         };
@@ -405,14 +408,20 @@ impl Ring {
                 self.fences[index].paused = false;
                 1
             }
-            FINISH => {
+            FINISH | SETTLE_FENCE => {
+                if op == SETTLE_FENCE {
+                    if other != 0 && !self.prefix(f) {
+                        return 0;
+                    }
+                    output[1] = f.after;
+                }
                 if self.deferred == Some(index) {
                     self.deferred = None;
                 }
                 self.paused -= f.paused as usize;
                 self.fences[index] = Fence::default();
                 self.controls -= 1;
-                1
+                if op == SETTLE_FENCE && self.terminal != Terminal::Open { 2 } else { 1 }
             }
             UNBLOCKS => {
                 let Some(blocked) = self.find(other).map(|i| self.fences[i]) else {
@@ -455,14 +464,22 @@ impl Ring {
             STATUS => 1,
             RESERVE => self.reserve(a, b, output),
             ACK => self.complete(a, b, output),
-            POLL | TAKE => {
-                let result = self.poll(a, output);
-                if op == TAKE && result > 0 {
+            POLL | TAKE | TAKE_FENCED => {
+                // A later command can freeze a deferred cut. Resolve the live
+                // boundary and transfer its head under one ring acquisition.
+                let through = if op == TAKE_FENCED {
+                    let Some(index) = self.find(a) else { return INVALID };
+                    self.fences[index].after
+                } else {
+                    a
+                };
+                let result = self.poll(through, output);
+                if op != POLL && result > 0 {
                     self.transferred = true;
                 }
                 result
             }
-            TRANSFER | DONE => {
+            TRANSFER | DONE | SETTLE_PACKET => {
                 let Some(packet) = self.writing.as_ref().filter(|p| p.sequence == a) else {
                     return INVALID;
                 };
@@ -472,11 +489,18 @@ impl Ring {
                     }
                     self.transferred = true;
                 } else {
-                    if b != 0 {
+                    if (op == DONE && b != 0) || (op == SETTLE_PACKET && b & 1 != 0) {
                         self.processed_frames = self.processed_frames.wrapping_add(i64::from(packet.bytes / self.frame));
                     }
                     self.transferred = false;
                     self.writing = None;
+                    // New arrivals post independently. Never kick the reader
+                    // from here: the native return owns empty-read pacing.
+                    if op == SETTLE_PACKET
+                        && (self.queued > 0 || b & 2 != 0 || (b & 4 != 0 && !self.failure_delivered))
+                    {
+                        return 2;
+                    }
                 }
                 1
             }
@@ -496,7 +520,7 @@ impl Ring {
                 },
                 output,
             ),
-            PREFIX..=AFTER => self.control(op, a, b),
+            PREFIX..=AFTER | SETTLE_FENCE => self.control(op, a, b, output),
             BEGIN_RELEASE => {
                 if self.reading.is_none() || self.releasing {
                     return 0;
@@ -577,7 +601,7 @@ impl Ring {
         if reply[0] > 0 {
             let plan = match op {
                 ACK => Some((a, reply[2], b)),
-                TAKE | TRANSFER => self.writing.map(|p| {
+                TAKE | TAKE_FENCED | TRANSFER => self.writing.map(|p| {
                     (p.sequence, self.offset(p.start), i64::from(p.bytes))
                 }),
                 _ => None,

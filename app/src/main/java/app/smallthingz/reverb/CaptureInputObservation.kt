@@ -26,23 +26,44 @@ internal class CaptureObservationDuration(val startedAtElapsedMillis: Long) {
 
     fun finish(endedAtElapsedMillis: Long) { end.complete(endedAtElapsedMillis) }
 
-    suspend fun historyEndAtMillis(startWallMillis: Long): Long {
-        val endedAt = end.await()
-        if (endedAt < startedAtElapsedMillis) return -1L
-        return startWallMillis + minOf(endedAt - startedAtElapsedMillis, Long.MAX_VALUE - startWallMillis)
+    suspend fun historyEndAtMillis(startWallMillis: Long): Long =
+        CapturePolicy.observationEnd(startWallMillis, startedAtElapsedMillis, end.await())
+}
+
+// Rust owns the transition word. The visible callback bits are the only fields
+// read outside the subscription lock, including by notification refreshes.
+private const val ACCEPT = 1
+private const val NOTIFY = 2
+private const val OPEN = 4
+private const val END = 8
+private const val UNKNOWN_END = 16
+private const val OVERFLOW = 32
+private const val PUBLISH = 64
+private const val HINT = 128
+
+internal class CapturePolicyEpisode {
+    @Volatile private var state = 0
+    val active: Boolean get() = state and 4 != 0
+    val silenced: Boolean? get() = when (state and 3) { 1 -> false; 2 -> true; else -> null }
+
+    fun observe(value: Boolean?): Boolean = transition(CALLBACK, value) and OPEN != 0
+
+    fun transition(event: Int, value: Boolean? = null, pending: Int = 0, open: Boolean = false): Int {
+        val signal = when (value) { null -> 0; false -> 1; true -> 2 }
+        val plan = CapturePolicy.inputWitness(state, event, signal, pending, open)
+        state = plan.toInt()
+        return (plan ushr 32).toInt()
     }
 }
 
-/** Unknown is not evidence that Android restored the microphone. */
-internal class CapturePolicyEpisode {
-    private var silenced: Boolean? = null
-    fun observe(value: Boolean?): Boolean {
-        if (value == null) return false
-        val started = value && silenced != true
-        silenced = value
-        return started
-    }
-}
+private const val CALLBACK = 0
+private const val ACTIVATE = 1
+private const val BEGIN_SNAPSHOT = 2
+private const val SNAPSHOT = 3
+private const val SEAL = 4
+private const val FAIL = 5
+private const val REPORT = 6
+private const val CLOSE = 7
 
 internal enum class CaptureInputObservationReason(val description: String) {
     POLICY_SILENCED("Microphone input silenced by Android"),
@@ -55,12 +76,14 @@ internal suspend fun persistCaptureInputObservation(
     waitBeforeRetry: suspend (Long) -> Unit,
     onFailure: (Exception) -> Unit,
 ) {
-    for (attempt in 0..2) {
+    var failed = 0
+    while (true) {
         try { persist(); return } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
-            if (attempt == 2) { runCatching { onFailure(error) }; return }
+            val delay = CapturePolicy.observationRetry(++failed)
+            if (delay == 0L) { runCatching { onFailure(error) }; return }
+            waitBeforeRetry(delay)
         }
-        waitBeforeRetry(if (attempt == 0) 100L else 500L)
     }
 }
 
@@ -78,84 +101,46 @@ internal class CapturePolicyWitnesses(
     private val episode = CapturePolicyEpisode()
     private val pending = java.util.ArrayDeque<CapturePolicyDropout>()
     private var callbackDropout: CapturePolicyDropout? = null
-    private var sequence = 0L
-    private var positiveObserved = false
-    private var active = false
-    private var closed = false
-    private var dropoutsSealed = false
     private var failure: Exception? = null
-    private var failureDelivered = false
-    private var provisionalCallbackSilenced: Boolean? = null
-    @Volatile override var callbackSilenced: Boolean? = null
-        private set
+    override val callbackSilenced: Boolean? get() = episode.silenced
 
     fun observe(value: Boolean?, observedAtMillis: Long, elapsedMillis: Long = observedAtMillis) {
-        var unsilencedHint = false
-        val stateChanged: Boolean
-        val newEvidence = synchronized(lock) {
-            if (closed || dropoutsSealed || failure != null) return
-            stateChanged = if (active) setCallbackSilenced(value) else {
-                provisionalCallbackSilenced = value
-                false
-            }
-            if (value != null) {
-                sequence++
-                // Only an explicit false callback may cue a reminder recheck.
-                unsilencedHint = active && !value
-            }
-            val changed = if (observeEpisode(value)) {
-                if (pending.size == 64) {
-                    failure = IllegalStateException("Microphone policy observation queue exhausted")
-                    setCallbackSilenced(null)
-                } else {
+        val plan = synchronized(lock) {
+            val effects = episode.transition(CALLBACK, value, pending.size, callbackDropout != null)
+            if (effects and ACCEPT == 0) return
+            when {
+                effects and OPEN != 0 -> {
                     val dropout = CapturePolicyDropout(observedAtMillis, elapsedMillis)
                     callbackDropout = dropout
                     pending.addLast(dropout)
                 }
-                true
-            } else if (value != true) {
-                finishDropout(if (value == false) elapsedMillis else -1L)
-            } else {
-                false
+                effects and END != 0 -> finishDropout(elapsedMillis)
+                effects and UNKNOWN_END != 0 -> finishDropout(-1L)
+                effects and OVERFLOW != 0 -> failure = IllegalStateException("Microphone policy observation queue exhausted")
             }
-            active && changed
+            effects
         }
-        if (stateChanged) callbackStateChanged()
-        if (newEvidence) publishDropouts()
+        if (plan and NOTIFY != 0) callbackStateChanged()
+        if (plan and PUBLISH != 0) publishDropouts()
         reportFailure()
-        if (unsilencedHint) {
+        if (plan and HINT != 0) {
             try { deliverUnsilenced(observedAtMillis) } catch (error: Exception) { report(error) }
         }
     }
 
-    private fun setCallbackSilenced(value: Boolean?): Boolean {
-        if (callbackSilenced == value) return false
-        callbackSilenced = value
-        return true
-    }
-
-    private fun observeEpisode(value: Boolean?): Boolean {
-        if (!episode.observe(value)) return false
-        positiveObserved = true
-        return true
-    }
-
-    private fun finishDropout(endedAt: Long): Boolean {
-        val dropout = callbackDropout ?: return false
-        dropout.endedAtElapsedMillis = endedAt
+    private fun finishDropout(endedAt: Long) {
+        callbackDropout?.endedAtElapsedMillis = endedAt
         callbackDropout = null
-        return true
     }
 
     override fun pollDropout(): CapturePolicyDropout? = synchronized(lock) {
-        if (active && !closed) pending.pollFirst() else null
+        if (episode.active) pending.pollFirst() else null
     }
 
     override fun sealDropouts(endedAtElapsedMillis: () -> Long) {
         synchronized(lock) {
-            dropoutsSealed = true
+            episode.transition(SEAL)
             if (callbackDropout != null) finishDropout(endedAtElapsedMillis())
-            setCallbackSilenced(null)
         }
     }
 
@@ -168,36 +153,19 @@ internal class CapturePolicyWitnesses(
 
     /** Service holds its owner-admission lock while adopting provisional start observations. */
     override fun activate() {
-        val stateChanged: Boolean
-        synchronized(lock) {
-            if (closed || active) return
-            active = true
-            stateChanged = failure == null && setCallbackSilenced(provisionalCallbackSilenced)
-            provisionalCallbackSilenced = null
-        }
-        if (stateChanged) callbackStateChanged()
+        val plan = synchronized(lock) { episode.transition(ACTIVATE) }
+        if (plan and ACCEPT == 0) return
+        if (plan and NOTIFY != 0) callbackStateChanged()
         publishDropouts()
         reportFailure()
         try { execute(::sampleInitial) } catch (error: Exception) { report(error) }
     }
 
     private fun sampleInitial() {
-        val before = synchronized(lock) { if (closed || dropoutsSealed) return; sequence }
+        if (synchronized(lock) { episode.transition(BEGIN_SNAPSHOT) } and ACCEPT == 0) return
         try {
             val (state, time) = snapshot()
-            val admitted = synchronized(lock) {
-                when {
-                    closed || dropoutsSealed || failure != null -> false
-                    sequence == before -> state == true && observeEpisode(state)
-                    state == true && !positiveObserved -> {
-                        // Keep callback state: the two APIs expose no shared observation order.
-                        positiveObserved = true
-                        true
-                    }
-                    else -> false
-                }
-            }
-            if (admitted) publish(time)
+            if (synchronized(lock) { episode.transition(SNAPSHOT, state) } and ACCEPT != 0) publish(time)
         } catch (error: Exception) { report(error) }
     }
 
@@ -206,29 +174,27 @@ internal class CapturePolicyWitnesses(
     }
 
     fun report(error: Exception) {
-        val stateChanged = synchronized(lock) {
+        val effects = synchronized(lock) {
             if (failure == null) failure = error
             finishDropout(-1L)
-            setCallbackSilenced(null)
+            episode.transition(FAIL)
         }
-        if (stateChanged) callbackStateChanged()
+        if (effects and NOTIFY != 0) callbackStateChanged()
         reportFailure()
     }
 
     private fun reportFailure() {
         val error = synchronized(lock) {
-            if (closed || !active || failureDelivered) null else failure?.also { failureDelivered = true }
+            failure?.takeIf { episode.transition(REPORT) and ACCEPT != 0 }
         }
         if (error != null) runCatching { failed(error) }
     }
 
     override fun close() {
         synchronized(lock) {
-            closed = true
+            episode.transition(CLOSE)
             pending.clear()
             finishDropout(-1L)
-            provisionalCallbackSilenced = null
-            callbackSilenced = null
         }
     }
 }
@@ -236,8 +202,14 @@ internal class CapturePolicyWitnesses(
 /** Bounded observation writes, including retry delays; no fact is allocated on saturation. */
 internal class CaptureObservationAdmission(private val maximumInFlight: Int = 64) {
     private val lock = Any()
-    private var inFlight = 0
-    private var overflowReported = false
+    private var balance = 0
+
+    private fun reserve(release: Boolean): Int {
+        val transition = CapturePolicy.observationSlot(balance, maximumInFlight, release)
+        balance = transition.toInt()
+        return (transition ushr 32).toInt()
+    }
+
     private class Pending(val root: File, val incident: RecordingIncident, val duration: CaptureObservationDuration?)
     private val pending = mutableSetOf<Pending>()
     init { require(maximumInFlight > 0) }
@@ -261,13 +233,9 @@ internal class CaptureObservationAdmission(private val maximumInFlight: Int = 64
         duration: CaptureObservationDuration? = null,
     ): kotlinx.coroutines.Job? {
         fun report(error: Exception) { try { onFailure(error) } catch (_: Exception) {} }
-        var reportOverflow = false
-        val admitted = synchronized(lock) {
-            if (inFlight < maximumInFlight) { inFlight++; true }
-            else { reportOverflow = !overflowReported; overflowReported = true; false }
-        }
-        if (!admitted) {
-            if (reportOverflow) report(IllegalStateException(
+        val plan = synchronized(lock) { reserve(release = false) }
+        if (plan and ACCEPT == 0) {
+            if (plan and NOTIFY != 0) report(IllegalStateException(
                 "Microphone input observations could not be saved: pending-work limit reached"))
             return null
         }
@@ -277,8 +245,7 @@ internal class CaptureObservationAdmission(private val maximumInFlight: Int = 64
             if (!released) {
                 released = true
                 registered?.let { pending.remove(it) }
-                inFlight--
-                overflowReported = false
+                reserve(release = true)
             }
         }
         return try {

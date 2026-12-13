@@ -103,6 +103,7 @@ mod wav_jni;
 mod jni;
 mod library_jni;
 mod no_replace;
+mod provider_identity;
 mod capture_writer_jni;
 mod save_manifest;
 mod incident_marker;

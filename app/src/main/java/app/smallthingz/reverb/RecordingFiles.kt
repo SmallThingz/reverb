@@ -1980,94 +1980,51 @@ internal fun readMediaStoreRowIdentity(
     } ?: ""
 }.getOrDefault("")
 
-private data class ProviderRecordingIdentity(
-    val storageType: RecordingStorageType,
-    val encodedId: String,
-    val sizeBytes: Long,
-    val revisionToken: Long,
-    val revisionTag: String?,
-)
-
-private fun parseProviderRecordingIdentity(value: String): ProviderRecordingIdentity? {
-    val parts = value.split(':')
-    if (parts.size !in 5..6 || parts[0] != "provider") return null
-    val tag = parts.getOrNull(5)
-    if (tag != null && tag != "date" && tag != "generation") return null
-    val storageType = parts[1].toIntOrNull()?.let(RecordingStorageType::fromStorageCode)
-        ?: RecordingStorageType.fromLegacyName(parts[1])
-        ?: return null
-    if (storageType == RecordingStorageType.FILE || parts[2].isBlank()) return null
-    val sizeBytes = parts[3].toLongOrNull()?.takeIf { it >= 0L } ?: return null
-    val revisionToken = parts[4].toLongOrNull()?.takeIf { it > 0L } ?: return null
-    if (tag != null && storageType != RecordingStorageType.MEDIASTORE) return null
-    if (tag == "generation" && !couldBeLegacyMediaStoreDate(revisionToken)) return null
-    return ProviderRecordingIdentity(storageType, parts[2], sizeBytes, revisionToken, tag)
-}
-
-private fun ProviderRecordingIdentity.mediaStoreRevisionSource(): String? =
-    revisionTag ?: if (couldBeLegacyMediaStoreDate(revisionToken)) null else "generation"
-
-internal fun mediaStoreRevisionSourceChanged(stored: String, current: String): Boolean {
-    val before = parseProviderRecordingIdentity(stored) ?: return false
-    val after = parseProviderRecordingIdentity(current) ?: return false
-    return before.storageType == RecordingStorageType.MEDIASTORE && after.storageType == before.storageType &&
-        before.mediaStoreRevisionSource() != after.mediaStoreRevisionSource()
-}
+internal fun mediaStoreRevisionSourceChanged(stored: String, current: String): Boolean =
+    ProviderIdentityPolicy.compare(ProviderIdentityPolicy.REVISION_SOURCE_CHANGED, stored, current)
 
 /** A wire-format upgrade candidate. The caller must independently verify the saved payload digest. */
-internal fun isLegacyMediaStoreRevisionUpgrade(stored: String, current: String): Boolean {
-    val before = parseProviderRecordingIdentity(stored) ?: return false
-    val after = parseProviderRecordingIdentity(current) ?: return false
-    return before.storageType == RecordingStorageType.MEDIASTORE && before.revisionTag == null &&
-        after.revisionTag != null && couldBeLegacyMediaStoreDate(before.revisionToken) &&
-        before == after.copy(revisionTag = null)
-}
+internal fun isLegacyMediaStoreRevisionUpgrade(stored: String, current: String): Boolean =
+    ProviderIdentityPolicy.compare(ProviderIdentityPolicy.LEGACY_UPGRADE, stored, current)
 
 internal fun providerRecordingIdentityMatches(stored: String, current: String): Boolean {
-    val storedNative = parseDocumentNativeIdentity(stored)
-    val currentNative = parseDocumentNativeIdentity(current)
-    if (storedNative != null || currentNative != null) return storedNative != null && storedNative == currentNative
-    val storedIdentity = parseProviderRecordingIdentity(stored) ?: return false
-    val currentIdentity = parseProviderRecordingIdentity(current) ?: return false
-    return storedIdentity == currentIdentity
+    val before = parseDocumentNativeIdentity(stored)
+    val after = parseDocumentNativeIdentity(current)
+    if (before != null || after != null) return before != null && before == after
+    return ProviderIdentityPolicy.compare(ProviderIdentityPolicy.MATCH, stored, current)
 }
 
 internal fun providerRecordingIdentitiesRejectCompatibility(stored: String, current: String): Boolean {
-    fun valid(value: String): Boolean {
-        if (parseDocumentNativeIdentity(value) != null) return true
-        val parsed = parseProviderRecordingIdentity(value) ?: return false
-        return runCatching {
-            val decoded = Base64.getUrlDecoder().decode(parsed.encodedId)
-            decoded.isNotEmpty() && Base64.getUrlEncoder().withoutPadding().encodeToString(decoded) == parsed.encodedId
-        }.getOrDefault(false)
+    val before = parseDocumentNativeIdentity(stored)
+    val after = parseDocumentNativeIdentity(current)
+    return when {
+        before != null && after != null -> before != after
+        before != null -> ProviderIdentityPolicy.valid(current)
+        after != null -> ProviderIdentityPolicy.valid(stored)
+        else -> ProviderIdentityPolicy.compare(ProviderIdentityPolicy.INCOMPATIBLE, stored, current)
     }
-    return valid(stored) && valid(current) && !providerRecordingIdentityMatches(stored, current)
 }
 
 internal fun sameProviderObjectAcrossMutation(before: String?, after: String?): Boolean {
-    val beforeNative = before?.let(::parseDocumentNativeIdentity)
-    val afterNative = after?.let(::parseDocumentNativeIdentity)
+    if (before == null || after == null) return false
+    val beforeNative = parseDocumentNativeIdentity(before)
+    val afterNative = parseDocumentNativeIdentity(after)
     if (beforeNative != null || afterNative != null) {
         return beforeNative != null && afterNative != null && beforeNative.id == afterNative.id &&
             beforeNative.device == afterNative.device && beforeNative.inode == afterNative.inode
     }
-    val beforeIdentity = before?.let(::parseProviderRecordingIdentity) ?: return false
-    val afterIdentity = after?.let(::parseProviderRecordingIdentity) ?: return false
-    return beforeIdentity.storageType == afterIdentity.storageType &&
-        beforeIdentity.encodedId == afterIdentity.encodedId
+    return ProviderIdentityPolicy.compare(ProviderIdentityPolicy.SAME_OBJECT, before, after)
 }
-
-private fun providerRecordingIdentityStorageId(identity: ProviderRecordingIdentity): String? =
-    runCatching {
-        String(Base64.getUrlDecoder().decode(identity.encodedId), Charsets.UTF_8)
-    }.getOrNull()?.takeIf { it.isNotBlank() }
 
 internal fun documentProviderIdentitiesShareTree(before: String, after: String): Boolean {
     fun documentId(value: String): String? {
         parseDocumentNativeIdentity(value)?.let { return it.id }
-        val identity = parseProviderRecordingIdentity(value) ?: return null
-        if (identity.storageType != RecordingStorageType.DOCUMENT) return null
-        return providerRecordingIdentityStorageId(identity)
+        val range = ProviderIdentityPolicy.documentId(value)
+        if (range < 0) return null
+        val token = value.substring((range ushr 32).toInt(), range.toInt())
+        return runCatching {
+            String(Base64.getUrlDecoder().decode(token), Charsets.UTF_8)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
     }
     val beforeId = documentId(before) ?: return false
     val afterId = documentId(after) ?: return false

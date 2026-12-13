@@ -175,9 +175,9 @@ internal class CaptureIoCoordinator(
             input = null
             commands.retireWaitingBoundaries { boundary ->
                 val token = boundary.fence
-                if (boundary.input === current && token != null && current.storage.ring.prefixDrained(token)) {
-                    boundary.healthy = current.storage.ring.fenceMayExecute(token)
-                    current.storage.ring.completeFence(token)
+                if (boundary.input === current && token != null) {
+                    boundary.healthy = current.storage.ring.retireFenceIfDrained(token)
+                        ?: return@retireWaitingBoundaries
                     boundary.fence = null
                     boundary.input = null
                 }
@@ -295,8 +295,9 @@ internal class CaptureIoCoordinator(
         }
         val current = boundary?.input ?: input ?: return
         val ring = current.storage.ring
-        val packet = ring.takeForWriter(boundary?.fence?.afterSequence ?: Long.MAX_VALUE)
+        val packet = ring.takeForWriter(boundary?.fence)
         if (packet != null) {
+            val wake: Boolean
             var delivered = false
             try {
                 onPacket(current, packet, ring.writerBytes(packet))
@@ -304,15 +305,10 @@ internal class CaptureIoCoordinator(
             } catch (error: Throwable) {
                 ring.writerFailed()
                 onWriterFailure(error)
-            } finally { ring.completePacket(packet, delivered) }
-            // A packet frees capacity, not an admission pause. Full rings fail rather than park.
-            // Native completion owns its next read (including the empty-read delay),
-            // and controls resume paused input. Do not race readPosted before reserve.
-            // Newly admitted commands and native completions post their own wakeups.
-            // This packet can also unblock a claimed fence or the final failure delivery.
-            if (control != null || ring.hasQueuedPackets() || current.failure != null) {
-                wakeWriter()
+            } finally {
+                wake = ring.completePacket(packet, delivered, control != null, current.failure != null)
             }
+            if (wake) wakeWriter()
         } else {
             val failure = current.failure
             if (failure != null && ring.claimFailure()) {

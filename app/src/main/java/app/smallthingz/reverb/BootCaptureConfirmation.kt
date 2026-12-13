@@ -6,16 +6,12 @@ import java.util.concurrent.atomic.AtomicReference
 /** One boot helper or reminder attempt owns this proof. Close revokes queued delivery. */
 internal class BootCaptureConfirmation(
     private val afterNanos: Long,
-    private var remainingPolicyOpenings: Int? = null,
+    remainingPolicyOpenings: Int? = null,
     callback: () -> Unit,
 ) : Closeable {
     private val callback = AtomicReference<(() -> Unit)?>(callback)
     // The PCM writer owns policy proof and query admission. The worker only samples Android.
-    private var policyInputEpoch = Long.MIN_VALUE
-    private var policyQueryInFlight = false
-    private var lastPolicyQueryAtNanos: Long? = null
-    private var unsilencedBeforeReadAtNanos: Long? = null
-    private var policyRecheckRequested = false
+    private val proof = longArrayOf(Long.MIN_VALUE, 0, 0, 0, remainingPolicyOpenings?.toLong() ?: -1L)
     var commandGeneration = Long.MIN_VALUE
         private set
     var continuityGeneration = Long.MIN_VALUE
@@ -29,11 +25,11 @@ internal class BootCaptureConfirmation(
     }
 
     fun accepts(command: Long, continuity: Long, readEndedAtNanos: Long, byteCount: Int): Boolean =
-        active && command == commandGeneration && continuity == continuityGeneration &&
-            readEndedAtNanos >= afterNanos && byteCount > 0
+        active && CapturePolicy.bootPacket(command, commandGeneration, continuity, continuityGeneration,
+            readEndedAtNanos, afterNanos, byteCount)
 
     fun requestPolicyRecheck() {
-        if (remainingPolicyOpenings != null) policyRecheckRequested = true
+        CapturePolicy.bootQuery(proof, RECHECK, 0, 0, 0)
     }
 
     fun checkMicrophonePolicy(
@@ -43,23 +39,7 @@ internal class BootCaptureConfirmation(
         sample: () -> Boolean?,
         confirmed: () -> Unit,
     ) {
-        if (!active || policyQueryInFlight) return
-        if (policyInputEpoch != inputEpoch) {
-            policyInputEpoch = inputEpoch
-            unsilencedBeforeReadAtNanos = null
-        }
-        val beforeRead = unsilencedBeforeReadAtNanos
-        if (beforeRead == null && remainingPolicyOpenings == 0 && !policyRecheckRequested) return
-        if (beforeRead != null && readStartedAtNanos - beforeRead < 0L) return
-        val now = System.nanoTime()
-        if (lastPolicyQueryAtNanos?.let { now - it < POLICY_RETRY_NANOS } == true) return
-
-        lastPolicyQueryAtNanos = now
-        if (beforeRead == null) {
-            remainingPolicyOpenings = remainingPolicyOpenings?.let { (it - 1).coerceAtLeast(0) }
-            policyRecheckRequested = false
-        }
-        policyQueryInFlight = true
+        if (!active || !CapturePolicy.bootQuery(proof, OPEN, inputEpoch, readStartedAtNanos, System.nanoTime())) return
         try {
             executeCaptureInputPolicyQuery {
                 if (!active) return@executeCaptureInputPolicyQuery
@@ -67,16 +47,12 @@ internal class BootCaptureConfirmation(
                 val observedAtNanos = System.nanoTime()
                 if (!active) return@executeCaptureInputPolicyQuery
                 if (!postToWriter {
-                    policyQueryInFlight = false
-                    if (!active) return@postToWriter
-                    if (!unsilenced) unsilencedBeforeReadAtNanos = null
-                    else if (beforeRead == null) unsilencedBeforeReadAtNanos = observedAtNanos
-                    else confirmed()
+                    val answer = if (unsilenced) UNSILENCED else FAILED
+                    if (active && CapturePolicy.bootQuery(proof, answer, 0, 0, observedAtNanos)) confirmed()
                 }) close()
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            policyQueryInFlight = false
-            unsilencedBeforeReadAtNanos = null
+            CapturePolicy.bootQuery(proof, FAILED, 0, 0, 0)
         }
     }
 
@@ -87,5 +63,10 @@ internal class BootCaptureConfirmation(
 
     override fun close() { callback.set(null) }
 
-    private companion object { const val POLICY_RETRY_NANOS = 250_000_000L }
+    private companion object {
+        const val OPEN = 0
+        const val UNSILENCED = 1
+        const val FAILED = 2
+        const val RECHECK = 3
+    }
 }

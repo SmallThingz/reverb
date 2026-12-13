@@ -93,6 +93,22 @@ internal object CapturePolicy {
     external fun retentionValue(size: Boolean, seconds: Long, bytes: Long, frame: Int): Long
     external fun retentionCommit(effect: java.util.function.IntPredicate): Boolean
     external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
+    external fun sampleDeadline(press: Long, admitted: Boolean, held: Boolean): Long
+    external fun sampleRemaining(deadline: Long, now: Long): Long
+    external fun samplePrefix(press: Long, clocked: Boolean, start: Long, end: Long, rate: Int, frames: Int): Int
+    external fun sampleWindow(state: LongArray, event: Int, rate: Int, width: Int, count: Int,
+        held: Boolean, released: Boolean, release: Long, end: Long): Int
+    external fun bootPacket(command: Long, expected: Long, continuity: Long, current: Long,
+        end: Long, after: Long, bytes: Int): Boolean
+    external fun bootCurrent(destroying: Boolean, persistenceBlocked: Boolean, foregroundBlocked: Boolean,
+        listening: Boolean, valid: Boolean, enabled: Boolean, owned: Boolean, sameRecord: Boolean,
+        microphone: Boolean, command: Long, current: Long, continuity: Long, generation: Long): Boolean
+    external fun bootQuery(state: LongArray, event: Int, epoch: Long, start: Long, now: Long): Boolean
+    external fun inputWitness(state: Int, event: Int, value: Int, pending: Int, open: Boolean): Long
+    external fun observationSlot(balance: Int, limit: Int, release: Boolean): Long
+    external fun observationRetry(failed: Int): Long
+    external fun observationEnd(wall: Long, start: Long, end: Long): Long
+    external fun readStartNanos(first: Long, frame: Long, nanos: Long, rate: Int, end: Long, result: LongArray): Boolean
     external fun order(rates: IntArray, preference: Int): Int
 }
 
