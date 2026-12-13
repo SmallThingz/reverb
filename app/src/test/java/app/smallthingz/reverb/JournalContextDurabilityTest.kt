@@ -10,6 +10,9 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -23,6 +26,165 @@ class JournalContextDurabilityTest {
     private val retentionBytes = "4e52545201000000010000003930000000000000b268de3a0000000031d4000000000000b0327976000000005d0a1d61"
         .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private val retention = RetentionConfiguration(RetentionMode.TIME, 12345L, 987654322L, 54321L, 1987654320L)
+
+    @Test fun cleanupExcludesOnlySameFileAndReleasesAfterReadFailure() = fixture { context, root ->
+        val directory = getSavedRecordingsDirectory(context).apply { check(mkdirs()) }
+        fun target(dir: File, name: String): RecordingOutputTarget {
+            val file = File(dir, name).apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            return RecordingOutputTarget(file.path, name, "audio/wav", RecordingStorageType.FILE,
+                dir.path, 1L, file = file, staging = true)
+        }
+        val first = target(directory, "first.wav")
+        val other = target(directory, "other.wav")
+        val outside = target(root, "outside.wav")
+        val proof = requireNotNull(readStableFileOutputFingerprint(requireNotNull(first.file)))
+        val otherProof = requireNotNull(readStableFileOutputFingerprint(requireNotNull(other.file)))
+        val outsideProof = requireNotNull(readStableFileOutputFingerprint(requireNotNull(outside.file)))
+        val record = PendingOutputCleanupRecord(first.storageType, first.id, proof.digest.byteCount,
+            proof.digest.sha256.toHexString(), proof.fileKey)
+        val raw = encodePendingOutputCleanupRecord(record)
+        val prefs = getRecorderPreferences(context)
+        check(prefs.edit().putStringSet(PrefKey.PENDING_OUTPUT_CLEANUP, mutableSetOf(raw)).commit())
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempt = FutureTask { suppressAndDeleteOutputTarget(context, first, proof) }
+        val worker = Thread(attempt)
+        JournalHostIoShadow.beforeFstat = {
+            if (Thread.currentThread() == worker) {
+                entered.countDown()
+                check(resume.await(15, TimeUnit.SECONDS))
+                throw IOException("Interrupted read")
+            }
+        }
+        worker.start()
+        try {
+            assertTrue(entered.await(15, TimeUnit.SECONDS))
+            assertFalse(suppressAndDeleteOutputTarget(context, first, proof))
+            retryPendingOutputCleanup(context)
+            assertEquals(setOf(raw), prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+            assertTrue(requireNotNull(first.file).exists())
+            assertTrue(suppressAndDeleteOutputTarget(context, other, otherProof))
+            assertFalse(requireNotNull(other.file).exists())
+            assertFalse(suppressAndDeleteOutputTarget(context, outside, outsideProof))
+            assertTrue(requireNotNull(outside.file).exists())
+        } finally {
+            resume.countDown()
+            worker.join(15000)
+            JournalHostIoShadow.beforeFstat = {}
+        }
+        assertFalse(attempt.get(1, TimeUnit.SECONDS))
+        assertTrue(suppressAndDeleteOutputTarget(context, first, proof))
+        assertFalse(requireNotNull(first.file).exists())
+        assertTrue(pendingOutputCleanupIds(context).isEmpty())
+        assertEquals(0, JournalHostIoShadow.outstandingOwners)
+    }
+
+    @Test fun cleanupRevalidatesReplayAfterSnapshotAndCanRetireProvenAbsence() = fixture { context, root ->
+        val directory = getSavedRecordingsDirectory(context).apply { check(mkdirs()) }
+        val file = File(directory, "partial.wav").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+        val target = RecordingOutputTarget(file.path, "clip.wav", "audio/wav", RecordingStorageType.FILE,
+            directory.path, 1L, file = file, staging = true)
+        val proof = requireNotNull(readStableFileOutputFingerprint(file))
+        val raw = encodePendingOutputCleanupRecord(PendingOutputCleanupRecord(
+            target.storageType, target.id, proof.digest.byteCount, proof.digest.sha256.toHexString(), proof.fileKey))
+        val prefs = getRecorderPreferences(context)
+        fun install() = check(prefs.edit().putStringSet(PrefKey.PENDING_OUTPUT_CLEANUP, mutableSetOf(raw)).commit())
+        install()
+        var retired = false
+        val stale = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getExternalFilesDir(type: String?): File {
+                // Retire the selected row after the scan but before replay can own this ID.
+                check(prefs.edit().remove(PrefKey.PENDING_OUTPUT_CLEANUP).commit())
+                retired = true
+                return root
+            }
+        }
+        retryPendingOutputCleanup(stale)
+        assertTrue(retired)
+        assertArrayEquals(byteArrayOf(9, 8, 7), file.readBytes())
+        install()
+        check(file.delete())
+        assertTrue(suppressAndDeleteOutputTarget(context, target, proof))
+        assertTrue(pendingOutputCleanupIds(context).isEmpty())
+    }
+
+    @Test fun cleanupReplaysFailedClaimBarrierWithoutDeletingReusedPath() = fixture { context, _ ->
+        val directory = getSavedRecordingsDirectory(context).apply { check(mkdirs()) }
+        val original = byteArrayOf(1, 2, 3)
+        val file = File(directory, "partial.wav").apply { writeBytes(original) }
+        val target = RecordingOutputTarget(file.path, "clip.wav", "audio/wav", RecordingStorageType.FILE,
+            directory.path, 1L, file = file, staging = true)
+        val fingerprint = requireNotNull(readStableFileOutputFingerprint(file))
+        assertTrue(putVerifiedExportStaging(context, target, fingerprint))
+
+        JournalHostIoShadow.failDirectorySyncs = 1
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        val prefs = getRecorderPreferences(context)
+        assertTrue(prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING).isEmpty())
+        val raw = prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP).single()
+        val record = requireNotNull(decodePendingOutputCleanupRecord(raw))
+        val claim = requireNotNull(deletionClaimFile(requireNotNull(pendingOutputCleanupFileIntent(record))))
+        assertFalse(file.exists())
+        assertArrayEquals(original, claim.readBytes())
+
+        // A second direct cancellation sees no source, but the hidden claim still needs its owner.
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        assertEquals(setOf(raw), prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+        assertTrue(pendingOutputCleanupOwnsClaimPath(context, claim.absolutePath))
+        assertArrayEquals(original, claim.readBytes())
+
+        // Neither a second, legacy-token claim nor a different caller proof can erase the first.
+        val legacy = outputCleanupClaimTokens(record).map {
+            requireNotNull(deletionClaimFile(requireNotNull(pendingOutputCleanupFileIntent(record, it))))
+        }.single { it != claim }
+        legacy.writeBytes(byteArrayOf(9))
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint.copy(fileKey = "other")))
+        assertEquals(setOf(raw), prefs.requireDurableStringSet(PrefKey.PENDING_OUTPUT_CLEANUP))
+        assertArrayEquals(byteArrayOf(9), legacy.readBytes())
+        check(legacy.delete())
+
+        val replacement = byteArrayOf(3, 2, 1)
+        file.writeBytes(replacement)
+        retryPendingOutputCleanup(context)
+        assertArrayEquals(replacement, file.readBytes())
+        assertFalse(claim.exists())
+        assertTrue(pendingOutputCleanupIds(context).isEmpty())
+        assertEquals(0, JournalHostIoShadow.outstandingOwners)
+    }
+
+    @Test fun cleanupKeepsBothProofsUntilAbsenceIsDurableAndNeverDeletesReusedBytes() = fixture { context, _ ->
+        val root = getSavedRecordingsDirectory(context).apply { check(mkdirs()) }
+        val file = File(root, "partial.wav").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val target = RecordingOutputTarget(file.path, "clip.wav", "audio/wav", RecordingStorageType.FILE,
+            root.path, 1L, file = file, staging = true)
+        val fingerprint = requireNotNull(readStableFileOutputFingerprint(file))
+        assertTrue(putVerifiedExportStaging(context, target, fingerprint))
+        val prefs = getRecorderPreferences(context)
+        val staging = prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING)
+        assertTrue(staging.isNotEmpty())
+
+        (context as IsolatedContext).preferences.failNextCommit = true
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        assertNotNull(context.preferences.failedCommitValues)
+        assertTrue(pendingOutputCleanupIds(context).isEmpty())
+        assertArrayEquals(byteArrayOf(1, 2, 3), file.readBytes())
+        assertTrue(suppressFileOutputWithoutDeletion(context, target.id, fingerprint.digest))
+        val replacement = byteArrayOf(3, 2, 1)
+        file.writeBytes(replacement)
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        assertArrayEquals(replacement, file.readBytes())
+
+        check(file.delete())
+        JournalHostIoShadow.failDirectorySyncs = 1
+        assertFalse(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        assertEquals(staging, prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING))
+        assertEquals(setOf(target.id), pendingOutputCleanupIds(context))
+        assertTrue(suppressAndDeleteOutputTarget(context, target, fingerprint))
+        assertTrue(prefs.requireDurableStringSet(PrefKey.VERIFIED_EXPORT_STAGING).isEmpty())
+        assertTrue(pendingOutputCleanupIds(context).isEmpty())
+        assertEquals(0, JournalHostIoShadow.outstandingOwners)
+    }
 
     @Test fun actualKnownStopPublishesOnlyDisarmedSameSessionAfterDirectoryBarrier() = fixture { context, root ->
         val bytes = currentSession()
@@ -210,6 +372,7 @@ class JournalContextDurabilityTest {
         override fun getApplicationContext(): Context = this
         override fun getNoBackupFilesDir(): File = root
         override fun getFilesDir(): File = root
+        override fun getExternalFilesDir(type: String?): File = root
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = preferences
     }
 

@@ -8,6 +8,15 @@ enum Step {
     ConfirmMissing,
     ConfirmParent,
     Delete,
+    MatchExpected,
+    Install,
+    RevokeStaging,
+    RetireSnapshot,
+    RetireExact,
+    ClaimFresh,
+    ReplayClaim,
+    SourceState,
+    SourceChanged,
 }
 
 fn may_retire(file: bool, claim: bool, effect: impl Fn(Step) -> Option<i32>) -> Option<bool> {
@@ -31,12 +40,60 @@ fn may_retire(file: bool, claim: bool, effect: impl Fn(Step) -> Option<i32>) -> 
     }
 }
 
+// Direct cleanup transfers verified staging authority to the exact pending
+// record. Only canonical replay may settle an existing FILE claim. Check
+// the entire snapshot after the source proof: a failed rename barrier can
+// leave a missing source and a hidden claim under either token spelling.
+fn suppress(file: bool, exact: bool, effect: impl Fn(Step) -> Option<i32>) -> Option<bool> {
+    use Step::*;
+    Some(match effect(Observe)? {
+        0 => {
+            effect(MatchExpected)? == 1
+                && (!file || effect(Claim)? == 0)
+                && (exact || effect(Install)? == 1)
+                && effect(RevokeStaging)? == 1
+                && effect(Delete)? == 1
+                && effect(RetireExact)? == 1
+        }
+        1 => {
+            (!file || (effect(ConfirmMissing)? == 1 && effect(Claim)? == 0))
+                && effect(RevokeStaging)? == 1
+                && effect(RetireSnapshot)? == 1
+        }
+        _ => false,
+    })
+}
+
+// Direct cleanup and journal replay share this FILE claim settlement. A
+// legacy claim can be restored, but never gives new deletion authority.
+fn settle_file(authority: bool, claim: i32, effect: impl Fn(Step) -> Option<i32>) -> Option<bool> {
+    use Step::*;
+    let result = match claim {
+        0 if authority => effect(ClaimFresh)?,
+        2 => effect(ReplayClaim)?,
+        _ => return Some(false),
+    };
+    // FileDeletionClaimResult: DELETED, MISMATCH_PRESERVED, RETRY.
+    if !authority || !matches!(result, 0 | 1) || effect(ConfirmParent)? != 1 {
+        return Some(false);
+    }
+    if result == 1 {
+        return Some(true);
+    }
+    Some(match effect(SourceState)? {
+        0 => effect(SourceChanged)? == 1, // regular file: do not retire the original owner
+        1 | 3 => true,                    // missing or no longer regular
+        _ => false,                       // unavailable
+    })
+}
+
 #[no_mangle]
-unsafe extern "system" fn Java_app_smallthingz_reverb_OutputCleanupReplay_run(
+unsafe extern "system" fn Java_app_smallthingz_reverb_OutputCleanupReplay_route(
     env: Env,
     _: Object,
-    file: u8,
-    claim: u8,
+    route: i32,
+    flag: u8,
+    state: i32,
     callback: Object,
 ) -> u8 {
     if callback.is_null() {
@@ -56,5 +113,12 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_OutputCleanupReplay_run(
         let result = (j.call_int_a)(env, callback, apply, &value);
         ((j.exception_check)(env) == 0).then_some(result)
     };
-    u8::from(may_retire(file != 0, claim != 0, effect).unwrap_or(false))
+    let allowed = flag != 0;
+    let result = match route {
+        0 if matches!(state, 0 | 1) => may_retire(allowed, state == 1, effect),
+        1 if matches!(state, 0 | 1) => suppress(allowed, state == 1, effect),
+        2 => settle_file(allowed, state, effect),
+        _ => None,
+    };
+    u8::from(result.unwrap_or(false))
 }

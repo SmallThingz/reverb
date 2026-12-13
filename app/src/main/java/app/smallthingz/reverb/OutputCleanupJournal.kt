@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.OutputCleanupReplay.Step as Cleanup
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -317,7 +318,7 @@ internal fun suppressFileOutputWithoutDeletion(
         ?: return@runOutputCleanupFailClosed false
     // The current bytes are enough to keep this failed publication hidden, but the
     // unexpected object identity was never verified and therefore gains no delete authority.
-    putPendingOutputCleanup(context, record)
+    putPendingOutputCleanup(context, record) != null
 }
 
 internal fun suppressionOnlyProviderOutputRecord(
@@ -346,7 +347,7 @@ internal fun suppressProviderOutputWithoutDeletion(
     // Deliberately omit provider identity. The cleanup replay classifier therefore remains
     // UNPROVEN while these exact bytes occupy the URI: enough to suppress Library import,
     // never enough to authorize physical deletion of an uncertain provider object.
-    putPendingOutputCleanup(context, record)
+    putPendingOutputCleanup(context, record) != null
 }
 
 /** Only a durable save's independently verified published output can retire its ambiguous-publication hiding. */
@@ -776,11 +777,44 @@ internal inline fun runOutputCleanupFailClosed(block: () -> Boolean): Boolean =
         false
     }
 
+// WRITING and Library replay have different outer locks. Own this FILE ID
+// from before snapshot/revalidation through retirement, never a monitor over I/O.
+// Busy callers leave the durable owner intact; no completed IDs are retained.
+private val activeFileCleanups = mutableSetOf<String>()
+
+private inline fun withCleanupOwner(
+    context: Context, type: RecordingStorageType, id: String, replayRaw: String? = null, block: () -> Boolean,
+): Boolean {
+    if (type != RecordingStorageType.FILE) return block()
+    val path = File(id).absolutePath
+    if (!synchronized(activeFileCleanups) { activeFileCleanups.add(path) }) return false
+    try {
+        // A completed direct cancellation may have retired this exact row after the Library scan.
+        if (replayRaw != null && synchronized(outputCleanupJournalLock) {
+                replayRaw !in pendingOutputCleanupEntriesLocked(context)
+            }) return false
+        return block()
+    } finally {
+        synchronized(activeFileCleanups) { activeFileCleanups.remove(path) }
+    }
+}
+
 internal fun suppressAndDeleteOutputTarget(
     context: Context,
     target: RecordingOutputTarget,
     expectedFingerprint: StableOutputFingerprint,
 ): Boolean = runOutputCleanupFailClosed {
+    if (target.storageType == RecordingStorageType.FILE &&
+        !recordingFileStorageIdIsManaged(target.id, managedRecordingFileDirectoryIds(context))
+    ) return@runOutputCleanupFailClosed false
+    withCleanupOwner(context, target.storageType, target.id) {
+        suppressOwnedTarget(context, target, expectedFingerprint)
+    }
+}
+
+private fun suppressOwnedTarget(
+    context: Context, target: RecordingOutputTarget, expectedFingerprint: StableOutputFingerprint,
+): Boolean {
     val id = target.id
     val existingRawEntries = pendingOutputCleanupRawEntries(context, id)
     var exactEntry = pendingOutputCleanupRawMatchingFingerprint(
@@ -789,54 +823,37 @@ internal fun suppressAndDeleteOutputTarget(
         storageType = target.storageType,
         expectedFingerprint = expectedFingerprint,
     )?.let { raw -> PendingOutputCleanupEntry(raw, requireNotNull(decodePendingOutputCleanupRecord(raw))) }
-    when (outputCleanupAssetState(context, target.storageType, id)) {
-        OutputCleanupAssetState.MISSING -> {
-            if (target.storageType == RecordingStorageType.FILE &&
-                !confirmMissingFileRecordingDurable(File(id))
-            ) {
-                return false
+    var current: StableOutputFingerprint? = null
+    return OutputCleanupReplay.suppress(target.storageType == RecordingStorageType.FILE, exactEntry != null) { raw ->
+        when (Cleanup.entries[raw]) {
+            Cleanup.CLAIM -> snapshotClaimState(existingRawEntries).code()
+            Cleanup.OBSERVE -> outputCleanupAssetState(context, target.storageType, id).ordinal
+            Cleanup.CONFIRM_MISSING -> confirmMissingFileRecordingDurable(File(id)).proof()
+            Cleanup.MATCH_EXPECTED -> {
+                val read = readStableOutputFingerprint(context, target.storageType, id, expectedFingerprint.providerIdentity)
+                    ?: return@suppress 0
+                current = read
+                stableOutputFingerprintMatches(target.storageType, expectedFingerprint, read).proof()
             }
-            // Positive absence needs no destructive authority. Revoke any recovery/suppression
-            // metadata only after that absence is proven durable.
-            if (!removeVerifiedExportStaging(context, target.storageType, id, expectedFingerprint)) return false
-            // Positive durable absence invalidates only the same-ID cleanup entries observed at
-            // the start of this operation. A newer concurrent failure may already have appended
-            // a fresh record for a newly reused path/URI, and must remain suppressed.
-            if (!removePendingOutputCleanupEntries(context, existingRawEntries)) return false
-            return true
+            Cleanup.INSTALL -> {
+                val read = requireNotNull(current)
+                val record = PendingOutputCleanupRecord(target.storageType, id, read.digest.byteCount,
+                    read.digest.sha256.toHexString(), read.fileKey, read.providerIdentity)
+                val committed = putPendingOutputCleanup(context, record) ?: return@suppress 0
+                exactEntry = PendingOutputCleanupEntry(committed, record)
+                1
+            }
+            Cleanup.REVOKE_STAGING -> removeVerifiedExportStaging(context, target.storageType, id, expectedFingerprint).proof()
+            Cleanup.DELETE -> deletePendingOutputAsset(context, requireNotNull(exactEntry).record).proof()
+            // Never erase a newer concurrent suppression for a reused path or URI.
+            Cleanup.RETIRE_SNAPSHOT -> removePendingOutputCleanupEntries(context, existingRawEntries).proof()
+            Cleanup.RETIRE_EXACT -> removePendingOutputCleanupEntry(context, requireNotNull(exactEntry).raw).proof()
+            else -> error("Unexpected suppression effect")
         }
-        OutputCleanupAssetState.UNAVAILABLE -> return false
-        OutputCleanupAssetState.PRESENT -> Unit
     }
-
-    val current = readStableOutputFingerprint(context, target.storageType, id, expectedFingerprint.providerIdentity)
-        ?: return false
-    if (!stableOutputFingerprintMatches(target.storageType, expectedFingerprint, current)) return false
-
-    if (exactEntry == null) {
-        val newRecord = PendingOutputCleanupRecord(
-            storageType = target.storageType,
-            id = id,
-            byteCount = current.digest.byteCount,
-            sha256Hex = current.digest.sha256.toHexString(),
-            fileKey = current.fileKey,
-            providerIdentity = current.providerIdentity,
-        )
-        // Install this exact authority alongside any older same-ID records. Replacing them here
-        // lets a stale producer erase a newer failure record; replay removes obsolete records
-        // independently once current content/identity proves they are stale.
-        if (!putPendingOutputCleanup(context, newRecord)) return false
-        exactEntry = PendingOutputCleanupEntry(encodePendingOutputCleanupRecord(newRecord), newRecord)
-    }
-    val entry = requireNotNull(exactEntry)
-    val record = entry.record
-    // The cleanup journal now owns the exact verified object. Recovery authority may be revoked;
-    // if that commit fails, leave both records in place and keep the bytes.
-    if (!removeVerifiedExportStaging(context, target.storageType, id, expectedFingerprint)) return false
-
-    val cleaned = deletePendingOutputAsset(context, record)
-    cleaned && removePendingOutputCleanupEntry(context, entry.raw)
 }
+
+private fun Boolean.proof() = if (this) 1 else 0
 
 internal fun copyDigestMatches(expected: CopyDigest, actual: CopyDigest): Boolean =
     expected.byteCount == actual.byteCount && expected.sha256.contentEquals(actual.sha256)
@@ -868,36 +885,28 @@ internal fun retryPendingOutputCleanup(context: Context) {
             // expose a cancelled/failed final-name output. Keep it suppression-only.
             continue
         }
-        if (!pendingOutputCleanupTargetHasManagedFileAuthority(
-                record,
-                managedRecordingFileDirectoryIds(context),
-            )
-        ) {
-            // A structurally valid absolute path is still not deletion authority. Corrupt or
-            // legacy journal data outside Reverb's managed roots remains suppression-only.
-            continue
-        }
-        val file = record.storageType == RecordingStorageType.FILE
-        val retired = OutputCleanupReplay.run(file, pendingFileOutputCleanupRequiresClaimReplay(record)) { operation ->
-            when (OutputCleanupReplay.Step.entries[operation]) {
-                OutputCleanupReplay.Step.CLAIM -> when (outputCleanupClaimState(record)) {
-                    OutputCleanupClaimState.NONE -> 0
-                    OutputCleanupClaimState.WAIT -> 1
-                    is OutputCleanupClaimState.REPLAY -> 2
+        // Structurally valid absolute paths outside managed roots remain suppression-only.
+        if (!pendingOutputCleanupTargetHasManagedFileAuthority(record, managedRecordingFileDirectoryIds(context))) continue
+        withCleanupOwner(context, record.storageType, record.id, raw) {
+            val file = record.storageType == RecordingStorageType.FILE
+            val retired = OutputCleanupReplay.run(file, pendingFileOutputCleanupRequiresClaimReplay(record)) { operation ->
+                when (Cleanup.entries[operation]) {
+                    Cleanup.CLAIM -> outputCleanupClaimState(record).code()
+                    Cleanup.OBSERVE -> outputCleanupAssetState(context, record.storageType, record.id).ordinal
+                    Cleanup.VERIFY -> readStableOutputFingerprint(
+                        context, record.storageType, record.id, record.providerIdentity, forPendingCleanupDeletion = true,
+                    )?.let {
+                        classifyPendingOutputCleanup(record, it.digest.byteCount, it.digest.sha256.toHexString(),
+                            it.fileKey, it.providerIdentity).ordinal
+                    } ?: PendingOutputCleanupMatch.UNPROVEN.ordinal
+                    Cleanup.CONFIRM_MISSING -> confirmMissingFileRecordingDurable(File(record.id)).proof()
+                    Cleanup.CONFIRM_PARENT -> confirmFileDirectoryStateDurable(File(record.id)).proof()
+                    Cleanup.DELETE -> deletePendingOutputAsset(context, record).proof()
+                    else -> error("Unexpected cleanup replay effect")
                 }
-                OutputCleanupReplay.Step.OBSERVE -> outputCleanupAssetState(context, record.storageType, record.id).ordinal
-                OutputCleanupReplay.Step.VERIFY -> readStableOutputFingerprint(
-                    context, record.storageType, record.id, record.providerIdentity, forPendingCleanupDeletion = true,
-                )?.let {
-                    classifyPendingOutputCleanup(record, it.digest.byteCount, it.digest.sha256.toHexString(),
-                        it.fileKey, it.providerIdentity).ordinal
-                } ?: PendingOutputCleanupMatch.UNPROVEN.ordinal
-                OutputCleanupReplay.Step.CONFIRM_MISSING -> if (confirmMissingFileRecordingDurable(File(record.id))) 1 else 0
-                OutputCleanupReplay.Step.CONFIRM_PARENT -> if (confirmFileDirectoryStateDurable(File(record.id))) 1 else 0
-                OutputCleanupReplay.Step.DELETE -> if (deletePendingOutputAsset(context, record)) 1 else 0
             }
+            retired && removePendingOutputCleanupEntry(context, raw)
         }
-        if (retired) removePendingOutputCleanupEntry(context, raw)
     }
 }
 
@@ -934,15 +943,17 @@ internal fun pendingOutputCleanupEntriesAfterAppend(
     raw: String,
 ): Set<String> = entries + raw
 
-private fun putPendingOutputCleanup(context: Context, record: PendingOutputCleanupRecord): Boolean =
+// Return the very bytes committed under the lock, not a re-encoding after publication.
+private fun putPendingOutputCleanup(context: Context, record: PendingOutputCleanupRecord): String? =
     synchronized(outputCleanupJournalLock) {
         val current = pendingOutputCleanupEntriesLocked(context)
         val raw = encodePendingOutputCleanupRecord(record)
-        getRecorderPreferences(context).commitDurableStringSetReplacement(
+        val committed = getRecorderPreferences(context).commitDurableStringSetReplacement(
             key = PrefKey.PENDING_OUTPUT_CLEANUP,
             previousEntries = current,
             updatedEntries = pendingOutputCleanupEntriesAfterAppend(current, raw),
         )
+        if (committed) raw else null
     }
 
 // Cleanup replay snapshots journal entries before doing slow filesystem/provider work. A newer
@@ -1238,36 +1249,28 @@ private fun deletePendingFileOutput(context: Context, record: PendingOutputClean
     val identity = requireNotNull(intent.fileIdentity)
     val claimState = outputCleanupClaimState(record)
     val restoreMove: (File, File) -> Unit = { claim, target -> moveClaimForRecovery(context, claim, target) }
-    if (!pendingFileOutputCleanupHasDeleteAuthority(record)) {
-        // Legacy/NIO FILE identities can still own an older hidden claim, so recover that claim
-        // back to visible/preserved bytes. They may not create a new claim or physically delete:
-        // equal bytes plus a path-scoped legacy identity are suppression evidence only.
-        if (claimState is OutputCleanupClaimState.REPLAY) {
-            replayClaimedFileDeletion(claimState.intent, claimState.file, restoreMove = restoreMove)
-        }
-        return false
-    }
-    val result = when (claimState) {
-        OutputCleanupClaimState.WAIT -> return false
-        OutputCleanupClaimState.NONE -> deleteClaimedFile(intent, restoreMove = restoreMove)
-        is OutputCleanupClaimState.REPLAY -> replayClaimedFileDeletion(claimState.intent, claimState.file, restoreMove = restoreMove)
-    }
-    return when (result) {
-        FileDeletionClaimResult.RETRY -> false
-        FileDeletionClaimResult.MISMATCH_PRESERVED ->
-            confirmFileDirectoryStateDurable(File(record.id))
-        FileDeletionClaimResult.DELETED -> {
-            val source = File(record.id)
-            if (!confirmFileDirectoryStateDurable(source)) return false
-            val sourceObservation = observeStoragePath(source)
-            when (sourceObservation.state) {
-                StoragePathState.MISSING -> true
-                StoragePathState.UNAVAILABLE -> false
-                StoragePathState.PRESENT -> !sourceObservation.isRegularFile ||
-                    !fileIdentityMatches(identity, resolveFileIdentity(source))
+    val source = File(record.id)
+    return OutputCleanupReplay.settleFile(pendingFileOutputCleanupHasDeleteAuthority(record), claimState.code()) { op ->
+        when (Cleanup.entries[op]) {
+            Cleanup.CLAIM_FRESH -> deleteClaimedFile(intent, restoreMove = restoreMove).ordinal
+            Cleanup.REPLAY_CLAIM -> {
+                val replay = claimState as OutputCleanupClaimState.REPLAY
+                replayClaimedFileDeletion(replay.intent, replay.file, restoreMove = restoreMove).ordinal
             }
+            Cleanup.CONFIRM_PARENT -> confirmFileDirectoryStateDurable(source).proof()
+            Cleanup.SOURCE_STATE -> observeStoragePath(source).let {
+                if (it.state == StoragePathState.PRESENT && !it.isRegularFile) 3 else it.state.ordinal
+            }
+            Cleanup.SOURCE_CHANGED -> (!fileIdentityMatches(identity, resolveFileIdentity(source))).proof()
+            else -> error("Unexpected file claim effect")
         }
     }
+}
+
+private fun OutputCleanupClaimState.code(): Int = when (this) {
+    OutputCleanupClaimState.NONE -> 0
+    OutputCleanupClaimState.WAIT -> 1
+    is OutputCleanupClaimState.REPLAY -> 2
 }
 
 internal fun pendingOutputCleanupFileIntent(
@@ -1291,6 +1294,17 @@ private sealed interface OutputCleanupClaimState {
     data object NONE : OutputCleanupClaimState
     data object WAIT : OutputCleanupClaimState
     data class REPLAY(val intent: PendingDeletionIntent, val file: File) : OutputCleanupClaimState
+}
+
+private fun snapshotClaimState(entries: Set<String>): OutputCleanupClaimState {
+    for (raw in entries) {
+        val record = decodePendingOutputCleanupRecord(raw) ?: return OutputCleanupClaimState.WAIT
+        if (record.storageType != RecordingStorageType.FILE) return OutputCleanupClaimState.WAIT
+        if (!pendingFileOutputCleanupRequiresClaimReplay(record)) continue
+        val state = outputCleanupClaimState(record)
+        if (state != OutputCleanupClaimState.NONE) return state
+    }
+    return OutputCleanupClaimState.NONE
 }
 
 private fun outputCleanupClaimState(record: PendingOutputCleanupRecord): OutputCleanupClaimState {
