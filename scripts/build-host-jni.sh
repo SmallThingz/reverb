@@ -10,6 +10,7 @@ rustup run nightly-2025-09-18 cargo build --manifest-path app/src/main/rust/Carg
     --target-dir "$out/cargo" --frozen --release
 src=app/src/main/cpp
 "${CC:-cc}" -std=c11 -Os -Wall -Wextra -Werror -fPIC -shared -fno-fast-math -ffp-contract=off \
+    "$src/silence.c" \
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" "$src/visualization.c" \
     "$src/wav.c" \
     "$src/pcm.c" \

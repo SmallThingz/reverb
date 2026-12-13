@@ -67,6 +67,7 @@ pub unsafe extern "C" fn reverb_shuttle_tile(
     }
 }
 
+mod silence;
 mod library;
 
 mod visualization;

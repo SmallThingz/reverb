@@ -45,6 +45,7 @@ command -v "$GCOV_BIN" >/dev/null 2>&1 || { echo "gcov not found: $GCOV_BIN" >&2
 
 RUST="$REPO_ROOT/app/src/main/rust"
 sha256sum "$NATIVE_SOURCE" "$RUST/visualization.rs" "$RUST/visualization_ffi.rs" \
+    "$RUST/silence.rs" \
     "$RUST/capture_writer.rs" \
     "$RUST/wav.rs" \
     "$RUST/pcm.rs" \

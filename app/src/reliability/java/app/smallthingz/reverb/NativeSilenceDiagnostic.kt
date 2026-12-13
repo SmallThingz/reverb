@@ -235,10 +235,10 @@ private class SilenceDiagnosticGate(val rate: Int, channels: Int, format: PcmSam
     private val frequency = DoubleArray(260)
     private val channelAtPeak = IntArray(260)
     private val baselineCounts = IntArray(260)
-    private var powers: DoubleArray? = null
-    private var frequencies: DoubleArray? = null
-    private var fittedPowers: DoubleArray? = null
-    private var fittedFrequencies: DoubleArray? = null
+    private var powers: java.nio.DoubleBuffer? = null
+    private var frequencies: java.nio.DoubleBuffer? = null
+    private var fittedPowers: java.nio.DoubleBuffer? = null
+    private var fittedFrequencies: java.nio.DoubleBuffer? = null
     private var thresholds: DoubleArray? = null
     private val stream = SilenceGateStream(rate, channels, format, config, object : SilenceGateOutput {
         override fun audio(bytes: ByteArray, offset: Int, count: Int, sourceFrame: Long) {
@@ -252,7 +252,7 @@ private class SilenceDiagnosticGate(val rate: Int, channels: Int, format: PcmSam
         }
     }, onSpectrum = { spectrum, count ->
         if (powers == null) {
-            fun array(name: String) = SilenceSpectrum::class.java.getDeclaredField(name).apply { isAccessible = true }.get(spectrum) as DoubleArray
+            fun array(name: String) = SilenceSpectrum::class.java.getDeclaredField(name).apply { isAccessible = true }.get(spectrum) as java.nio.DoubleBuffer
             powers = array("detectedPowers"); frequencies = array("detectedFrequencies")
             fittedPowers = array("fittedPowers"); fittedFrequencies = array("fittedFrequencies")
             thresholds = spectrum.thresholdPowers(config)
@@ -264,8 +264,8 @@ private class SilenceDiagnosticGate(val rate: Int, channels: Int, format: PcmSam
             val db = 10 * log10(power) - config.threshold(hz)
             if (db > excess[bucket]) { excess[bucket] = db; frequency[bucket] = hz; channelAtPeak[bucket] = channel }
         }
-        for (index in powers!!.indices) observe(powers!![index], frequencies!![index], index / spectrum.binCount)
-        for (index in fittedPowers!!.indices) observe(fittedPowers!![index], fittedFrequencies!![index], index / 2)
+        for (index in 0 until powers!!.limit()) observe(powers!![index], frequencies!![index], index / spectrum.binCount)
+        for (index in 0 until fittedPowers!!.limit()) observe(fittedPowers!![index], fittedFrequencies!![index], index / 2)
         if (spectrum.exceeds(thresholds!!, config)) { crossings++; baselineCounts[bucket]++ }
     })
     private fun transition(frame: Long, open: Boolean) {

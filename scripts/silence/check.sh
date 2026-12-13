@@ -1,0 +1,28 @@
+#!/bin/sh
+# Linux host. Use the real pre-migration source from local history; no duplicate runtime.
+set -eu
+cd "$(dirname "$0")/../.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+export RUSTUP_AUTO_INSTALL=0
+j=app/src/main/java/app/smallthingz/reverb
+git show "142bae7419055ffc219f0336822dc866c1435549:$j/SilenceGate.kt" >"$d/base.kt"
+sed -n '1,/^internal const val SILENCE_MIN_HZ/{ /^internal const val SILENCE_MIN_HZ/!p; }
+    /^internal class SilenceSpectrum(/,/^}/p
+    /^private const val SILENCE_CONTINUATION_/p
+    /^internal class SilenceGateStream(/,/^}/p' "$d/base.kt" |
+    sed 's/SilenceSpectrum/OracleSpectrum/g;s/SilenceGateStream/OracleStream/g' >"$d/Oracle.kt"
+{
+    echo 'package app.smallthingz.reverb'
+    sed -n '/internal data class CapturePcmBudget(/,/^}/p' "$j/CapturePcmRing.kt"
+    sed -n '/internal fun recordingTimestampWithOffset(/,/^}/p' "$j/RecordingTrim.kt"
+} >"$d/Host.kt"
+"${KOTLINC:-kotlinc}" "$d/Host.kt" "$j/SilenceGate.kt" scripts/silence/Compare.kt "$d/Oracle.kt" -d "$d/classes"
+# Unoptimized debug kernel with overflow and bounds checks, same production JNI.
+rustup run nightly-2025-09-18 rustc --edition 2021 --crate-type staticlib -C panic=abort \
+    -C debug-assertions=yes -C overflow-checks=yes app/src/main/rust/silence.rs -o "$d/debug.a"
+cc -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+    app/src/main/cpp/silence.c "$d/debug.a" -Wl,--exclude-libs,ALL -lm -o "$d/libreverb_file_move.so"
+LD_LIBRARY_PATH="$d" "${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.CompareKt debug "$@"
+scripts/build-host-jni.sh "$d"
+LD_LIBRARY_PATH="$d" "${KOTLIN:-kotlin}" -classpath "$d/classes" app.smallthingz.reverb.CompareKt "$@"

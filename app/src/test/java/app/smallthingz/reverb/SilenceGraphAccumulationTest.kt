@@ -11,8 +11,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SilenceGraphAccumulationTest {
-    private fun array(spectrum: SilenceSpectrum, name: String): DoubleArray =
-        SilenceSpectrum::class.java.getDeclaredField(name).apply { isAccessible = true }.get(spectrum) as DoubleArray
+    private fun array(spectrum: SilenceSpectrum, name: String): java.nio.DoubleBuffer =
+        SilenceSpectrum::class.java.getDeclaredField(name).apply { isAccessible = true }.get(spectrum) as java.nio.DoubleBuffer
 
     // Frozen pre-accumulator graph implementation: independent of graph() and its new shared core.
     private fun legacyGraph(spectrum: SilenceSpectrum): List<Float> {
@@ -30,7 +30,7 @@ class SilenceGraphAccumulationTest {
             val bucket = (silenceFrequencyFraction(hz) * (output.size - 1)).roundToInt()
             output[bucket] = max(output[bucket], (10 * log10(detectedPowers[index].coerceAtLeast(1e-12))).toFloat())
         }
-        for (index in fittedPowers.indices) {
+        for (index in 0 until fittedPowers.limit()) {
             val hz = fittedFrequencies[index]
             if (fittedPowers[index] <= 0.0 || hz !in SILENCE_MIN_HZ.toDouble()..SILENCE_MAX_HZ.toDouble()) continue
             val bucket = (silenceFrequencyFraction(hz) * (output.size - 1)).roundToInt()
@@ -101,11 +101,11 @@ class SilenceGraphAccumulationTest {
         val detectedFrequencies = array(spectrum, "detectedFrequencies")
         val frequencies = doubleArrayOf(19.999, 20.0, 20.001, 19_999.999, 20_000.0, 20_000.001)
         for (i in frequencies.indices) {
-            detectedFrequencies[i + 1] = frequencies[i]
-            detectedPowers[i + 1] = if (i == 0 || i == frequencies.lastIndex) 1.0 else 1e-4
+            detectedFrequencies.put(i + 1, frequencies[i])
+            detectedPowers.put(i + 1, if (i == 0 || i == frequencies.lastIndex) 1.0 else 1e-4)
         }
-        array(spectrum, "fittedFrequencies").apply { this[0] = 20.0; this[1] = 20_000.0 }
-        array(spectrum, "fittedPowers").apply { this[0] = 1e-3; this[1] = 1e-2 }
+        array(spectrum, "fittedFrequencies").apply { put(0, 20.0); put(1, 20_000.0) }
+        array(spectrum, "fittedPowers").apply { put(0, 1e-3); put(1, 1e-2) }
         val expected = legacyGraph(spectrum)
         assertEquals(-30f, expected.first(), 0f)
         assertEquals(-20f, expected.last(), 0f)

@@ -1,0 +1,530 @@
+//! Per-window silence DSP. The caller owns one reusable aligned direct arena.
+//! Keep double operation order stable: decisions use strict power comparisons.
+use core::{f64::consts::PI, slice};
+
+#[link(name = "m")]
+unsafe extern "C" {
+    fn cos(x: f64) -> f64;
+    fn sin(x: f64) -> f64;
+    fn sqrt(x: f64) -> f64;
+    fn atan2(y: f64, x: f64) -> f64;
+    fn ceil(x: f64) -> f64;
+}
+
+#[derive(Clone, Copy, Default)]
+struct Fit {
+    energy: f64,
+    power: f64,
+    c: f64,
+    s: f64,
+}
+
+struct Window<'a> {
+    n: usize,
+    frames: usize,
+    rate: f64,
+    pad: usize,
+    mean: f64,
+    weights: &'a [f64],
+    samples: &'a [f64],
+    gain: f64,
+    shift: f64,
+    rc: f64,
+    rs: f64,
+    edges: usize,
+}
+
+impl Window<'_> {
+    fn response(&self, x: f64) -> f64 {
+        let d = |v: f64| {
+            if v.abs() < 1e-8 {
+                self.frames as f64
+            } else {
+                unsafe {
+                    sin(PI * self.frames as f64 * v / self.n as f64) / sin(PI * v / self.n as f64)
+                }
+            }
+        };
+        let lo = d(x - self.shift);
+        let hi = d(x + self.shift);
+        let a = 0.5 * d(x) + 0.25 * self.rc * (lo + hi);
+        let b = 0.25 * self.rs * (lo - hi);
+        unsafe { sqrt(a * a + b * b) }
+    }
+
+    // Least squares on the same Hann observation as the interior FFT, including DC.
+    fn fit(&self, hz: f64, mean: f64, centered: f64) -> Fit {
+        let angle = 2. * PI * hz / self.rate;
+        let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
+        let (mut c, mut s) = (1., 0.);
+        let (mut cc, mut ss, mut cs, mut sc, mut sn, mut xc, mut xs) = (0., 0., 0., 0., 0., 0., 0.);
+        for (&w, &sample) in self.weights.iter().zip(self.samples) {
+            let v = sample - mean;
+            cc += w * c * c;
+            ss += w * s * s;
+            cs += w * c * s;
+            sc += w * c;
+            sn += w * s;
+            xc += w * v * c;
+            xs += w * v * s;
+            (c, s) = (c * dc - s * ds, s * dc + c * ds);
+        }
+        cc -= sc * sc / self.gain;
+        ss -= sn * sn / self.gain;
+        cs -= sc * sn / self.gain;
+        xc -= centered * sc / self.gain;
+        xs -= centered * sn / self.gain;
+        let det = cc * ss - cs * cs;
+        let condition = det / ((cc + ss) * (cc + ss));
+        if !condition.is_finite() || condition <= 1e-12 {
+            return Fit::default();
+        }
+        let c = (xc * ss - xs * cs) / det;
+        let s = (xs * cc - xc * cs) / det;
+        Fit {
+            energy: c * xc + s * xs,
+            power: c * c + s * s,
+            c,
+            s,
+        }
+    }
+
+    // Half-bin search, followed by bounded golden-section refinement.
+    fn edge(&self, low: bool, mean: f64, energy: f64, centered: f64) -> Option<(f64, Fit, bool)> {
+        let fit = |hz| self.fit(hz, mean, centered);
+        let width = self.rate / self.n as f64;
+        let band = (self.edges + 1) as f64 * width;
+        let start = if low { 0.1 } else { self.rate / 2. - band };
+        let span = if low { band } else { self.rate / 2. - 0.00001 } - start;
+        let segments = (unsafe { ceil(span / (width / 2.)) } as usize).max(1);
+        let at = |i: usize| start + span * i as f64 / segments as f64;
+        let (mut best, mut high) = (0usize, -1.);
+        for i in 0..=segments {
+            let e = fit(at(i)).energy;
+            if e > high {
+                best = i;
+                high = e
+            }
+        }
+        let (mut left, mut right) = (at(best.saturating_sub(1)), at((best + 1).min(segments)));
+        let ratio = 0.6180339887498949;
+        let mut a = right - ratio * (right - left);
+        let mut b = left + ratio * (right - left);
+        let (mut fa, mut fb) = (fit(a), fit(b));
+        for _ in 0..32 {
+            if fa.energy > fb.energy {
+                right = b;
+                b = a;
+                fb = fa;
+                a = right - ratio * (right - left);
+                fa = fit(a);
+            } else {
+                left = a;
+                a = b;
+                fa = fb;
+                b = left + ratio * (right - left);
+                fb = fit(b);
+            }
+        }
+        let (mut hz, mut f) = if fa.energy > fb.energy {
+            (a, fa)
+        } else {
+            (b, fb)
+        };
+        let explained = f.energy;
+        if explained <= 0. || !f.power.is_finite() {
+            return None;
+        }
+        if low && hz < 20. {
+            let endpoint = fit(20.);
+            let uncertainty = 9. * (energy - explained).max(0.) / (self.frames - 3) as f64;
+            if explained - endpoint.energy <= uncertainty {
+                hz = 20.;
+                f = endpoint;
+            }
+        }
+        if !low {
+            let span = (PI - 2. * PI * hz / self.rate) * (self.frames - 1) as f64;
+            if span < PI {
+                let phase = unsafe { atan2(f.s, f.c) };
+                if unsafe { ceil(phase / PI) } * PI - phase > span {
+                    let end = unsafe { f.c * cos(span) - f.s * sin(span) };
+                    f.power = (f.c * f.c).max(end * end);
+                }
+            }
+        }
+        Some((hz, f, explained >= energy * (1. - 1e-10)))
+    }
+
+    fn residual(
+        &self,
+        hz: f64,
+        f: Fit,
+        fitted: &mut [f64],
+        bins: core::ops::RangeInclusive<usize>,
+        out: &mut Spectrum,
+    ) {
+        let angle = 2. * PI * hz / self.rate;
+        let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
+        let sum = unsafe { sin(self.frames as f64 * angle / 2.) / sin(angle / 2.) };
+        let phase = (self.frames - 1) as f64 * angle / 2.;
+        let mean = unsafe { sum * (f.c * cos(phase) + f.s * sin(phase)) / self.frames as f64 };
+        let (mut c, mut s) = (1., 0.);
+        for (y, &w) in fitted.iter_mut().zip(self.weights) {
+            *y = (f.c * c + f.s * s - mean) * w;
+            (c, s) = (c * dc - s * ds, s * dc + c * ds);
+        }
+        let scale = 4. / (self.gain * self.gain);
+        for bin in bins {
+            let angle = -2. * PI * bin as f64 / self.n as f64;
+            let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
+            let phase = angle * self.pad as f64;
+            (c, s) = unsafe { (cos(phase), sin(phase)) };
+            let (mut x, mut y) = (0., 0.);
+            for &v in &fitted[..self.frames] {
+                x += v * c;
+                y += v * s;
+                (c, s) = (c * dc - s * ds, s * dc + c * ds);
+            }
+            out.re[bin] -= x;
+            out.im[bin] -= y;
+            out.p[bin] = out.abs2(bin)
+                * if bin == self.n / 2 {
+                    scale * 0.25
+                } else {
+                    scale
+                };
+            out.hz[bin] = bin as f64 * self.rate / self.n as f64;
+        }
+    }
+
+    fn calibrate(&self, raw: &[f64], fitted: &mut [f64], out: &mut Spectrum) {
+        let ny = self.n / 2;
+        let low = raw[1..=self.edges].iter().any(|&v| v > raw[self.edges + 1]);
+        let high = self.rate as usize / 2 <= 20000
+            && raw[ny - self.edges + 1..=ny]
+                .iter()
+                .any(|&v| v > raw[ny - self.edges]);
+        if !low && !high {
+            return;
+        }
+        let mut sum = 0.;
+        for (&w, &v) in self.weights.iter().zip(self.samples) {
+            sum += w * v
+        }
+        let mean = sum / self.gain;
+        let (mut energy, mut centered) = (0., 0.);
+        for (&w, &sample) in self.weights.iter().zip(self.samples) {
+            let v = sample - mean;
+            energy += w * v * v;
+            centered += w * v;
+        }
+        if energy <= 1e-24 {
+            return;
+        }
+        for (index, active) in [low, high].into_iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let Some((hz, f, isolated)) = self.edge(index == 0, mean, energy, centered) else {
+                continue;
+            };
+            if isolated {
+                out.fp.fill(0.);
+                out.p[1..].fill(0.);
+            } else {
+                let bins = if index == 0 {
+                    1..=self.edges
+                } else {
+                    ny - self.edges..=ny
+                };
+                self.residual(hz, f, fitted, bins, out);
+            }
+            out.fp[index] = f.power;
+            out.fh[index] = if (hz - 20.).abs() < 0.0001 { 20. } else { hz };
+            if isolated {
+                break;
+            }
+        }
+    }
+
+    fn analyze(&self, twiddle: &[f64], raw: &mut [f64], fitted: &mut [f64], out: &mut Spectrum) {
+        let n = self.n;
+        let ny = n / 2;
+        if self.frames < n {
+            out.re.fill(0.)
+        }
+        out.im.fill(0.);
+        for (i, (&v, &w)) in self.samples.iter().zip(self.weights).enumerate() {
+            let index = (i + self.pad).reverse_bits() >> (usize::BITS - n.trailing_zeros());
+            out.re[index] = (v - self.mean) * w;
+        }
+        fft(out.re, out.im, twiddle);
+        let scale = 4. / (self.gain * self.gain);
+        for (i, x) in raw.iter_mut().enumerate() {
+            *x = out.abs2(i)
+                * if i == 0 || i == ny {
+                    scale * 0.25
+                } else {
+                    scale
+                };
+        }
+        let response_gain = if self.frames < n {
+            self.response(0.)
+        } else {
+            1.
+        };
+        for i in 0..=ny {
+            let mut power = raw[i];
+            let mut hz = i as f64 * self.rate / n as f64;
+            if self.frames >= ny
+                && (2..ny - 1).contains(&i)
+                && power > 0.
+                && power >= raw[i - 1]
+                && power >= raw[i + 1]
+            {
+                let (left, middle, right) =
+                    unsafe { (sqrt(raw[i - 1]), sqrt(power), sqrt(raw[i + 1])) };
+                let delta = if self.frames == n {
+                    (2. * (right - left) / (left + 2. * middle + right)).clamp(-0.5, 0.5)
+                } else {
+                    let (mut lo, mut hi) = (-0.5, 0.5);
+                    for _ in 0..16 {
+                        let mid = (lo + hi) / 2.;
+                        if right * self.response(1. + mid) > left * self.response(1. - mid) {
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    (lo + hi) / 2.
+                };
+                let x = delta.abs();
+                let gain = if self.frames < n {
+                    self.response(delta) / response_gain
+                } else if x < 1e-8 {
+                    1.
+                } else {
+                    unsafe { sin(PI * x) / (PI * x * (1. - x * x)) }
+                };
+                power /= gain * gain;
+                hz = (i as f64 + delta) * self.rate / n as f64;
+                let error = self.rate / n as f64 / (n - 1) as f64;
+                if hz > 20000. && hz - 20000. <= error {
+                    hz = 20000.
+                }
+                if hz < 20. && 20. - hz <= error {
+                    hz = 20.
+                }
+            }
+            out.p[i] = power;
+            out.hz[i] = hz;
+        }
+        if self.frames >= ny {
+            self.calibrate(raw, fitted, out)
+        }
+    }
+}
+
+struct Spectrum<'a> {
+    re: &'a mut [f64],
+    im: &'a mut [f64],
+    p: &'a mut [f64],
+    hz: &'a mut [f64],
+    fp: &'a mut [f64],
+    fh: &'a mut [f64],
+}
+impl Spectrum<'_> {
+    fn abs2(&self, i: usize) -> f64 {
+        self.re[i] * self.re[i] + self.im[i] * self.im[i]
+    }
+}
+
+fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
+    for pair in re.chunks_exact_mut(2) {
+        let (x, y) = (pair[0], pair[1] + 0.);
+        pair[0] = x + y;
+        pair[1] = x - y;
+    }
+    let mut len = 4;
+    while len <= re.len() {
+        let step = re.len() / len;
+        for (r, i) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (ra, rb) = r.split_at_mut(len / 2);
+            let (ia, ib) = i.split_at_mut(len / 2);
+            for j in 0..len / 2 {
+                let k = 2 * j * step;
+                let (c, s) = (twiddle[k], twiddle[k + 1]);
+                let x = c * rb[j] - s * ib[j];
+                let y = c * ib[j] + s * rb[j];
+                rb[j] = ra[j] - x;
+                ib[j] = ia[j] - y;
+                ra[j] += x;
+                ia[j] += y;
+            }
+        }
+        len *= 2;
+    }
+}
+
+fn decode(bytes: &[u8]) -> f64 {
+    match bytes {
+        [a] => (*a as f64 - 128.) / 128.,
+        [a, b] => i16::from_ne_bytes([*a, *b]) as f64 / 32768.,
+        [a, b, c, d] => f32::from_ne_bytes([*a, *b, *c, *d]) as f64,
+        _ => 0.,
+    }
+}
+
+// An f64 arena contains packed results followed by shared channel scratch.
+// The last two slots cache Hann width and gain across full/partial windows.
+#[no_mangle]
+extern "C" fn reverb_silence_words(n: i32, channels: i32) -> i32 {
+    if !(512..=8192).contains(&n) || !(n as u32).is_power_of_two() || !(1..=2).contains(&channels) {
+        return 0;
+    }
+    let bins = n / 2 + 1;
+    2 * channels * bins + 4 * channels + 7 + 6 * n + bins + 2
+}
+
+/// Safety: C establishes the geometry, alignment, capacity and disjointness.
+/// One exclusive, zero-initialized arena per analyzer, reused at fixed geometry.
+#[no_mangle]
+unsafe extern "C" fn reverb_silence_analyze(
+    storage: *mut f64,
+    pcm: *const u8,
+    n: i32,
+    channels: i32,
+    width: i32,
+    frames: i32,
+    rate: i32,
+    observe: i32,
+) -> i32 {
+    let words = reverb_silence_words(n, channels);
+    if words == 0
+        || !(1..=n).contains(&frames)
+        || !matches!(width, 1 | 2 | 4)
+        || !(7000..=192000).contains(&rate)
+    {
+        return -1;
+    }
+    let (n, ch, w, m, rate) = (
+        n as usize,
+        channels as usize,
+        width as usize,
+        frames as usize,
+        rate as f64,
+    );
+    let bins = n / 2 + 1;
+    let pcm = slice::from_raw_parts(pcm, m * w * ch);
+    let arena = slice::from_raw_parts_mut(storage, words as usize);
+    let (powers, tail) = arena.split_at_mut(ch * bins);
+    let (freq, tail) = tail.split_at_mut(ch * bins);
+    let (fp, tail) = tail.split_at_mut(2 * ch);
+    let (fh, tail) = tail.split_at_mut(2 * ch);
+    let (stats, tail) = tail.split_at_mut(7);
+    let (window, tail) = tail.split_at_mut(n);
+    let (twiddle, tail) = tail.split_at_mut(n);
+    let (re, tail) = tail.split_at_mut(n);
+    let (im, tail) = tail.split_at_mut(n);
+    let (samples, tail) = tail.split_at_mut(n);
+    let (fitted, tail) = tail.split_at_mut(n);
+    let (raw, cache) = tail.split_at_mut(bins);
+    let pad = (n - m) / 2;
+    let partial = m >= n / 2 && m < n;
+    let span = if partial { m } else { n };
+    if cache[0] != span as f64 {
+        cache[0] = span as f64;
+        cache[1] = window[..span].iter().sum();
+    }
+    let start = if partial { 0 } else { pad };
+    let weights = &window[start..start + m];
+    let gain = if m == span {
+        cache[1]
+    } else {
+        weights.iter().sum()
+    };
+    let offset = pad as f64 + (m - 1) as f64 / 2. - (n - 1) as f64 / 2.;
+    let angle = if partial {
+        0.
+    } else {
+        2. * PI * offset / (n - 1) as f64
+    };
+    let mut invalid = 0;
+    fp.fill(0.);
+    stats.fill(0.);
+    for c in 0..ch {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut sum, mut first, mut left, mut right) = (0., 0., 0., 0.);
+        let mid = m / 2;
+        let mut zero = true;
+        for (i, frame) in pcm.chunks_exact(w * ch).enumerate() {
+            let x = decode(&frame[c * w..(c + 1) * w]);
+            let v = if x.is_finite() {
+                x
+            } else {
+                invalid = 1;
+                0.
+            };
+            samples[i] = v;
+            zero &= v == 0.;
+            if observe != 0 {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                if i < mid {
+                    first += v;
+                    left += v * v
+                } else {
+                    right += v * v
+                }
+            }
+            if m < n / 2 {
+                stats[0] = stats[0].max(v * v)
+            }
+            sum += v;
+        }
+        if observe != 0 {
+            let amp = (hi - lo) / 2.;
+            stats[1 + c] = amp * amp;
+            let dc = sum / m as f64;
+            let ac = |sq: f64, s: f64, n: usize| {
+                (sq / n as f64 - 2. * dc * s / n as f64 + dc * dc).max(0.)
+            };
+            stats[3 + c] = if mid == 0 { 0. } else { ac(left, first, mid) };
+            stats[5 + c] = ac(right, sum - first, m - mid);
+        }
+        // Digital silence, not an amplitude threshold. Invalid samples still force
+        // retention; never let observations from an earlier channel/window leak.
+        if zero {
+            powers[c * bins..(c + 1) * bins].fill(0.);
+            for (bin, hz) in freq[c * bins..(c + 1) * bins].iter_mut().enumerate() {
+                *hz = bin as f64 * rate / n as f64;
+            }
+            continue;
+        }
+        let input = Window {
+            mean: sum / m as f64,
+            n,
+            frames: m,
+            rate,
+            pad,
+            weights,
+            samples: &samples[..m],
+            gain,
+            shift: n as f64 / (span - 1) as f64,
+            rc: cos(angle),
+            rs: sin(angle),
+            edges: (2 * n).div_ceil(m.max(n / 2)),
+        };
+        let mut out = Spectrum {
+            re,
+            im,
+            p: &mut powers[c * bins..(c + 1) * bins],
+            hz: &mut freq[c * bins..(c + 1) * bins],
+            fp: &mut fp[2 * c..2 * c + 2],
+            fh: &mut fh[2 * c..2 * c + 2],
+        };
+        input.analyze(twiddle, raw, fitted, &mut out);
+    }
+    invalid
+}
