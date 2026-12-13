@@ -490,15 +490,22 @@ internal class PersistentAudioChunkStore internal constructor(
      * Optional source timestamps preserve omitted spans. The mapper is called synchronously
      * at new chunk starts, using a frame offset relative to the submitted slice.
      */
-    @Synchronized
     fun appendCapturedAt(
         array: ByteArray,
         offset: Int,
         count: Int,
         startedAtMillis: Long?,
         chunkStartMillisAtFrame: ((Int) -> Long)? = null,
+    ): Int = appendCapturedAt(array, offset, count, startedAtMillis != null, startedAtMillis ?: 0L,
+        chunkStartMillisAtFrame)
+
+    // Keep the per-packet wall anchor primitive. Only a new chunk needs a nullable timestamp.
+    @Synchronized
+    fun appendCapturedAt(
+        array: ByteArray, offset: Int, count: Int, timed: Boolean, startedAtMillis: Long,
+        chunkStartMillisAtFrame: ((Int) -> Long)?,
     ): Int {
-        require(startedAtMillis == null || startedAtMillis >= 0)
+        require(startedAtMillis >= 0)
         require(offset >= 0 && count >= 0 && offset <= array.size - count) {
             "Invalid PCM range offset=$offset count=$count size=${array.size}"
         }
@@ -525,9 +532,9 @@ internal class PersistentAudioChunkStore internal constructor(
                     val firstFrame = (sourceOffset - offset) / frameBytes
                     val chunkStartMillis = chunkStartMillisAtFrame?.invoke(firstFrame)?.also {
                         require(it >= 0L) { "Recording timestamp must be non-negative" }
-                    } ?: startedAtMillis?.let {
-                        recordingTimestampWithOffset(it, firstFrame * 1000L / configuredSampleRate)
-                    }
+                    } ?: if (timed) {
+                        recordingTimestampWithOffset(startedAtMillis, firstFrame * 1000L / configuredSampleRate)
+                    } else null
                     record = createActiveChunkLocked(chunkStartMillis)
                     if (record == null) break
                 }

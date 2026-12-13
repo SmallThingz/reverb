@@ -11,6 +11,30 @@ import org.junit.Test
 
 /** Actual chunk/lease geometry with fixed wall anchors; not a hardware capture-clock test. */
 class CaptureBatchTimestampTest {
+    @Test fun queueCodesNeverAliasOtherDestinations() {
+        val slots = ReverbService.BufferSlot.entries
+        for (code in (-128..255) + listOf(Int.MIN_VALUE, Int.MAX_VALUE)) {
+            assertEquals(slots.firstOrNull { it.storageCode.toInt() == code },
+                ReverbService.BufferSlot.fromStorageCode(code))
+        }
+    }
+
+    @Test fun primitiveCaptureClockDistinguishesEpochZeroFromAnAbsentAnchor() = withRoot { root ->
+        val source = pcm(1000, 0)
+        for ((name, timed, start) in listOf(Triple("absent", false, 0L),
+            Triple("zero", true, 0L), Triple("saturated", true, Long.MAX_VALUE))) {
+            PersistentAudioChunkStore(File(root, name), directorySync = {}).use { store ->
+                configure(store)
+                assertEquals(source.size, store.appendCapturedAt(source, 0, source.size, timed, start, null))
+                requireNotNull(store.acquireRange(0.0, 0.125)).use { lease ->
+                    if (timed) assertEquals(start, lease.startedAtMillis)
+                    else org.junit.Assert.assertTrue(lease.startedAtMillis > 0L)
+                    assertArrayEquals(source, read(lease))
+                }
+            }
+        }
+    }
+
     @Test fun oneDeliveredBatchRetainsEveryFrameAndEveryChunkOffset() = withRoot { root ->
         val source = pcm(8_000, 0)
         PersistentAudioChunkStore(root, directorySync = {}).use { store ->
@@ -114,7 +138,7 @@ class CaptureBatchTimestampTest {
 
     private fun append(store: PersistentAudioChunkStore, pcm: ByteArray, deliveredAtMillis: Long) {
         val start = captureBatchStartedAtMillis(deliveredAtMillis, pcm.size, 2, 8_000)
-        assertEquals(pcm.size, store.appendCapturedAt(pcm, 0, pcm.size, start))
+        assertEquals(pcm.size, store.appendCapturedAt(pcm, 0, pcm.size, true, start, null))
     }
 
     private fun pcm(frames: Int, firstFrame: Int): ByteArray =

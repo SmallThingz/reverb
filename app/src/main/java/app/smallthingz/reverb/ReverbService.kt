@@ -3531,22 +3531,23 @@ open class ReverbService : Service() {
         array: ByteArray,
         offset: Int,
         count: Int,
-        captureBufferSlot: BufferSlot = activeBufferSlot,
-        startedAtMillis: Long? = null,
+        captureBufferSlot: BufferSlot,
+        startedAtMillis: Long,
         drainOwner: AcceptedCaptureReadOwner? = null,
         keptHopTimestamps: KeptHopTimestamps? = null,
+        timed: Boolean = true,
     ) {
         val chunkStartMillisAtFrame = keptHopTimestamps
         when (captureBufferSlot) {
             BufferSlot.LOOPING -> {
                 if (loopingBufferEnabled) {
-                    appendToCaptureSink(array, offset, count, BufferSlot.LOOPING, startedAtMillis, chunkStartMillisAtFrame)
+                    appendToCaptureSink(array, offset, count, BufferSlot.LOOPING, timed, startedAtMillis, chunkStartMillisAtFrame)
                 }
             }
 
             BufferSlot.ONE_SHOT -> {
                 val writtenToOneShot = if (oneShotBufferEnabled && !oneShotAudioChunkStore.isFull()) {
-                    appendToCaptureSink(array, offset, count, BufferSlot.ONE_SHOT, startedAtMillis, chunkStartMillisAtFrame)
+                    appendToCaptureSink(array, offset, count, BufferSlot.ONE_SHOT, timed, startedAtMillis, chunkStartMillisAtFrame)
                 } else {
                     0
                 }
@@ -3567,9 +3568,10 @@ open class ReverbService : Service() {
                                 { frame: Int -> timestamps.atOverflowFrame(firstOverflowFrame, frame) }
                             }
                             val overflowStartMillis = keptHopTimestamps?.atFrame(firstOverflowFrame)
-                                ?: startedAtMillis?.let { recordingTimestampWithOffset(it, firstOverflowFrame * 1000L / sampleRate) }
+                                ?: if (timed) recordingTimestampWithOffset(startedAtMillis,
+                                    firstOverflowFrame * 1000L / sampleRate) else 0L
                             appendToCaptureSink(array, offset + writtenToOneShot, overflow, BufferSlot.LOOPING,
-                                overflowStartMillis, overflowChunkStart)
+                                timed, overflowStartMillis, overflowChunkStart)
                         }
                     } else {
                         publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
@@ -3599,7 +3601,8 @@ open class ReverbService : Service() {
         offset: Int,
         count: Int,
         slot: BufferSlot,
-        startedAtMillis: Long?,
+        timed: Boolean,
+        startedAtMillis: Long,
         chunkStartMillisAtFrame: ((Int) -> Long)? = null,
     ): Int {
         check(audioHandler.looper == Looper.myLooper())
@@ -3614,7 +3617,7 @@ open class ReverbService : Service() {
             chunkStore(slot).sealActiveChunk()
             lastCaptureSinkSlot = slot
         }
-        val written = chunkStore(slot).appendCapturedAt(array, offset, count, startedAtMillis, chunkStartMillisAtFrame)
+        val written = chunkStore(slot).appendCapturedAt(array, offset, count, timed, startedAtMillis, chunkStartMillisAtFrame)
         if (sinkChanged) scheduleRetentionMaintenanceIfNeeded()
         return written
     }
@@ -5982,7 +5985,7 @@ open class ReverbService : Service() {
         while (remaining > 0L) {
             val count = alignDown(minOf(chunk.size.toLong(), remaining), frameBytes).toInt()
             if (count <= 0) break
-            appendCapturedAudio(chunk, 0, count)
+            appendCapturedAudio(chunk, 0, count, activeBufferSlot, 0L, timed = false)
             remaining -= count.toLong()
             if (!hasWritableCaptureTarget()) break
         }
@@ -6066,8 +6069,11 @@ open class ReverbService : Service() {
         ;
 
         companion object {
-            fun fromStorageCode(value: Int): BufferSlot? =
-                entries.firstOrNull { it.storageCode.toInt() == value }
+            fun fromStorageCode(value: Int): BufferSlot? = when (value) {
+                ONE_SHOT.storageCode.toInt() -> ONE_SHOT
+                LOOPING.storageCode.toInt() -> LOOPING
+                else -> null
+            }
 
             fun fromLegacyName(value: String?): BufferSlot? = entries.firstOrNull { it.name == value }
         }
