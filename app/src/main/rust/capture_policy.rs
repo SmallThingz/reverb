@@ -32,6 +32,115 @@ pub extern "system" fn input_supported(
     (pcm16 != 0 && rate > 0 && (1..=2).contains(&channels) && (flac == 0 || rate <= 655350)) as u8
 }
 
+const RATES: [i32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_standardRates"]
+pub unsafe extern "system" fn standard_rates(env: Env, _: Object) -> Object {
+    let j = &**env;
+    let len = RATES.len() as i32;
+    let rates = (j.new_int_array)(env, len);
+    if !rates.is_null() {
+        (j.set_int_region)(env, rates, 0, len, RATES.as_ptr());
+    }
+    rates
+}
+
+// Try a nonstandard request too. Don't allocate, sort, or probe alternatives
+// on success. Each predicate invokes the real Android capability/cache check.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_resolveRate"]
+pub unsafe extern "system" fn resolve_rate(
+    env: Env, this: Object, requested: i32, flac: u8, pcm16: u8, channels: i32, probe: Object,
+) -> i32 {
+    let Some(test) = crate::recorder::predicate(env, probe) else { return 0 };
+    // Defer constructing the fallback order until after the first failed probe.
+    let mut rates = RATES;
+    for index in 0..=rates.len() {
+        let rate = if index == 0 {
+            requested
+        } else {
+            if index == 1 { order_rates(&mut rates, requested); }
+            let next = rates[index - 1];
+            if next == requested { continue; }
+            next
+        };
+        if input_supported(env, this, flac, pcm16, rate, channels) == 0 { continue; }
+        match test(rate) {
+            Some(true) => return rate,
+            Some(false) => (),
+            None => break, // Java exception pending
+        }
+    }
+    0
+}
+
+// Format 0 queries the file bound. RIFF excludes its own eight-byte prefix.
+// Allow for odd-length PCM8 padding; the writer and budget share one layout.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exportSize"]
+pub extern "system" fn export_size(_: Env, _: Object, flac: u8, format: i32) -> i64 {
+    let file = if flac != 0 { i64::MAX } else { i64::from(u32::MAX) + 8 };
+    if format == 0 { return file; }
+    let Some((width, _, header)) = crate::wav::layout(format) else { return 0 };
+    file - header as i64 - i64::from(width == 1)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exportFrames"]
+pub extern "system" fn export_frames(
+    env: Env, this: Object, flac: u8, pcm16: u8, rate: i32, channels: i32, format: i32,
+) -> i64 {
+    if input_supported(env, this, flac, pcm16, rate, channels) == 0 { return 0; }
+    let Some((width, _, _)) = crate::wav::layout(format) else { return 0 };
+    if flac != 0 { return (1 << 36) - 1; }
+    export_size(env, this, flac, format) / (i64::from(channels) * i64::from(width))
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationSeconds"]
+pub extern "system" fn duration(_: Env, _: Object, count: i32, a: i32, b: i32, c: i32) -> i32 {
+    if a < 0 { return -1; }
+    let first = i64::from(a);
+    let seconds = match count {
+        1 => first * 60,
+        2 if (0..60).contains(&b) => first * 60 + i64::from(b),
+        3 if (0..60).contains(&b) && (0..60).contains(&c) =>
+            first * 3600 + i64::from(b * 60 + c),
+        _ => return -1,
+    };
+    i32::try_from(seconds).unwrap_or(-1)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_convertRetention"]
+pub extern "system" fn convert_retention(
+    _: Env, _: Object, to_bytes: u8, amount: i64, rate: i32, channels: i32, width: i32,
+) -> i64 {
+    if amount <= 0 || rate <= 0 || channels <= 0 || !matches!(width, 1 | 2 | 4) { return 0; }
+    let per_second = (i64::from(rate) * i64::from(channels)).wrapping_mul(i64::from(width));
+    if per_second <= 0 { return 0; }
+    if to_bytes != 0 { amount.saturating_mul(per_second) } else { amount / per_second }
+}
+
+fn usable(size: u8, frame: i32, value: i64) -> bool {
+    if size != 0 { frame > 0 && value >= i64::from(frame) } else { value > 0 }
+}
+
+// Onboarding preserves raw sizes (including sub-frame remainders) if usable.
+// Only the runtime store normalizes limits down to complete frames.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_enabledValue"]
+pub extern "system" fn enabled_value(
+    _: Env, _: Object, size: u8, frame: i32, enabled: u8, current: i64, fallback: i64,
+) -> i64 {
+    if enabled == 0 { 0 } else if usable(size, frame, current) { current } else { fallback }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_availableBuffers"]
+pub extern "system" fn available_buffers(
+    _: Env, _: Object, size: u8, loop_seconds: i64, loop_bytes: i64,
+    one_seconds: i64, one_bytes: i64, frame: i32,
+) -> i32 {
+    let enabled = |s, b| i32::from(usable(size, frame, if size != 0 { b } else { s }));
+    enabled(one_seconds, one_bytes) | (enabled(loop_seconds, loop_bytes) << 1)
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_readBytes"]
 pub extern "system" fn read_bytes(
     _: Env,
@@ -55,12 +164,7 @@ pub extern "system" fn read_bytes(
     bytes - bytes % frame
 }
 
-/// Safety: JNI lends an exclusive initialized IntArray for this call.
-unsafe fn reverb_order_rates(ptr: *mut i32, len: i32, requested: i32) -> i32 {
-    if len <= 0 || len as usize > isize::MAX as usize / 4 || ptr.is_null() {
-        return 0;
-    }
-    let rates = core::slice::from_raw_parts_mut(ptr, len as usize);
+fn order_rates(rates: &mut [i32], requested: i32) -> i32 {
     // At most 13 standard rates plus one user preference in the app. Insertion sort
     // avoids two generic sorting kernels. Exact/ascending higher, then descending lower.
     for i in 1..rates.len() {
@@ -87,7 +191,7 @@ unsafe fn reverb_order_rates(ptr: *mut i32, len: i32, requested: i32) -> i32 {
     }
     // No preference intentionally retains duplicates.
     if requested <= 0 {
-        return len;
+        return rates.len() as i32;
     }
     let mut count = 1;
     for i in 1..rates.len() {
@@ -187,8 +291,8 @@ pub extern "system" fn settings_plan(
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_resumeLoop"]
 pub extern "system" fn settings_resume(
-    _: Env,
-    _: Object,
+    env: Env,
+    this: Object,
     size: u8,
     loop_seconds: i64,
     loop_bytes: i64,
@@ -210,16 +314,9 @@ pub extern "system" fn settings_resume(
     {
         return 0;
     }
-    // Only positivity matters: SIZE must hold at least one complete frame.
-    let enabled = |seconds: i64, bytes: i64| {
-        if size != 0 {
-            frame_bytes > 0 && bytes >= i64::from(frame_bytes)
-        } else {
-            seconds > 0
-        }
-    };
-    (enabled(loop_seconds, loop_bytes) && enabled(one_seconds, one_bytes) == (one_enabled != 0))
-        as u8
+    let available = available_buffers(env, this, size, loop_seconds, loop_bytes,
+        one_seconds, one_bytes, frame_bytes);
+    (available == (2 | i32::from(one_enabled != 0))) as u8
 }
 
 // Compile the finite lifetime state space once. Android indexes this table with
@@ -309,8 +406,9 @@ mod tiles {
         retire as u8 | ((refresh as u8) << 1) | ((live as u8) << 2) | ((acknowledge as u8) << 3)
     }
 
-    const fn table() -> [u8; 344] {
-        let mut out = [0; 344];
+    const SIZE: usize = 361;
+    const fn table() -> [u8; SIZE] {
+        let mut out = [0; SIZE];
         let mut i = 0;
         while i < 256 {
             out[i] = projection(i);
@@ -342,12 +440,29 @@ mod tiles {
             let active = i & 2 != 0;
             let pending = i & 4 != 0;
             out[336 + i] = (intent && active) as u8 | (((intent && !active && pending) as u8) << 1);
+            // Runtime and worker publications share the same lock-local admission rule.
+            let blocked = i & 1 != 0;
+            let owned = i & 2 != 0;
+            let current = i & 4 != 0;
+            out[344 + i] = (!blocked && owned && current) as u8;
             i += 1;
         }
+        i = 0;
+        while i < 4 {
+            let stopped = i & 1 != 0;
+            let identical = i & 2 != 0;
+            out[352 + i] = (stopped || !identical) as u8;
+            // Removed sources unblock the target without another SystemUI wake.
+            let removed = i & 1 != 0;
+            let exhausted = i & 2 != 0;
+            out[357 + i] = if removed { 1 } else if exhausted { 2 } else { 0 };
+            i += 1;
+        }
+        out[356] = 49; // 49 source retries, then a single full refresh.
         out
     }
 
-    pub static REVERB_RECORDING_TILES: [u8; 344] = table();
+    pub static REVERB_RECORDING_TILES: [u8; SIZE] = table();
 }
 
 // Shared foreground owner and notification reducer. The first 64 entries plan
@@ -432,14 +547,17 @@ pub unsafe extern "system" fn order(env: Env, _: Object, rates: Object, requeste
     }
     let jni = &**env;
     let count = (jni.get_array_length)(env, rates);
-    if count <= 0 {
+    if count <= 0 || count as usize > isize::MAX as usize / 4 {
         return 0;
     }
     let values = (jni.get_int_elements)(env, rates, core::ptr::null_mut());
     if values.is_null() {
         return 0;
     }
-    let used = reverb_order_rates(values, count, requested);
+    let used = order_rates(
+        core::slice::from_raw_parts_mut(values, count as usize),
+        requested,
+    );
     (jni.release_int_elements)(env, rates, values, 0);
     used
 }

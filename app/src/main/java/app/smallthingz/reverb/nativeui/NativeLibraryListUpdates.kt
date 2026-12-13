@@ -1,5 +1,6 @@
 package app.smallthingz.reverb.nativeui
 
+import app.smallthingz.reverb.LibraryRouter
 import app.smallthingz.reverb.RecordingEntity
 
 /** Only this frozen copy may be shared directly between controller publications and row bindings. */
@@ -51,48 +52,42 @@ internal class NativeLibraryListUpdates<Owner : Any> {
 
     fun submit(catalog: Any, state: NativeLibraryRowState<Owner>): NativeLibraryListUpdate? {
         val previous = current
-        val catalogChanged = this.catalog !== catalog
-        val selectedChanged = previous == null || previous.selectedIds != state.selectedIds
-        val blockedChanged = previous == null || previous.blockedIds != state.blockedIds
-        val waveformProofChanged = previous?.waveformReadAllowed != state.waveformReadAllowed
-        val allVisible = previous == null || previous.selectionActive != state.selectionActive ||
-            previous.screenActive != state.screenActive || previous.infoRecordingId != state.infoRecordingId ||
-            previous.renameRecordingId != state.renameRecordingId
-        val sameBinding = !catalogChanged && !allVisible && !selectedChanged && !blockedChanged &&
-            previous.expandedRecordingId == state.expandedRecordingId &&
-            previous.expandedOwner === state.expandedOwner && previous.trimRequestRecordingId == state.trimRequestRecordingId
-        if (sameBinding && !waveformProofChanged && previous.playingRecording == state.playingRecording) return null
-
-        val next = state.copy(
-            selectedIds = when {
-                previous != null && !selectedChanged -> previous.selectedIds
-                state.selectedIds is RecordingIdSnapshot -> state.selectedIds
-                else -> state.selectedIds.toSet()
-            },
-            blockedIds = if (previous != null && !blockedChanged) previous.blockedIds else state.blockedIds.toSet(),
-        )
-        val affected = mutableSetOf<String>()
-        fun mark(before: String?, after: String?, force: Boolean = false) {
-            if (force || before != after) {
-                before?.let(affected::add)
-                after?.let(affected::add)
-            }
+        val changes = (if (previous == null) 1 else 0) or (if (this.catalog !== catalog) 2 else 0) or
+            (if (previous?.selectedIds != state.selectedIds) 4 else 0) or
+            (if (previous?.blockedIds != state.blockedIds) 8 else 0) or
+            (if (previous?.selectionActive != state.selectionActive) 16 else 0) or
+            (if (previous?.screenActive != state.screenActive) 32 else 0) or
+            (if (previous?.infoRecordingId != state.infoRecordingId) 64 else 0) or
+            (if (previous?.renameRecordingId != state.renameRecordingId) 128 else 0) or
+            (if (previous?.expandedRecordingId != state.expandedRecordingId) 256 else 0) or
+            (if (previous?.expandedOwner !== state.expandedOwner) 512 else 0) or
+            (if (previous?.trimRequestRecordingId != state.trimRequestRecordingId) 1024 else 0) or
+            (if (previous?.waveformReadAllowed != state.waveformReadAllowed) 2048 else 0) or
+            (if (previous?.playingRecording != state.playingRecording) 4096 else 0)
+        if (changes == 0) return null
+        val work = LibraryRouter.route(0x4c530001, changes)
+        val selected = when {
+            previous != null && changes and 4 == 0 -> previous.selectedIds
+            state.selectedIds is RecordingIdSnapshot -> state.selectedIds
+            else -> state.selectedIds.toSet()
         }
-        if (previous != null) {
-            if (selectedChanged) changedMembers(previous.selectedIds, next.selectedIds, affected)
-            if (blockedChanged) changedMembers(previous.blockedIds, next.blockedIds, affected)
-            mark(previous.expandedRecordingId, next.expandedRecordingId,
-                previous.expandedOwner !== next.expandedOwner || waveformProofChanged)
-            mark(previous.trimRequestRecordingId, next.trimRequestRecordingId)
+        val blocked = if (previous != null && changes and 8 == 0) previous.blockedIds else state.blockedIds.toSet()
+        val affected = if (work < 8) emptySet() else buildSet {
+            if (work and 8 != 0) changedMembers(checkNotNull(previous).selectedIds, selected, this)
+            if (work and 16 != 0) changedMembers(checkNotNull(previous).blockedIds, blocked, this)
+            fun mark(before: String?, after: String?) { if (before != null) add(before); if (after != null) add(after) }
+            if (work and 32 != 0) mark(previous?.expandedRecordingId, state.expandedRecordingId)
+            if (work and 64 != 0) mark(previous?.trimRequestRecordingId, state.trimRequestRecordingId)
+            if (work and 128 != 0) mark(previous?.infoRecordingId, state.infoRecordingId)
+            if (work and 256 != 0) mark(previous?.renameRecordingId, state.renameRecordingId)
+            if (work and 512 != 0) mark(previous?.playingRecording?.id, state.playingRecording?.id)
         }
-        mark(previous?.infoRecordingId, next.infoRecordingId)
-        mark(previous?.renameRecordingId, next.renameRecordingId)
-        mark(previous?.playingRecording?.id, next.playingRecording?.id, previous?.playingRecording != next.playingRecording)
         this.catalog = catalog
-        current = next
+        current = if (selected === state.selectedIds && blocked === state.blockedIds) state
+            else state.copy(selectedIds = selected, blockedIds = blocked)
         revision++
-        if (!sameBinding) bindingRevision++
-        return NativeLibraryListUpdate(catalogChanged, allVisible, affected)
+        if (work and 4 != 0) bindingRevision++
+        return NativeLibraryListUpdate(work and 1 != 0, work and 2 != 0, affected)
     }
 
     fun clear() {

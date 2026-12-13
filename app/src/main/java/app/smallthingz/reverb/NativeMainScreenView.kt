@@ -129,6 +129,7 @@ internal class NativeMainScreenView private constructor(
     private var admissionGeneration = 0L
     private var drawOrder = emptyList<View>()
     private var inputOrder = emptyList<View>()
+    private var hitOrder: List<NativeViewPointerHitLayout>? = null
     private var orderedSettings: View? = null
     private var orderedLibrary: View? = null
     private var orderedLibraryToolbar: View? = null
@@ -357,9 +358,12 @@ internal class NativeMainScreenView private constructor(
         }
     }
 
+    private fun surfaces() = navigation.surfaces(settingsMotion.panelProgress, libraryMotion.panelProgress,
+        library?.inlineModalActive == true)
+
     private fun ensurePanels() {
-        if (navigation.retainSettings(settingsMotion.panelProgress) && settings == null) createSettings()
-        if (navigation.retainLibrary(libraryMotion.panelProgress) && library == null) createLibrary()
+        if (settings == null && surfaces().mountSettings) createSettings()
+        if (library == null && surfaces().mountLibrary) createLibrary()
     }
 
     /** Root background publication targets only the retained Settings branch. */
@@ -571,8 +575,7 @@ internal class NativeMainScreenView private constructor(
         invalidate()
     }
 
-    private fun saveFeedbackVisible() = navigation.saveFeedbackVisible(
-        settingsMotion.settledProgress, libraryMotion.settledProgress)
+    private fun saveFeedbackVisible() = surfaces().saveFeedback
 
     private fun bindAbout() {
         if (navigation.showAboutDialog) {
@@ -633,6 +636,7 @@ internal class NativeMainScreenView private constructor(
             orderedLibraryToolbar === libraryToolbar) return
         drawOrder = decodeOrder(plan.paint)
         inputOrder = if (plan.paint == plan.input) drawOrder else decodeOrder(plan.input)
+        hitOrder = null
         orderedTokens = tokens
         orderedSettings = settings
         orderedLibrary = libraryLayer
@@ -661,16 +665,22 @@ internal class NativeMainScreenView private constructor(
     override fun getChildDrawingOrder(childCount: Int, drawingPosition: Int): Int =
         drawOrder.getOrNull(drawingPosition)?.let(::indexOfChild)?.takeIf { it >= 0 } ?: drawingPosition
 
-    internal fun hitChildren(): List<NativeViewPointerHitLayout> = inputOrder.asReversed().mapNotNull { view ->
-        when (view) {
-            home -> homePointer.layout
-            settings -> settingsPointer?.layout
-            libraryLayer -> libraryPointer?.layout
-            incidents -> incidentsPointer.layout
-            feedback -> feedback.parentPointerLayout(pointer.coordinates.windowPositionInScreen)
-            libraryToolbar -> shellLayout(view)
-            else -> null
-        }
+    internal fun hitChildren(): List<NativeViewPointerHitLayout> {
+        // These getters refresh live nodes and parent coordinates on EVERY event.
+        // Cache just the order of the retained handles, never their geometry.
+        val homeHit = homePointer.layout
+        val feedbackHit = feedback.parentPointerLayout(pointer.coordinates.windowPositionInScreen)
+        return hitOrder ?: inputOrder.asReversed().mapNotNull { view ->
+            when (view) {
+                home -> homeHit
+                settings -> settingsPointer?.layout
+                libraryLayer -> libraryPointer?.layout
+                incidents -> incidentsPointer.layout
+                feedback -> feedbackHit
+                libraryToolbar -> shellLayout(view)
+                else -> null
+            }
+        }.also { hitOrder = it }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -748,10 +758,10 @@ internal class NativeMainScreenView private constructor(
     // A reveal remains owned by the current surface until its navigation commit. Cancelling a
     // reveal therefore never admits its retained destination to keyboard or accessibility input.
     private fun inactiveSurface(view: View) = when (view) {
-        home -> !navigation.homeGesturesEnabled
-        settings -> !navigation.settingsPanelActive
-        libraryLayer -> !navigation.libraryActive || navigation.showSettings
-        libraryToolbar -> !navigation.libraryActive || navigation.showSettings || library?.inlineModalActive == true
+        home -> !surfaces().home
+        settings -> !surfaces().settings
+        libraryLayer -> !surfaces().library
+        libraryToolbar -> !surfaces().toolbar
         else -> library?.inlineInputExcluded(view) == true
     }
 
@@ -761,12 +771,8 @@ internal class NativeMainScreenView private constructor(
 
     private fun updateSurfaceAdmission() {
         val state = library?.currentState()
-        val flags = (if (navigation.homeGesturesEnabled) 1 else 0) or
-            (if (navigation.settingsPanelActive) 2 else 0) or
-            (if (navigation.libraryActive) 4 else 0) or
-            (if (navigation.showSettings) 8 else 0) or
-            (if (navigation.showAboutDialog) 16 else 0) or
-            (if (navigation.incidentsOverlayVisible) 32 else 0)
+        val plan = surfaces()
+        val flags = plan.admission
         if (admissionFlags == flags && admittedSettings === settings &&
             admittedLibrary === libraryLayer && admittedLibraryToolbar === libraryToolbar &&
             admittedInfo === state?.infoRecording && admittedRename === state?.renameRecording) return
@@ -779,7 +785,7 @@ internal class NativeMainScreenView private constructor(
         admittedInfo = state?.infoRecording
         admittedRename = state?.renameRecording
         val generation = ++admissionGeneration
-        if (!navigation.settingsPanelActive) settings?.dismissAudioChoices()
+        if (!plan.settings) settings?.dismissAudioChoices()
         if (generation != admissionGeneration || closed) return
         val surfaces = listOfNotNull(home, settings, libraryLayer, libraryToolbar)
         blockedSurfaceFocus.keys.filter { it !in surfaces }.forEach(blockedSurfaceFocus::remove)
@@ -801,9 +807,9 @@ internal class NativeMainScreenView private constructor(
     }
 
     private fun ownNodeHidden(view: View) = when (view) {
-        home -> !navigation.homeGesturesEnabled
-        settings -> !navigation.showSettings
-        libraryLayer -> !navigation.showLibrary
+        home -> !surfaces().home
+        settings -> !surfaces().settingsShown
+        libraryLayer -> !surfaces().libraryShown
         else -> false
     }
 
@@ -882,6 +888,7 @@ internal class NativeMainScreenView private constructor(
         release(feedback::close); release(scrollEvents::close)
         scope.cancel()
         clipLeases.clear()
+        hitOrder = null
         blockedSurfaceFocus.clear()
         removeAllViews()
         failure?.let { throw it }

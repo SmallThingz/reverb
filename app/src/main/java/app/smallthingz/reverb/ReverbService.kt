@@ -1685,9 +1685,7 @@ open class ReverbService : Service() {
             loadConfiguration()
             configurePersistentBuffer()
             if (serviceDestroying || generation != listeningCommandGeneration.get() || !isListeningEnabled()) return
-            val activeTarget = ensureActiveCaptureTargetOnAudioThread()
-            if (activeTarget && hasWritableCaptureTarget()) prepareCaptureReadBuffersOnAudioThread()
-            activeTarget
+            ensureActiveCaptureTargetOnAudioThread()
         } catch (error: Exception) {
             pauseListeningAfterPersistenceFailure("configure before capture", error)
             return
@@ -1725,7 +1723,14 @@ open class ReverbService : Service() {
                 InputEffect.CURRENT -> if (owner != null) continuingCaptureGeneration(owner) != null else
                     !serviceDestroying && generation == listeningCommandGeneration.get() && isListeningEnabled()
                 InputEffect.RELEASE -> releaseAudioRecordIfOwned(owner)
-                InputEffect.PREPARE -> { prepareCaptureReadBuffersOnAudioThread(); true }
+                InputEffect.PREPARE -> try {
+                    prepareCaptureReadBuffersOnAudioThread()
+                    true
+                } catch (error: Exception) {
+                    if (owner != null) throw error
+                    pauseListeningAfterPersistenceFailure("configure before capture", error)
+                    false
+                }
                 InputEffect.CREATE -> { record = createAudioRecord(); record != null }
                 InputEffect.INSTALL -> if (owner == null) {
                     audioRecord = record
@@ -3932,6 +3937,8 @@ open class ReverbService : Service() {
         val owner: AcceptedCaptureReadOwner, val destination: BufferSlot, val sampleRate: Int,
         val channels: Int, val sampleFormat: PcmSampleFormat, val mode: Int,
     ) {
+        val stamp = CaptureReadStamp(owner.releaseGeneration, owner.continuityGeneration, owner.commandGeneration,
+            destination.storageCode, sampleRate, channels, sampleFormat.bytesPerSample, sampleFormat.storageCode.toInt())
         val mayStart get() = mode == CapturePolicy.LIVE
         val mayCommit get() = mode == CapturePolicy.LIVE || mode == CapturePolicy.DRAIN
     }
@@ -4069,11 +4076,7 @@ open class ReverbService : Service() {
                     val visualizationEpoch = visualizationCallbacks.currentEpoch()
                     val requested = cadence.requested(accepted.sampleRate, visualizationEpoch != null,
                         appUiForeground || silenceSampleRequest?.running() == true)
-                    val owner = accepted.owner
-                    ring.reserve(CaptureReadIdentity(owner.releaseGeneration, owner.continuityGeneration, owner.commandGeneration,
-                        accepted.destination.storageCode, accepted.sampleRate, accepted.channels,
-                        accepted.sampleFormat.bytesPerSample, accepted.sampleFormat.storageCode.toInt(),
-                        System.nanoTime(), visualizationEpoch), requested)
+                    ring.reserveLive(requested, accepted.stamp, System.nanoTime(), visualizationEpoch)
                 }
             } },
             mayComplete = { lease -> synchronized(captureIngressLock) {

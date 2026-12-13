@@ -21,11 +21,11 @@ internal class BootResumeRetry(
     private val ended: (BootResumeFailure?) -> Unit = {},
 ) : Closeable {
     private val closed = AtomicBoolean(false)
-    @Volatile private var deadline: Long? = null
+    @Volatile private var deadline = 0L
     private var windowWatch: Closeable? = null
     private var timer: Closeable? = null
     private var timerRevision = 0L
-    private var delayMillis = FIRST_DELAY_MILLIS
+    private var launches = 0
     private var waitingForWindow = true
 
     fun start() {
@@ -41,7 +41,7 @@ internal class BootResumeRetry(
     }
 
     private fun failure(): BootResumeFailure? = permissionFailure() ?:
-        if (deadline?.let { elapsedMillis() >= it } == true) BootResumeFailure.TIMEOUT else null
+        if (deadline.let { it != 0L && elapsedMillis() >= it }) BootResumeFailure.TIMEOUT else null
 
     private fun current(): Boolean = !closed.get() && allowed() && failure() == null
 
@@ -73,17 +73,21 @@ internal class BootResumeRetry(
             if (retireIfNecessary()) return
             if (!durableIntentEnabled()) return close()
             waitingForWindow = !windowReady()
-            val firstAttempt = deadline == null
-            val end = deadline ?: if (waitingForWindow) return else (elapsedMillis() + WINDOW_MILLIS).also { deadline = it }
+            val firstAttempt = deadline == 0L
+            if (firstAttempt) {
+                if (waitingForWindow) return
+                deadline = CapturePolicy.bootDeadline(elapsedMillis())
+            }
+            val end = deadline
             if (retireIfNecessary()) return
             if (!waitingForWindow) launch(end, ::current, ::close)
             if (firstAttempt && current()) attempting(end)
             val revision = timerRevision
-            timer = schedule(minOf(delayMillis, (end - elapsedMillis()).coerceAtLeast(0))) {
+            timer = schedule(CapturePolicy.bootDelay(end, elapsedMillis(), launches)) {
                 // Cancellation can race a timer whose callback has already reached the worker queue.
                 if (timerRevision == revision) attempt()
             }
-            if (!waitingForWindow) delayMillis = (delayMillis * 2).coerceAtMost(MAX_DELAY_MILLIS)
+            if (!waitingForWindow) launches++
         } catch (error: Exception) {
             end(BootResumeFailure.UNEXPECTED)
             report(error)
@@ -106,11 +110,5 @@ internal class BootResumeRetry(
         timerRevision++
         timer?.close()
         timer = null
-    }
-
-    private companion object {
-        const val WINDOW_MILLIS = 60_000L
-        const val FIRST_DELAY_MILLIS = 1_000L
-        const val MAX_DELAY_MILLIS = 15_000L
     }
 }

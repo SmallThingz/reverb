@@ -304,6 +304,14 @@ internal class ReverbLibraryListView(
         }
     }
 
+    /** Only after the screen established equal row state and pending-save topology. */
+    fun publishProgress(items: List<LibraryListItem>): Boolean {
+        val next = items as? LibraryListSnapshot ?: return false
+        if (disposed || clearingListComposition || rowAdapter.pendingStructureChanged(next)) return false
+        rowAdapter.submit(items, next, null)
+        return true
+    }
+
     /** Called once when this source branch consumes its restored rememberLazyListState slot. */
     fun restorePosition(position: NativeListSavedPosition, cancelRecordingReveal: Boolean = true) {
         list.cancelPendingScrollIndicatorPlacement()

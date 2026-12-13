@@ -121,3 +121,24 @@ pub extern "C" fn home_poses() -> i32 {
 pub extern "C" fn home_surface(facts: i32) -> i32 {
     reverb_ui::home::surface(facts)
 }
+
+/// Navigation and admission for simulated UI events, never Android dispatch.
+#[no_mangle]
+pub extern "C" fn main_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64 {
+    reverb_ui::main_screen::navigate(state, event, target, a, b)
+}
+
+#[no_mangle]
+pub extern "C" fn main_surfaces(state: i64, facts: i32) -> i32 {
+    reverb_ui::main_screen::surfaces(state, facts)
+}
+
+#[no_mangle]
+pub extern "C" fn library_delta(changes: i32) -> i32 {
+    reverb_ui::library_rows::delta(changes)
+}
+
+#[no_mangle]
+pub extern "C" fn library_reopen(facts: i32) -> i32 {
+    reverb_ui::library_rows::reopen(facts)
+}

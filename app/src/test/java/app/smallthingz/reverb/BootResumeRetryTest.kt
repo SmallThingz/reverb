@@ -193,12 +193,46 @@ class BootResumeRetryTest {
         assertTrue(fixture.liveTimers().isEmpty())
     }
 
+    @Test fun provenCaptureRevokesQueuedUnlockAndRetryBeforeNotificationCleanup() {
+        val pending = ArrayDeque<() -> Unit>()
+        val fixture = Fixture()
+        var posts = 0
+        var cancelled = 0
+        val notice = BootResumeNoticeController(
+            enqueue = pending::addLast, readEnabled = { true }, deliveryAvailable = { true },
+            post = { posts++; true }, cancel = { cancelled++ }, report = { throw it },
+            resume = { allowed, _ ->
+                fixture.admission = allowed
+                fixture.start()
+                fixture.retry
+            },
+        )
+        notice.onBoot {}
+        pending.removeFirst().invoke()
+        assertTrue(notice.needsCaptureProof)
+        val stale = fixture.liveTimers().single().run
+        fixture.signalWindowChanged(screenTurnedOff = true)
+        notice.dismiss()
+        assertFalse(notice.needsCaptureProof)
+        assertFalse(fixture.launches.single().allowed())
+        stale()
+        fixture.signalWindowChanged()
+        fixture.advanceTo(61_000L)
+        assertEquals(listOf(0L), fixture.launchTimes())
+        assertEquals(0, cancelled) // No notification manager work on the capture thread.
+        while (pending.isNotEmpty()) pending.removeFirst().invoke()
+        assertEquals(1, cancelled)
+        assertEquals(1, posts)
+        assertEquals(1, fixture.unwatches)
+    }
+
     private class Fixture(var ready: Boolean = true) {
         data class Timer(val at: Long, val run: () -> Unit, var cancelled: Boolean = false)
         data class Launch(val at: Long, val deadline: Long, val allowed: () -> Boolean, val cancel: () -> Unit)
 
         var now = 0L
         var eligible = true
+        var admission: () -> Boolean = { true }
         var permissionFailure: BootResumeFailure? = null
         var intentEnabled = true
         var intentReads = 0
@@ -226,7 +260,7 @@ class BootResumeRetryTest {
                 Closeable { unwatches++ }
             },
             windowReady = { ready },
-            allowed = { eligible },
+            allowed = { eligible && admission() },
             durableIntentEnabled = {
                 intentReads++
                 intentEnabled.also { afterIntentRead() }

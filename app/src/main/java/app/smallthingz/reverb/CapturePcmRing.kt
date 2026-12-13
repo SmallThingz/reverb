@@ -76,11 +76,22 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
 
     // A lease is published to the writer once, only after ACK. Do not allocate a
     // second packet for each 8 ms foreground read or retain mutable reader state.
-    class Lease internal constructor(
-        val sequence: Long, val identity: CaptureReadIdentity, val requestedBytes: Int,
-    ) : Packet() {
+    sealed class Lease(val sequence: Long, val requestedBytes: Int) : Packet() {
+        abstract val identity: CaptureReadIdentity
         override val lease: Lease get() = this
     }
+
+    private class BoundLease(sequence: Long, requested: Int, override val identity: CaptureReadIdentity) :
+        Lease(sequence, requested)
+
+    // No pooled mutable stamp: boot confirmation can outlive writer settlement.
+    private class LiveLease(
+        sequence: Long, requested: Int, stamp: CaptureReadStamp,
+        override val startedAtNanos: Long, override val visualizationEpoch: Long?,
+    ) : Lease(sequence, requested), CaptureReadIdentity, CaptureReadSource by stamp {
+        override val identity: CaptureReadIdentity get() = this
+    }
+
     sealed class Packet {
         abstract val lease: Lease
         var byteCount: Int = 0
@@ -134,10 +145,24 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     private fun terminal() = Terminal.entries.getOrNull(word(3).toInt() - 1)
 
     @Synchronized fun reserve(identity: CaptureReadIdentity, requestedBytes: Int): Lease? {
-        val sequence = step(RESERVE, requestedBytes.toLong(), identity.frameBytes.toLong())
+        val sequence = reserveSequence(requestedBytes, identity.frameBytes)
+        if (sequence == 0L) return null
+        return BoundLease(sequence, word(1).toInt(), identity).also { reading = it }
+    }
+
+    @Synchronized fun reserveLive(
+        requestedBytes: Int, stamp: CaptureReadStamp, startedAtNanos: Long, visualizationEpoch: Long?,
+    ): Lease? {
+        val sequence = reserveSequence(requestedBytes, stamp.frameBytes)
+        if (sequence == 0L) return null
+        return LiveLease(sequence, word(1).toInt(), stamp, startedAtNanos, visualizationEpoch).also { reading = it }
+    }
+
+    private fun reserveSequence(requestedBytes: Int, frameBytes: Int): Long {
+        val sequence = step(RESERVE, requestedBytes.toLong(), frameBytes.toLong())
         if (sequence < 0) {
             check(reading == null)
-            require(identity.frameBytes == budget.frameBytes && requestedBytes in 1..budget.maxReadBytes &&
+            require(frameBytes == budget.frameBytes && requestedBytes in 1..budget.maxReadBytes &&
                 requestedBytes % budget.frameBytes == 0)
             error("Capture sequence or byte position overflow")
         }
@@ -146,9 +171,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
                 exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${bytes.size} ring bytes, " +
                     "${word(2)}/${events.size} packet slots, $requestedBytes bytes requested")
             }
-            return null
         }
-        return Lease(sequence, identity, word(1).toInt()).also { reading = it }
+        return sequence
     }
 
     fun complete(

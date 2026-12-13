@@ -47,14 +47,14 @@ class NativeMainNavigationStateTest {
 
     @Test fun hiddenPanelsRetainTheirExistingOwnersAfterFirstReveal() {
         val state = NativeMainNavigationState()
-        assertFalse(state.retainSettings(0f))
+        assertFalse(state.surfaces(0f, 0f).mountSettings)
         state.beginVerticalReveal(0f, 100f)
-        assertTrue(state.retainSettings(0f))
+        assertTrue(state.surfaces(0f, 0f).mountSettings)
         state.cancelVerticalReveal()
-        assertTrue(state.retainSettings(0f))
-        assertFalse(state.retainLibrary(0f))
-        assertTrue(state.retainLibrary(.01f))
-        assertTrue(state.retainLibrary(0f))
+        assertTrue(state.surfaces(0f, 0f).mountSettings)
+        assertFalse(state.surfaces(0f, 0f).mountLibrary)
+        assertTrue(state.surfaces(0f, .01f).mountLibrary)
+        assertTrue(state.surfaces(0f, 0f).mountLibrary)
     }
 
     @Test fun selectionAndExpansionBlockOnlyParentLibraryBack() {
@@ -101,7 +101,7 @@ class NativeMainNavigationStateTest {
         assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 20, false), state.feedbackPlacement(0f))
         state.closeSettings()
         assertEquals(NativeMainFeedbackPlacement(true, ReverbMainFeedbackLayer.SCREEN, 18, 104, false), state.feedbackPlacement(0f))
-        assertFalse(state.saveFeedbackVisible(.5f, 0f))
+        assertFalse(state.surfaces(.5f, 0f).saveFeedback)
         assertTrue(state.homeVisualizerVisible)
     }
 

@@ -323,15 +323,18 @@ internal class BootResumeNoticeController(
     @Volatile private var awaitingCaptureProof = false
     private val activeResume = AtomicReference<AutomaticResume?>()
 
-    // Worker-owned. Duplicate boot broadcasts cannot reset the deadline or republish a notice.
-    private var resumeStarted = false
-    private var reminderOffered = false
-    private var reminderPosted = false
-    // Local publication and exact cancellation take precedence over a later registry snapshot.
-    private var automaticPosted: Boolean? = null
+    // Worker only. Publish proof to the capture reader only once the platform effect settles.
+    private enum class Change { DISCOVER, START, OFFER, MANUAL, RESERVE, DELIVERED, RETIRE }
+    private enum class Notice { KNOWN, MANUAL, AUTOMATIC, FAILED_STOP, STARTED, OFFER, REPLACE, PROOF }
+    private var notices = 0
     private var automaticNoticeOwner: AutomaticResume? = null
-    private var automaticFailureClearedIntent = false
-    private var discoveryCompleted = false
+
+    private fun record(change: Change, value: Boolean = false, automatic: Boolean = false) {
+        notices = CapturePolicy.bootNotice(notices, change.ordinal, value, automatic)
+    }
+
+    private fun has(notice: Notice) = notices and (1 shl notice.ordinal) != 0
+    private fun refreshProof() { awaitingCaptureProof = has(Notice.PROOF) }
 
     val needsCaptureProof: Boolean get() = awaitingCaptureProof && !dismissed.get()
 
@@ -341,15 +344,12 @@ internal class BootResumeNoticeController(
     }
 
     private fun discoverOnWorker() {
-        if (discoveryCompleted || dismissed.get() || awaitingCaptureProof) return
+        if (has(Notice.KNOWN) || dismissed.get() || awaitingCaptureProof) return
         for (attempt in 0..1) {
             try {
                 val visible = discover()
-                reminderPosted = visible.reminder
-                reminderOffered = reminderOffered || visible.reminder
-                automaticPosted = automaticPosted ?: visible.automatic
+                record(Change.DISCOVER, visible.reminder, visible.automatic)
                 refreshProof()
-                discoveryCompleted = true
             } catch (error: Exception) {
                 if (attempt == 0) continue
                 discoveryQueued.set(false)
@@ -363,7 +363,7 @@ internal class BootResumeNoticeController(
         enqueue {
             try {
                 if (dismissed.get() || !readEnabled()) {
-                    if (!dismissed.get() && (automaticFailureClearedIntent ||
+                    if (!dismissed.get() && (has(Notice.FAILED_STOP) ||
                         activeResume.get()?.terminal?.get()?.intentCleared == true)) return@enqueue
                     cancelAutomaticResume()
                     cancelNotices()
@@ -374,7 +374,7 @@ internal class BootResumeNoticeController(
                 discoverOnWorker()
                 try { offerReminder() } catch (error: Exception) { report(error) }
                 // Notification permission is independent of the visible-Activity route.
-                if (!resumeStarted && !dismissed.get() && !automaticStatusDismissed.get()) startResume()
+                if (!has(Notice.STARTED) && !dismissed.get() && !automaticStatusDismissed.get()) startResume()
             } catch (error: Exception) {
                 cancelAutomaticResume()
                 try { cancelNotices() } catch (cancelError: Exception) { error.addSuppressed(cancelError) }
@@ -386,7 +386,7 @@ internal class BootResumeNoticeController(
     }
 
     private fun startResume() {
-        resumeStarted = true
+        record(Change.START)
         val owner = AutomaticResume()
         activeResume.set(owner)
         try {
@@ -436,7 +436,7 @@ internal class BootResumeNoticeController(
         if (notice.intentCleared && mayPublish(owner, notice)) {
             try {
                 cancel()
-                reminderPosted = false
+                record(Change.MANUAL, false)
                 refreshProof()
             } catch (error: Exception) { report(error) }
         }
@@ -453,10 +453,9 @@ internal class BootResumeNoticeController(
         owner.terminal.get().let { it == null || it === notice }
 
     private fun offerReminder(replace: Boolean = false) {
-        if (!discoveryCompleted || dismissed.get() || reminderPosted || automaticPosted == true ||
-            (!replace && reminderOffered) || !deliveryAvailable()) return
-        reminderOffered = true
-        if (!dismissed.get()) reminderPosted = post()
+        if (!has(if (replace) Notice.REPLACE else Notice.OFFER) || dismissed.get() || !deliveryAvailable()) return
+        record(Change.OFFER)
+        if (!dismissed.get()) record(Change.MANUAL, post())
         refreshProof()
     }
 
@@ -465,23 +464,23 @@ internal class BootResumeNoticeController(
         // Unknown registry state cannot license a second boot notice in the other channel.
         // Keep the helper independent, and retry discovery at the next notice transition.
         discoverOnWorker()
-        if (!discoveryCompleted || !mayPublish(owner, notice)) return
+        if (!has(Notice.KNOWN) || !mayPublish(owner, notice)) return
         try {
             if (automaticDeliveryAvailable()) {
-                if (automaticPosted == true) retireAutomaticNotice()
-                if (reminderPosted) {
+                if (has(Notice.AUTOMATIC)) retireAutomaticNotice()
+                if (has(Notice.MANUAL)) {
                     cancel()
-                    reminderPosted = false
+                    record(Change.MANUAL, false)
                 }
                 if (!mayPublish(owner, notice)) return
-                automaticPosted = true // A throwing notify call can leave either owned slot present.
+                record(Change.RESERVE) // A throwing notify call can leave either owned slot present.
                 automaticNoticeOwner = owner
                 if (postAutomatic(notice)) {
-                    automaticFailureClearedIntent = (notice as? BootAutomaticNotice.Failed)?.intentCleared == true
+                    record(Change.DELIVERED, (notice as? BootAutomaticNotice.Failed)?.intentCleared == true)
                     return
                 }
             }
-            if (automaticPosted == true) retireAutomaticNotice()
+            if (has(Notice.AUTOMATIC)) retireAutomaticNotice()
             offerFallback(owner, notice)
         } catch (error: Exception) {
             try {
@@ -541,16 +540,13 @@ internal class BootResumeNoticeController(
     private fun retireAutomaticNotice() {
         cancelAutomatic()
         automaticNoticeOwner = null
-        automaticPosted = false
-        automaticFailureClearedIntent = false
+        record(Change.RETIRE)
     }
 
     private fun cancelNotices() {
         try { cancel() } finally {
-            reminderPosted = false
+            record(Change.MANUAL, false)
             try { retireAutomaticNotice() } finally { refreshProof() }
         }
     }
-
-    private fun refreshProof() { awaitingCaptureProof = reminderPosted || automaticPosted == true }
 }

@@ -99,6 +99,7 @@ internal class NativeLibraryController(
     private val selectedIds = ObservedRecordingMap { selectionSnapshot = null; invalidate() }
     private val pendingDeletions = ObservedRecordingMap(::visibleChanged)
     private val localTrimBusyOwners = mutableMapOf<Any, String>()
+    private var localTrimBusyIds = emptySet<String>()
     private val deletionState = LibraryDeletionState()
     private var checkingDeletionConsent by observed(false)
     private var leftDuringDeletionCheck = false
@@ -440,7 +441,7 @@ internal class NativeLibraryController(
         }
         publish(NativeLibraryPresentation(
             list = LibraryNativeListState(lastListItems, selection, selected,
-                activeMutationRecordingIds, localTrimBusyOwners.values.toSet(), expandedRecordingOwner,
+                activeMutationRecordingIds, localTrimBusyIds, expandedRecordingOwner,
                 trimRequestRecordingId, input.active, infoRecording?.id, renameRecording?.id, playingRecording,
                 waveformReadAllowed = automaticPlaybackOwner == null ||
                     expandedRecordingOwner !== automaticPlaybackOwner || waveformCatalogReady),
@@ -463,9 +464,12 @@ internal class NativeLibraryController(
     fun localBusy(recordingId: String, busy: Boolean, lease: Any = recordingId) {
         val changed = if (busy) localTrimBusyOwners.put(lease, recordingId) != recordingId
             else localTrimBusyOwners.remove(lease) != null
-        if (changed) invalidate()
+        if (changed) {
+            localTrimBusyIds = localTrimBusyOwners.values.toSet()
+            invalidate()
+        }
     }
-    private fun isLocallyBusy(recordingId: String): Boolean = recordingId in localTrimBusyOwners.values
+    private fun isLocallyBusy(recordingId: String): Boolean = recordingId in localTrimBusyIds
     private fun expandedTrimSaveInFlight(): Boolean =
         expandedRecordingOwner?.recordingId?.let(::isLocallyBusy) == true
 
@@ -615,24 +619,24 @@ internal class NativeLibraryController(
 
     private fun restorePlayingRecordingOnOpen(visible: List<RecordingEntity>) {
         val opening = openingPlayback ?: return
-        if (!input.active) return
         val playback = playbackState.value
         val source = opening.recording
-        if (source == null || !playback.playing || !playback.matches(source) ||
-            playback.generation != opening.generation ||
-            playback.transportIntentRevision != opening.transportIntentRevision ||
-            expandedRecordingOwner != null || renameRecording != null || infoRecording != null ||
-            contextMenuRecordingId != null || selectedIds.isNotEmpty() || trimRequestRecordingId != null) {
-            cancelPlaybackRestore()
-            return
+        val plan = LibraryRouter.route(0x4c530002, (if (input.active) 1 else 0) or
+            (if (playback.playing) 2 else 0) or (if (source != null && playback.matches(source)) 4 else 0) or
+            (if (playback.generation == opening.generation) 8 else 0) or
+            (if (playback.transportIntentRevision == opening.transportIntentRevision) 16 else 0) or
+            (if (expandedRecordingOwner != null) 32 else 0) or (if (renameRecording != null) 64 else 0) or
+            (if (infoRecording != null) 128 else 0) or (if (contextMenuRecordingId != null) 256 else 0) or
+            (if (selectedIds.isNotEmpty()) 512 else 0) or (if (trimRequestRecordingId != null) 1024 else 0) or
+            (if (playbackRestoreCatalog === visible) 2048 else 0) or (if (playbackRestoreRefreshFinished) 4096 else 0))
+        when (plan) {
+            0 -> return
+            1 -> return cancelPlaybackRestore()
         }
-        // A cheap catalog miss may recover on the first authoritative refresh. Other UI
-        // publications reuse this same list and must not scan it again while waiting.
-        if (playbackRestoreCatalog === visible && !playbackRestoreRefreshFinished) return
         playbackRestoreCatalog = visible
         val recording = visible.firstOrNull(playback::matches)
         if (recording == null) {
-            if (playbackRestoreRefreshFinished) cancelPlaybackRestore()
+            if (plan == 3) cancelPlaybackRestore()
             return
         }
         cancelPlaybackRestore()

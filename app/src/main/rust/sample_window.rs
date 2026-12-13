@@ -320,3 +320,114 @@ pub unsafe extern "system" fn boot_query(
     (jni.set_long_region)(env, state, 0, 5, words.as_ptr());
     result as u8
 }
+
+// BootResumeNoticeController.Change -> Notice. The registry can be stale:
+// local retirement (including before discovery) takes priority over its auto slot.
+// Offering and publishing are separate commits; notify() may fail after a partial
+// write, in which case the provisional automatic slot must still be cancelled.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootNotice"]
+pub extern "system" fn boot_notice(
+    _: Env, _: Object, previous: i32, event: i32, value: u8, automatic: u8,
+) -> i32 {
+    const KNOWN: i32 = 1;
+    const MANUAL: i32 = 2;
+    const AUTO: i32 = 4;
+    const FAILED_STOP: i32 = 8;
+    const STARTED: i32 = 16;
+    const OFFER: i32 = 32;
+    const REPLACE: i32 = 64;
+    const PROOF: i32 = 128;
+    const OFFERED: i32 = 256;
+    const LOCAL: i32 = 512;
+
+    let mut state = previous & !(OFFER | REPLACE | PROOF);
+    match event {
+        0 => {
+            state |= KNOWN;
+            if value != 0 { state |= MANUAL | OFFERED; }
+            if state & LOCAL == 0 && automatic != 0 { state |= AUTO; }
+        }
+        1 => state |= STARTED,
+        2 => state |= OFFERED,
+        3 if value != 0 => state |= MANUAL,
+        3 => state &= !MANUAL,
+        4 => state |= AUTO | LOCAL,
+        5 if value != 0 => state |= FAILED_STOP,
+        5 => state &= !FAILED_STOP,
+        6 => state = (state | LOCAL) & !(AUTO | FAILED_STOP),
+        _ => return previous,
+    }
+    if state & (MANUAL | AUTO) != 0 {
+        state |= PROOF;
+    } else if state & KNOWN != 0 {
+        state |= REPLACE;
+        if state & OFFERED == 0 { state |= OFFER; }
+    }
+    state
+}
+
+// A single elapsed-time window starts on the first ready screen. Waiting for
+// unlock never advances backoff or extends an existing deadline.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootDeadline"]
+pub extern "system" fn boot_deadline(_: Env, _: Object, now: i64) -> i64 {
+    now.saturating_add(60_000)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootDelay"]
+pub extern "system" fn boot_delay(_: Env, _: Object, deadline: i64, now: i64, launches: i32) -> i64 {
+    let delay = (1000_i64 << launches.clamp(0, 4)).min(15_000);
+    deadline.saturating_sub(now).clamp(0, delay)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootAllowance"]
+pub extern "system" fn boot_allowance(_: Env, _: Object, left: i64, pending: u8) -> i64 {
+    left.min(if pending != 0 { 2_000 } else { 15_000 })
+}
+
+// A pre-creation callback is never deliverable, even though the Handler still
+// owes the whole delay. Elapsed realtime, not message delivery, owns expiry.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootRemaining"]
+pub extern "system" fn boot_remaining(_: Env, _: Object, created: i64, timeout: i64, now: i64) -> i64 {
+    let age = now.wrapping_sub(created);
+    if age < 0 { -1 } else { timeout.saturating_sub(age).max(0) }
+}
+
+// BootResumeActivityAdmission.Event. Bit zero reports success. A pending
+// bind must recheck opt-in; post-bind PCM belongs to that accepted binding.
+// Stale bind/confirm callbacks cannot abandon a different, later phase.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootAdmission"]
+pub extern "system" fn boot_admission(
+    env: Env, this: Object, mut state: i32, event: i32, created: i64, timeout: i64,
+    now: i64, visible: u8, allowed: u8,
+) -> i32 {
+    const ADMITTED: i32 = 1;
+    const BOUND: i32 = 2;
+    const CONFIRMED: i32 = 4;
+    const OBSERVED: i32 = 8;
+    const ABANDONED: i32 = 16;
+    if (event == 4 && state & (ADMITTED | BOUND) != ADMITTED)
+        || (event == 5 && state & (BOUND | CONFIRMED) != BOUND) {
+        return state << 1;
+    }
+    if event == 6 || allowed == 0 || boot_remaining(env, this, created, timeout, now) <= 0
+        || (event == 2 && state & OBSERVED != 0) {
+        state |= ABANDONED;
+    }
+    let accepted = if state & ABANDONED != 0 {
+        event == 2
+    } else {
+        match event {
+            0 => true,
+            1 | 3 if visible != 0 => {
+                state |= OBSERVED;
+                let fresh = state & ADMITTED == 0;
+                if event == 3 { state |= ADMITTED; }
+                event == 1 || fresh
+            }
+            4 if visible != 0 => { state |= BOUND; true }
+            5 => { state |= CONFIRMED; true }
+            _ => false,
+        }
+    };
+    (state << 1) | i32::from(accepted)
+}

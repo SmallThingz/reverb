@@ -46,4 +46,19 @@ fun main() {
     for (facts in 0..2047) println(LibraryRouter.route(0x484f0001, facts))
     for (facts in 0..1023) for (sequence in -1L..1L)
         println(LibraryRouter.homeSnapshot(1, 1, sequence, 0, facts))
+    for (saved in 0L..15L) {
+        val initial = LibraryRouter.navigate(saved, 0, -1, 0f, 0f)
+        for (event in intArrayOf(0, 1, 2, 4, 8, 1001, 1002, 1003, 1004)) {
+            val state = LibraryRouter.navigate(initial, event, -1, 52f, 100f)
+            println(state)
+            for (bits in 0..63) {
+                val facts = (bits and 15) or ((bits and 48) shl 4)
+                println(LibraryRouter.navigate(state, 0x4c590001, facts, 0f, 0f))
+            }
+        }
+    }
+    for (facts in 0..8191) {
+        println(LibraryRouter.route(0x4c530001, facts))
+        println(LibraryRouter.route(0x4c530002, facts))
+    }
 }

@@ -143,6 +143,32 @@ class RecordingTileDeliveryTest {
     }
 
     @Test
+    fun staleObservationCannotOverrideTwoPendingClearsOrRefreshTheirCounters() {
+        val cache = RecordingQuickTileStateCache
+        val owner = Any()
+        cache.beginRuntime(owner)
+        @Suppress("UNCHECKED_CAST")
+        val pending = cache.javaClass.getDeclaredField("pendingClears").apply { isAccessible = true }
+            .get(cache) as MutableMap<ReverbService.BufferSlot, RecordingTileClearToken>
+        check(pending.isEmpty())
+        try {
+            ReverbService.BufferSlot.entries.forEach { pending[it] = RecordingTileClearToken(it) }
+            val observed = running.copy(durationCountersKnown = true, oneShotSeconds = 5f, oneShotFull = true)
+            val generation = cache.observationGeneration()
+            assertFalse(cache.publish(Any(), observed, generation, true))
+            assertFalse(cache.publish(owner, observed, generation - 1L, true))
+            assertTrue(cache.publish(owner, observed))
+            assertEquals(observed.copy(oneShotFull = false, oneShotSeconds = 0f, loopingSeconds = 0f), cache.readNonBlocking())
+            assertTrue(cache.publish(owner, observed, generation, true))
+            assertSame(observed, cache.readNonBlocking())
+            assertTrue(cache.publish(owner, running))
+            assertEquals(running.copy(oneShotSeconds = 5f, oneShotFull = true), cache.readNonBlocking())
+        } finally {
+            pending.clear()
+        }
+    }
+
+    @Test
     fun stoppedCacheFromBeforeMarkerInstallationCannotRetireTheMarker() {
         val owner = Any()
         RecordingQuickTileStateCache.beginRuntime(owner)

@@ -263,13 +263,22 @@ internal class ReverbLibraryScreenContent(
         // still reconciles admission, toolbar/environment and callbacks through the normal path.
         val progressOnly = nodeInput === input && libraryOnlySaveProgressChanged(presentation, value)
         nodeInput = input
+        presentation = value
+        // A bare progress tick changes neither leaf membership nor callbacks.
+        // Leave deferred reveals and menu/rename work on the complete path.
+        if (progressOnly && listVisible && !pendingRevealNeedsReconciliation &&
+            playbackReveal.pendingRecordingId == null && value.menuRecording == null &&
+            value.renameRecording == null && value.infoRecording == null &&
+            list.publishProgress(value.list.items)) {
+            transientStateChanged(value)
+            return
+        }
         val model = LibraryChrome.project(chrome, value.selectedCount, value.selectionHasBusyMutation,
             value.acceptsDeletions, input.hasIncidents, input.showNormalTopBar, value.list.items.isEmpty(),
             value.loadFailed, value.hasLoaded, value.isRefreshing, input.owner.active,
             value.list.expandedOwner != null || value.renameRecording != null || value.infoRecording != null,
             value.undo != null)
         chrome = model
-        presentation = value
         if (pendingRevealNeedsReconciliation && value.hasLoaded) {
             // Restoring this UI request must never replay the already-consumed transport command.
             if (value.recordings.none { it.id == playbackReveal.pendingRecordingId }) playbackReveal.clearPending()

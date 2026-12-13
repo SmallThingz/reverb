@@ -9,6 +9,12 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x484f_0001 {
         return reverb_ui::home::surface(flags);
     }
+    if gesture == 0x4c53_0001 {
+        return reverb_ui::library_rows::delta(flags);
+    }
+    if gesture == 0x4c53_0002 {
+        return reverb_ui::library_rows::reopen(flags);
+    }
     if gesture == 0x4c53_0000 {
         return reverb_ui::library_chrome::pending(flags);
     }
@@ -121,6 +127,7 @@ pub extern "C" fn reverb_library_reveal(begin: u8, matches: u8, current: u8, sup
 #[no_mangle]
 pub extern "C" fn reverb_main_navigate(state: i64, event: i32, target: i32, a: f32, b: f32) -> i64 {
     if event == 0x4c59_0000 { return reverb_ui::layers::project(target); }
+    if event == 0x4c59_0001 { return i64::from(reverb_ui::main_screen::surfaces(state, target)); }
     reverb_ui::main_screen::navigate(state, event, target, a, b)
 }
 

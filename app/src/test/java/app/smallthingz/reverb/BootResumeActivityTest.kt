@@ -325,6 +325,22 @@ class BootResumeActivityTest {
         assertEquals(null, owner.claim(boot.id, 120L, 4L))
     }
 
+    @Test fun earlyOrRepeatedDeliveryCannotConfirmASecondBinding() {
+        val launch = BootResumeLaunch("boot", 400L, { true }, timeoutMillis = 300L)
+        assertFalse(launch.deliverable(399L))
+        assertTrue(launch.deliverable(400L))
+        assertFalse(launch.deliverable(700L))
+        val admission = BootResumeActivityAdmission(400L, launch.timeoutMillis)
+        assertEquals(300L, admission.remainingMillis(399L))
+        assertFalse(admission.withinDeadline(399L))
+        assertTrue(admission.admit(true, 401L))
+        assertTrue(admission.acceptServiceBind(true, true, 410L))
+        assertFalse(admission.acceptServiceBind(false, false, 411L))
+        assertTrue(admission.confirmCapture(699L) {
+            assertFalse(admission.confirmCapture(699L) { error("re-entrant proof") })
+        })
+    }
+
     @Test fun pendingLaunchTimeoutDoesNotReleaseAClaimedWindow() {
         val owner = BootResumeLaunchOwner()
         val first = BootResumeLaunch("first", 100L, { true })

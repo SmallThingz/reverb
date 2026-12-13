@@ -266,6 +266,22 @@ class RecordingTileCaptureTransitionTest {
     }
 
     @Test
+    fun explicitSourceRemovalWinsEvenAtTheFinalRetryBoundary() {
+        val controller = RecordingTileHandoffController()
+        val observation = controller.beginObservation(source)
+        val handoff = beginObservedHandoff(controller)
+        repeat(49) {
+            assertEquals(RecordingTileHandoffRefresh.SOURCE_RETRY,
+                controller.nextRefresh(handoff, snapshot(2L), 2L))
+        }
+        controller.observeRemoved(observation)
+        assertEquals(RecordingTileHandoffRefresh.TARGET_ONLY,
+            controller.nextRefresh(handoff, snapshot(2L), 2L))
+        assertEquals(49, handoff.sourceRefreshAttempts)
+        assertNull(controller.pending)
+    }
+
+    @Test
     fun unknownPresentAndDestroyedWithoutRemovalRetainTheSameBoundedFallback() {
         for (mode in 0..3) {
             val controller = RecordingTileHandoffController()

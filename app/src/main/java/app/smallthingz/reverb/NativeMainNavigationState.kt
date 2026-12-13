@@ -32,6 +32,20 @@ internal typealias NativeMainFeedbackPlacement = smallthingz.ui.reverb.ReverbMai
     )
 }
 
+/** A visual reveal does not admit keyboard, pointer or accessibility input. */
+@JvmInline internal value class MainSurfacePlan(val bits: Int) {
+    val admission get() = bits and 255
+    val home get() = bits and 1 != 0
+    val settings get() = bits and 2 != 0
+    val library get() = bits and 4 != 0
+    val toolbar get() = bits and 8 != 0
+    val settingsShown get() = bits and 16 != 0
+    val libraryShown get() = bits and 32 != 0
+    val mountSettings get() = bits and 256 != 0
+    val mountLibrary get() = bits and 512 != 0
+    val saveFeedback get() = bits and 1024 != 0
+}
+
 // Wire flags and events in reverb_ui::main_screen. Never saved as a packed word.
 private const val SETTINGS = 1
 private const val LIBRARY = 2
@@ -96,8 +110,6 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
         private set
     var libraryDragProgress = 0f
         private set
-    private var settingsRetained = false
-    private var libraryRetained = false
 
     val incidentsOverlayVisible get() = has(OVERLAY)
     val settingsBackEnabled get() = has(SETTINGS_ACTIVE)
@@ -146,19 +158,21 @@ internal class NativeMainNavigationState(restored: NativeMainSavedNavigation = N
 
     fun libraryTarget() = if (dragTarget == NativeMainPanel.LIBRARY) libraryDragProgress else if (showLibrary) 1f else 0f
 
-    fun retainSettings(progress: Float): Boolean {
-        settingsRetained = shouldComposeMainPanel(settingsRetained,
-            showSettings || dragTarget == NativeMainPanel.SETTINGS, progress)
-        return settingsRetained
-    }
-    fun retainLibrary(progress: Float): Boolean {
-        libraryRetained = shouldComposeMainPanel(libraryRetained,
-            showLibrary || dragTarget == NativeMainPanel.LIBRARY, progress)
-        return libraryRetained
-    }
+    private var surfaceKey = -1
+    private var current = MainSurfacePlan(0)
 
-    fun saveFeedbackVisible(settingsSettledProgress: Float, librarySettledProgress: Float): Boolean =
-        homeGesturesEnabled && dragTarget == null && settingsSettledProgress == 0f && librarySettledProgress == 0f
+    fun surfaces(settingsProgress: Float, libraryProgress: Float, modal: Boolean = false): MainSurfacePlan {
+        val facts = (if (modal) 1 else 0) or (if (settingsProgress > 0f) 2 else 0) or
+            (if (libraryProgress > 0f) 4 else 0) or (if (settingsProgress == 0f && libraryProgress == 0f) 8 else 0)
+        val key = (state.toInt() shl 4) or facts
+        if (key != surfaceKey) {
+            // Only the two mount leases survive a projection. Never serialize them.
+            val input = facts or (current.bits and 768)
+            current = MainSurfacePlan(LibraryRouter.navigate(state, 0x4c590001, input, 0f, 0f).toInt())
+            surfaceKey = key
+        }
+        return current
+    }
 
     // A normal motion frame changes neither membership nor placement. Cache
     // the discrete projection, never the fractional progress or View handles.

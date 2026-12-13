@@ -210,7 +210,6 @@ class BootResumeActivity : ComponentActivity() {
 
     companion object {
         private const val EXTRA_LAUNCH = "boot-resume-launch"
-        private const val TIMEOUT_MILLIS = 15_000L
         private val launchOwner = BootResumeLaunchOwner()
         private val launchHandler = Handler(Looper.getMainLooper())
         private val startedMains = StartedMainOwners()
@@ -250,7 +249,7 @@ class BootResumeActivity : ComponentActivity() {
             val now = SystemClock.elapsedRealtime()
             if (now >= deadline || !allowed()) return
             val token = BootResumeLaunch(UUID.randomUUID().toString(), now, allowed, startedMains.visibilityRevision,
-                minOf(TIMEOUT_MILLIS, deadline - now), cancel, captureBindingAccepted)
+                CapturePolicy.bootAllowance(deadline - now, false), cancel, captureBindingAccepted)
             if (!launchOwner.reserve(token)) return
             launchHandler.postDelayed({ launchOwner.expirePending(token) }, token.pendingTimeoutMillis)
             launchHandler.post {
@@ -276,11 +275,11 @@ class BootResumeActivity : ComponentActivity() {
 }
 
 internal class BootResumeLaunch(val id: String, val createdAtMillis: Long, val allowed: () -> Boolean,
-    val mainVisibilityRevision: Long = 0L, val timeoutMillis: Long = 15_000L, val cancelSession: () -> Unit = {},
+    val mainVisibilityRevision: Long = 0L, val timeoutMillis: Long = CapturePolicy.bootAllowance(Long.MAX_VALUE, false), val cancelSession: () -> Unit = {},
     val captureBindingAccepted: () -> Unit = {}) {
-    val pendingTimeoutMillis = minOf(2_000L, timeoutMillis)
+    val pendingTimeoutMillis = CapturePolicy.bootAllowance(timeoutMillis, true)
     fun current(visibleMainRevision: Long): Boolean = allowed() && mainVisibilityRevision == visibleMainRevision
-    fun deliverable(now: Long): Boolean = now - createdAtMillis in 0L until pendingTimeoutMillis
+    fun deliverable(now: Long): Boolean = CapturePolicy.bootRemaining(createdAtMillis, pendingTimeoutMillis, now) > 0L
 }
 
 /** The worker reserves one token; only main may claim or retire it. */
@@ -352,47 +351,30 @@ internal class BootResumeContentView(
 
 internal class BootResumeActivityAdmission(
     private val createdAtMillis: Long = 0L,
-    private val timeoutMillis: Long = 15_000L,
+    private val timeoutMillis: Long = CapturePolicy.bootAllowance(Long.MAX_VALUE, false),
 ) {
-    var admitted = false
-        private set
-    var bindAccepted = false
-        private set
-    private var abandoned = false
-    private var foregroundObserved = false
-    var captureConfirmed = false
-        private set
-    fun withinDeadline(nowMillis: Long): Boolean = nowMillis - createdAtMillis in 0L until timeoutMillis
-    fun current(nowMillis: Long, allowed: Boolean = true): Boolean {
-        if (!allowed || !withinDeadline(nowMillis)) abandoned = true
-        return !abandoned
+    private enum class Event { CHECK, FOREGROUND, DEPART, ADMIT, BIND, CONFIRM, ABANDON }
+    private var state = 0
+    val admitted get() = state and 1 != 0
+    val bindAccepted get() = state and 2 != 0
+    val captureConfirmed get() = state and 4 != 0
+
+    private fun step(event: Event, now: Long, visible: Boolean = true, allowed: Boolean = true): Boolean {
+        val result = CapturePolicy.bootAdmission(state, event.ordinal, createdAtMillis, timeoutMillis, now, visible, allowed)
+        state = result ushr 1
+        return result and 1 != 0
     }
-    fun remainingMillis(nowMillis: Long): Long =
-        (timeoutMillis - (nowMillis - createdAtMillis)).coerceIn(0L, timeoutMillis)
-    fun observeForeground(visible: Boolean, nowMillis: Long): Boolean {
-        if (!current(nowMillis) || !visible) return false
-        foregroundObserved = true
-        return true
-    }
-    fun departed(nowMillis: Long): Boolean {
-        if (!current(nowMillis) || foregroundObserved) { abandon(); return true }
-        return false
-    }
-    fun admit(visible: Boolean, nowMillis: Long = 0L): Boolean {
-        if (!observeForeground(visible, nowMillis) || admitted) return false
-        admitted = true
-        return true
-    }
-    fun confirmCapture(nowMillis: Long, finish: () -> Unit): Boolean {
-        if (!bindAccepted || captureConfirmed || !current(nowMillis)) return false
-        captureConfirmed = true
-        finish()
-        return true
-    }
-    fun acceptServiceBind(visible: Boolean, allowed: Boolean, nowMillis: Long): Boolean {
-        if (!admitted || bindAccepted || !current(nowMillis, allowed) || !visible) return false
-        bindAccepted = true
-        return true
-    }
-    fun abandon() { abandoned = true }
+
+    private fun remaining(now: Long) = CapturePolicy.bootRemaining(createdAtMillis, timeoutMillis, now)
+    fun withinDeadline(nowMillis: Long): Boolean = remaining(nowMillis) > 0L
+    fun remainingMillis(nowMillis: Long): Long = remaining(nowMillis).let { if (it < 0L) timeoutMillis else it }
+    fun current(nowMillis: Long, allowed: Boolean = true) = step(Event.CHECK, nowMillis, allowed = allowed)
+    fun observeForeground(visible: Boolean, nowMillis: Long) = step(Event.FOREGROUND, nowMillis, visible)
+    fun departed(nowMillis: Long) = step(Event.DEPART, nowMillis)
+    fun admit(visible: Boolean, nowMillis: Long = 0L) = step(Event.ADMIT, nowMillis, visible)
+    fun acceptServiceBind(visible: Boolean, allowed: Boolean, nowMillis: Long) =
+        step(Event.BIND, nowMillis, visible, allowed)
+    fun confirmCapture(nowMillis: Long, finish: () -> Unit): Boolean =
+        step(Event.CONFIRM, nowMillis).also { if (it) finish() }
+    fun abandon() { step(Event.ABANDON, 0L) }
 }

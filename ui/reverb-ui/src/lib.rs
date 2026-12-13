@@ -6,6 +6,7 @@ pub mod curve;
 pub mod gesture;
 pub mod home;
 pub mod layers;
+pub mod library_rows;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;
@@ -250,6 +251,52 @@ pub mod main_screen {
             if bits & (LIBRARY_ACTIVE | UNDO) != (LIBRARY_ACTIVE | UNDO) { bits |= DELIVERY; }
         }
         (i64::from(code) << 32) | i64::from(bits)
+    }
+
+    /// Surface eligibility is independent of paint opacity. A reveal retains
+    /// the destination, but only a navigation commit can transfer input.
+    pub fn surfaces(state: i64, facts: i32) -> i32 {
+        let bits = state as i32;
+        let home = bits & HOME != 0;
+        let settings = bits & SETTINGS_ACTIVE != 0;
+        let library = bits & (LIBRARY_ACTIVE | SETTINGS) == LIBRARY_ACTIVE;
+        let toolbar = library && facts & 1 == 0;
+        let mount_settings = bits & (SETTINGS | DRAG_SETTINGS) != 0 || facts & (2 | 256) != 0;
+        let mount_library = bits & (LIBRARY | DRAG_LIBRARY) != 0 || facts & (4 | 512) != 0;
+        let feedback = home && bits & DRAG == 0 && facts & 8 != 0;
+        i32::from(home)
+            | (i32::from(settings) << 1)
+            | (i32::from(library) << 2)
+            | (i32::from(toolbar) << 3)
+            | (i32::from(bits & SETTINGS != 0) << 4)
+            | (i32::from(bits & LIBRARY != 0) << 5)
+            | (i32::from(bits & ABOUT != 0) << 6)
+            | (i32::from(bits & OVERLAY != 0) << 7)
+            | (i32::from(mount_settings) << 8)
+            | (i32::from(mount_library) << 9)
+            | (i32::from(feedback) << 10)
+    }
+
+    #[test]
+    fn only_a_committed_surface_or_modal_can_take_input() {
+        for restored in 0..16 {
+            let state = navigate(restored, RESTORE, -1, 0., 0.);
+            let ready = surfaces(state, 8);
+            assert!((ready & 7).count_ones() <= 1);
+            assert_eq!(ready & 8 != 0, ready & 4 != 0);
+            assert_eq!(surfaces(state, 9) & 8, 0);
+            assert_eq!(ready & 1024 != 0, ready & 1 != 0);
+            assert_eq!(surfaces(state, 0) & 1024, 0);
+            for (y, mask) in [(0., 256), (100., 512)] {
+                let preview = navigate(state, START, -1, y, 100.);
+                let first = surfaces(preview, 8);
+                assert_eq!(first & 255, ready & 255);
+                assert_eq!(first & 1024, 0);
+                assert_ne!(first & mask, 0);
+                let cancelled = navigate(preview, CANCEL, -1, 0., 0.);
+                assert_ne!(surfaces(cancelled, first & 768) & mask, 0);
+            }
+        }
     }
 
     #[test]

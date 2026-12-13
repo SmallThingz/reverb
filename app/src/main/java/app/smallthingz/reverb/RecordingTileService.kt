@@ -64,6 +64,17 @@ private object TilePolicy {
 
     fun runtime(intent: Boolean, active: Boolean, pending: Boolean): Int =
         get(336, intent.bit(1) or active.bit(2) or pending.bit(4))
+
+    fun accepts(blocked: Boolean, owned: Boolean, current: Boolean): Boolean =
+        get(344, blocked.bit(1) or owned.bit(2) or current.bit(4)) != 0
+
+    fun publishFallback(stopped: Boolean, identical: Boolean): Boolean =
+        get(352, stopped.bit(1) or identical.bit(2)) != 0
+
+    fun retry(removed: Boolean, attempts: Int): RecordingTileHandoffRefresh {
+        val last = attempts >= get(356, 0)
+        return RecordingTileHandoffRefresh.entries[get(357, removed.bit(1) or last.bit(2))]
+    }
 }
 
 internal enum class RecordingTileUiState {
@@ -205,7 +216,7 @@ internal fun tileHydrationCanApply(
     currentGeneration: Long,
     expectedSnapshot: RecordingTileSnapshot?,
     currentSnapshot: RecordingTileSnapshot?,
-): Boolean = expectedGeneration == currentGeneration && currentSnapshot === expectedSnapshot
+): Boolean = TilePolicy.accepts(false, currentSnapshot === expectedSnapshot, expectedGeneration == currentGeneration)
 
 internal data class OneShotFullPreferenceRollbackToken(
     val runtimeGeneration: Long,
@@ -261,7 +272,7 @@ internal fun recordingTileSnapshotMayPublish(
     serviceDestroying: Boolean,
     sampledCommandGeneration: Long,
     currentCommandGeneration: Long,
-): Boolean = !serviceDestroying && sampledCommandGeneration == currentCommandGeneration
+): Boolean = TilePolicy.accepts(serviceDestroying, true, sampledCommandGeneration == currentCommandGeneration)
 
 internal class RecordingTileHandoff(
     val source: ReverbService.BufferSlot,
@@ -369,16 +380,10 @@ internal class RecordingTileHandoffController {
             if (pending === expected) expected.sourceRefreshScheduled = false
             return null
         }
-        if (sourceWasRemoved(handoff.source)) {
-            pending = null
-            return RecordingTileHandoffRefresh.TARGET_ONLY
-        }
-        handoff.sourceRefreshAttempts++
-        if (handoff.sourceRefreshAttempts >= 50) {
-            pending = null
-            return RecordingTileHandoffRefresh.FULL_REFRESH
-        }
-        return RecordingTileHandoffRefresh.SOURCE_RETRY
+        val action = TilePolicy.retry(sourceWasRemoved(handoff.source), handoff.sourceRefreshAttempts)
+        if (action != RecordingTileHandoffRefresh.TARGET_ONLY) handoff.sourceRefreshAttempts++
+        if (action != RecordingTileHandoffRefresh.SOURCE_RETRY) pending = null
+        return action
     }
 }
 
@@ -435,15 +440,9 @@ internal object RecordingQuickTileStateCache {
         durationsObserved: Boolean = false,
     ): Boolean {
         synchronized(stateLock) {
-            if (runtimeOwner !== owner || runtimeOwnerStopped) return false
-            if (expectedGeneration != null && expectedGeneration != completedClearGeneration) return false
-            if (durationsObserved && snapshot.durationCountersKnown) {
-                pendingClears.values.forEach {
-                    it.observed = snapshot
-                    it.oneShotFull = snapshot.oneShotFull
-                }
-            }
-            cachedSnapshot = applyPendingClears(snapshot)
+            if (!TilePolicy.accepts(runtimeOwnerStopped, runtimeOwner === owner,
+                    expectedGeneration == null || expectedGeneration == completedClearGeneration)) return false
+            cachedSnapshot = applyPendingClears(snapshot, durationsObserved)
             stateGeneration++
             runtimeAuthoritative = true
             return true
@@ -475,8 +474,8 @@ internal object RecordingQuickTileStateCache {
         preferences.contains(PrefKey.QUICK_TILE_ONE_SHOT_FULL.name)
         synchronized(oneShotFullPreferenceLock) {
             synchronized(stateLock) {
-                if (runtimeOwner !== owner || runtimeOwnerStopped) return
-                if (expectedGeneration != null && expectedGeneration != oneShotClearGeneration) return
+                if (!TilePolicy.accepts(runtimeOwnerStopped, runtimeOwner === owner,
+                        expectedGeneration == null || expectedGeneration == oneShotClearGeneration)) return
                 pendingClears[ReverbService.BufferSlot.ONE_SHOT]?.oneShotFull = full
                 observeRuntimeOneShotFullLocked(preferences, full)
             }
@@ -553,32 +552,7 @@ internal object RecordingQuickTileStateCache {
             // Duration cache is convenience state. Keep the latest live counters, but resolve
             // enabled/full/destination from durable settings off UI/audio threads.
             if (persistLatestDurations) persistOwnedDurations(appContext, expectedOwner)
-            val persisted = runCatching { readPersisted(appContext) }.getOrNull()
-                ?: return@execute
-            var hydrated = stoppedRecordingTileSnapshot(persisted, stopped)
-            val accepted = synchronized(stateLock) {
-                if (runtimeAuthoritative || !tileHydrationCanApply(
-                        expectedGeneration = expectedGeneration,
-                        currentGeneration = stateGeneration,
-                        expectedSnapshot = stopped,
-                        currentSnapshot = cachedSnapshot,
-                    )
-                ) {
-                    false
-                } else {
-                    hydrated = applyPendingClears(hydrated)
-                    cachedSnapshot = hydrated
-                    stateGeneration++
-                    runtimeAuthoritative = false
-                    true
-                }
-            }
-            if (accepted) {
-                RecordingQuickTiles.refreshCachedSnapshot(
-                    context = appContext,
-                    requestSystemRefresh = true,
-                )
-            }
+            hydrate(appContext, expectedGeneration, stopped, afterStop = true)
         }
         return stopped
     }
@@ -596,43 +570,25 @@ internal object RecordingQuickTileStateCache {
             if (hydrationGeneration == expectedGeneration) return
             hydrationGeneration = expectedGeneration
         }
-        persistedReadExecutor.execute {
-            val persisted = runCatching { readPersisted(appContext) }.getOrNull()
-            if (persisted == null) {
-                synchronized(stateLock) {
-                    if (hydrationGeneration == expectedGeneration) hydrationGeneration = null
-                }
-                return@execute
-            }
-            var hydrated: RecordingTileSnapshot = persisted
-            val accepted = synchronized(stateLock) {
-                hydrated = applyPendingClears(persisted)
-                if (hydrationGeneration == expectedGeneration) hydrationGeneration = null
-                if (runtimeAuthoritative || !tileHydrationCanApply(
-                        expectedGeneration = expectedGeneration,
-                        currentGeneration = stateGeneration,
-                        expectedSnapshot = expectedSnapshot,
-                        currentSnapshot = cachedSnapshot,
-                    ) || cachedSnapshot == hydrated
-                ) {
-                    // SystemUI can start listening again after requestListeningState().
-                    // Republishing identical persisted state would request another refresh,
-                    // which hydrates again forever even with no recorder or visible tiles.
-                    false
-                } else {
-                    cachedSnapshot = hydrated
-                    stateGeneration++
-                    runtimeAuthoritative = false
-                    true
-                }
-            }
-            if (accepted) {
-                RecordingQuickTiles.refreshCachedSnapshot(
-                    context = appContext,
-                    requestSystemRefresh = true,
-                )
-            }
+        persistedReadExecutor.execute { hydrate(appContext, expectedGeneration, expectedSnapshot, afterStop = false) }
+    }
+
+    private fun hydrate(context: Context, generation: Long, expected: RecordingTileSnapshot?, afterStop: Boolean) {
+        val persisted = runCatching { readPersisted(context) }.getOrNull()
+        synchronized(stateLock) {
+            // A Stop owns no ordinary hydration ticket; never release a later listener's claim.
+            if (!afterStop && hydrationGeneration == generation) hydrationGeneration = null
+            if (persisted == null || runtimeAuthoritative ||
+                !tileHydrationCanApply(generation, stateGeneration, expected, cachedSnapshot)) return
+            val fallback = if (afterStop) stoppedRecordingTileSnapshot(persisted, expected) else persisted
+            val hydrated = applyPendingClears(fallback)
+            // An unchanged listening-session replay must not wake SystemUI, which can request
+            // another listening session immediately. Stop still publishes its terminal generation.
+            if (!TilePolicy.publishFallback(afterStop, cachedSnapshot == hydrated)) return
+            cachedSnapshot = hydrated
+            stateGeneration++
         }
+        RecordingQuickTiles.refreshCachedSnapshot(context, requestSystemRefresh = true)
     }
 
     private fun readPersisted(context: Context): RecordingTileSnapshot {
@@ -654,17 +610,24 @@ internal object RecordingQuickTileStateCache {
         )
     }
 
-    private fun applyPendingClears(snapshot: RecordingTileSnapshot): RecordingTileSnapshot =
-        pendingClears.values.fold(snapshot) { current, clear ->
-            val observed = clear.observed
-            when (clear.buffer) {
-                ReverbService.BufferSlot.ONE_SHOT -> current.copy(
-                    oneShotSeconds = observed?.oneShotSeconds ?: 0f,
-                    oneShotFull = clear.oneShotFull,
-                )
-                ReverbService.BufferSlot.LOOPING -> current.copy(loopingSeconds = observed?.loopingSeconds ?: 0f)
-            }
+    private fun applyPendingClears(snapshot: RecordingTileSnapshot, observed: Boolean = false): RecordingTileSnapshot {
+        // Usually empty. Never allocate EnumMap iterators on periodic recorder publications.
+        if (pendingClears.isEmpty()) return snapshot
+        val one = pendingClears[ReverbService.BufferSlot.ONE_SHOT]
+        val loop = pendingClears[ReverbService.BufferSlot.LOOPING]
+        if (observed && snapshot.durationCountersKnown) {
+            one?.observed = snapshot
+            one?.oneShotFull = snapshot.oneShotFull
+            loop?.observed = snapshot
+            loop?.oneShotFull = snapshot.oneShotFull
+            return snapshot
         }
+        return snapshot.copy(
+            oneShotSeconds = if (one == null) snapshot.oneShotSeconds else one.observed?.oneShotSeconds ?: 0f,
+            oneShotFull = one?.oneShotFull ?: snapshot.oneShotFull,
+            loopingSeconds = if (loop == null) snapshot.loopingSeconds else loop.observed?.loopingSeconds ?: 0f,
+        )
+    }
 
     fun beginBufferClear(owner: Any, bufferSlot: ReverbService.BufferSlot): RecordingTileClearToken? =
         synchronized(stateLock) {

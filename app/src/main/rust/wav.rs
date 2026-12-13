@@ -1,5 +1,14 @@
 //! Canonical RIFF bytes for initial writes, finalization and interrupted-save proofs.
 //! Input format is PcmSampleFormat.storageCode (not the enum ordinal).
+pub(crate) fn layout(format: i32) -> Option<(u16, u16, usize)> {
+    match format {
+        1 => Some((1, 1, 44)),
+        2 => Some((2, 1, 44)),
+        3 => Some((4, 3, 58)),
+        _ => None,
+    }
+}
+
 pub(crate) fn reverb_wav_header(
     rate: i32,
     channels: i32,
@@ -7,12 +16,7 @@ pub(crate) fn reverb_wav_header(
     bytes: i64,
     out: &mut [u8; 58],
 ) -> i32 {
-    let (width, tag, size): (u16, u16, usize) = match format {
-        1 => (1, 1, 44),
-        2 => (2, 1, 44),
-        3 => (4, 3, 58),
-        _ => return 0,
-    };
+    let Some((width, tag, size)) = layout(format) else { return 0; };
     if rate <= 0 || !(1..=2).contains(&channels) {
         return 0;
     }

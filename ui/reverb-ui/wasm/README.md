@@ -86,6 +86,21 @@ flags and the held distance and delta in a/b; high/low words give raw float
 bits for total distance and visible offset. Event 3 re-anchors predictive
 Back with the raw float bits of progress in flags and held/anchor in a/b.
 
+`main_navigate(state, event, target, a, b)` accepts a packed i64 returned by
+its previous call. Restore (0) reads saved Settings, Library, Incidents and
+About bits 0–3 plus the signed Settings target. Toggle those flags by sending
+a positive (enable) or negative (disable) flag value. Other flags: 16 incident
+motion, 32 selection, 64 expansion, 128 undo. Composite events 1001–1003:
+saved recording, Library to Settings or Incidents. Events 1004–1006: begin
+reveal (Y, height), end (Settings, Library progress), or cancel.
+
+`main_surfaces(state, facts)` takes that navigation state and bits 0–3 for
+inline modal, positive Settings and Library reveals and both settled at zero.
+Carry forward only bits 8–9 (mounted Settings and Library) from prior output.
+Result bits 0–3 admit Home, Settings, Library and toolbar input; bits 4–7
+mark Settings, Library, About and Incidents visually shown. Bit 10 permits
+save feedback. Revealed but uncommitted destinations do not take focus.
+
 `main_layers(facts)` projects the retained shell, not continuous motion. Bits
 0–10 are Settings shown, Library shown, incidents overlay, feedback permitted,
 selection active, positive Library reveal, predictive Back preview, Settings
@@ -142,3 +157,15 @@ by enabled, active recording, one-shot and full in bits 0–3 respectively.
 Home, same state, same environment, alive, attached, blob mounted, connected.
 It returns range Back, entering, freeze source bounds, unchanged Home and
 visualization eligibility in bits 0–4. Use mock data only; no capture APIs.
+
+`library_delta(changes)` takes change bits 0–12: first publication, catalog,
+selection IDs, blocked IDs, selection mode, active, info, rename, expansion,
+owner identity, trim, waveform proof and playing. Result bits 0–2: rediff
+catalog, touch all visible rows, advance binding revision. Bits 3–9 mark
+selection, blocked, expanded, trim, info, rename and playing IDs to refresh.
+
+`library_reopen(facts)` takes synthetic active, playing, matching source,
+generation and intent, existing expansion, rename, info, menu, selection,
+trim, same catalog and completed refresh bits, in that order. Returns wait
+(0), cancel (1), inspect provisional rows (2), inspect final rows (3).
+This can only restore a row, never initiate playback.

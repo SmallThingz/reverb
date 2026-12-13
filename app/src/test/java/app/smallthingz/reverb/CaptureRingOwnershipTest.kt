@@ -182,6 +182,98 @@ class CaptureRingOwnershipTest {
         }
     }
 
+    @Test fun liveLeaseOwnsImmutableBootClockAndVisualizationAcrossHandoffsAndRetirement() {
+        val q = ring()
+        val source = ByteBuffer.allocateDirect(8)
+        fun reserve(n: Long, visual: Long?) = requireNotNull(
+            q.reserveLive(8, CaptureReadStamp(n + 10, n + 20, n + 30, (n % 2).toByte(), 44_100, 1, 2, 2),
+                Long.MIN_VALUE + n, visual)
+        )
+        fun publish(n: Long, visual: Long?): CapturePcmRing.Lease {
+            val live = reserve(n, visual)
+            assertSame(live, live.identity)
+            source.putLong(0, n)
+            assertTrue(q.complete(live, source, 8, Long.MAX_VALUE - n, n, n))
+            return live
+        }
+        val first = publish(1, 1000L)
+        val boot = first.identity
+        val second = publish(2, null)
+        assertNotSame(boot, second.identity)
+        val read = requireNotNull(q.takeForWriter(1))
+        assertSame(first, read)
+        assertTrue(boot.belongsToVisualizationEpoch(1000L))
+        assertFalse(second.identity.belongsToVisualizationEpoch(1000L))
+        assertEquals(1L, ByteBuffer.wrap(q.writerBytes(read)).long)
+        q.completePacket(read)
+        val next = requireNotNull(q.takeForWriter(2))
+        assertThrows(IllegalStateException::class.java) { q.writerBytes(read) }
+        assertSame(second, next)
+        assertEquals(2L, ByteBuffer.wrap(q.writerBytes(next)).long)
+        q.completePacket(next)
+        for (n in 3L..1024L) {
+            val live = publish(n, n)
+            assertNotSame(boot, live.identity)
+            val current = requireNotNull(q.takeForWriter(n))
+            assertSame(live, current)
+            assertEquals(n, ByteBuffer.wrap(q.writerBytes(current)).long)
+            q.completePacket(current)
+        }
+        val last = reserve(1025, 44L)
+        assertThrows(IllegalArgumentException::class.java) { q.complete(first, source, 8, 0, null, 0) }
+        q.stop(false)
+        assertFalse(q.complete(last, source, 8, 0, null, 0))
+        assertTrue(q.retireInput(true))
+        assertEquals(Long.MIN_VALUE + 1, boot.startedAtNanos)
+        assertEquals(11L, boot.inputEpoch)
+        assertEquals(21L, boot.continuityGeneration)
+        assertEquals(31L, boot.commandGeneration)
+        assertTrue(boot.belongsToVisualizationEpoch(1000L))
+        assertFalse(boot.belongsToVisualizationEpoch(44L))
+        assertEquals(1.toByte(), boot.destinationCode)
+    }
+
+    @Test fun unchangedPublicationSharesOnlyPrimitivesNotClocksOrPcmOwners() {
+        val source = ByteBuffer.allocateDirect(8)
+        val stamp = CaptureReadStamp(60, 61, 62, 1, 48_000, 1, 2, 2)
+        val q = ring()
+        fun capture(n: Long): CaptureReadIdentity {
+            val lease = requireNotNull(q.reserveLive(8, stamp, n, if (n == 0L) null else n))
+            source.putLong(0, n)
+            assertTrue(q.complete(lease, source, 8, n, null, n))
+            val packet = requireNotNull(q.takeForWriter(n + 1))
+            assertSame(lease, packet)
+            assertEquals(n, ByteBuffer.wrap(q.writerBytes(packet)).long)
+            assertEquals(n, lease.identity.startedAtNanos)
+            assertEquals(62L, lease.identity.commandGeneration)
+            q.completePacket(packet)
+            return lease.identity
+        }
+        val old = capture(0)
+        var recent = old
+        for (n in 1L..4096L) {
+            val next = capture(n)
+            assertNotSame(recent, next)
+            recent = next
+        }
+        assertTrue(q.retireInput(true))
+        assertNull(old.visualizationEpoch)
+        assertEquals(0L, old.startedAtNanos)
+        assertTrue(recent.belongsToVisualizationEpoch(4096))
+        // An async boot callback can hold either stamp. Check the actual
+        // reference graph deterministically, without forcing GC or sleeping.
+        assertTrue(stamp.javaClass.declaredFields.all { it.type.isPrimitive })
+        for (id in listOf(old, recent)) {
+            val owners = generateSequence<Class<*>>(id.javaClass) { it.superclass }
+                .flatMap { it.declaredFields.asSequence() }
+                .filterNot { it.type.isPrimitive || java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                .mapNotNull { it.apply { isAccessible = true }.get(id) }
+                .filterNot { it is Long }
+                .toList()
+            assertSame(stamp, owners.single())
+        }
+    }
+
     @Test fun lateAckCannotReachFreshOwnerOrOverrideStop() {
         val old = ring()
         val fresh = ring()

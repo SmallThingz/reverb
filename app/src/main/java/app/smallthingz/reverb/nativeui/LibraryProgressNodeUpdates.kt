@@ -7,7 +7,12 @@ import app.smallthingz.reverb.PendingSave
 
 /** Conservative fast path: every field except progress must remain equal. No semantic value cache. */
 internal fun pendingSaveOnlyProgressChanged(before: PendingSave, after: PendingSave): Boolean =
-    before.copy(progress = after.progress) == after
+    before === after || (before.id == after.id && before.phase == after.phase &&
+        before.startedAtMillis == after.startedAtMillis && before.durationMillis == after.durationMillis &&
+        before.displayName == after.displayName && before.error == after.error &&
+        before.publishedRecordingId == after.publishedRecordingId && before.codecSummary == after.codecSummary &&
+        before.publishedRecordingIdentity == after.publishedRecordingIdentity &&
+        before.terminallyRetired == after.terminallyRetired && before.startupDiscovered == after.startupDiscovered)
 
 /**
  * Ignore only pending progress, never catalog/row admission or modal changes. The immutable

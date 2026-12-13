@@ -19,13 +19,10 @@ import androidx.core.content.edit
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
-private const val PCM_WAV_HEADER_BYTES = 44L
-private const val FLOAT_WAV_HEADER_BYTES = 58L
-private const val WAV_MAX_RIFF_CHUNK_BYTES = 0xFFFF_FFFFL
-private const val WAV_RIFF_SIZE_EXCLUDED_PREFIX_BYTES = 8L
+private object SupportedRates {
+    val rates = Collections.unmodifiableList(CapturePolicy.standardRates().toList())
+}
 
-private val STANDARD_SAMPLE_RATES =
-    listOf(96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350)
 private val inputConfigCache = ConcurrentHashMap<InputConfigKey, Boolean>()
 
 private data class InputConfigKey(
@@ -350,13 +347,17 @@ internal data class ConfiguredBufferAvailability(
     val loopingEnabled: Boolean,
 )
 
-private fun configuredSizeHasWholeFrame(
-    sizeBytes: Long,
-    channelMode: ChannelMode,
-    sampleFormat: PcmSampleFormat,
-): Boolean {
-    val frameBytes = channelMode.channelCount * sampleFormat.bytesPerSample
-    return normalizeRetentionValue(RetentionMode.SIZE, sizeBytes, frameBytes) > 0L
+internal fun RetentionConfiguration.withEnabledBuffers(
+    defaults: RetentionConfiguration, oneShot: Boolean, looping: Boolean, frame: Int,
+): RetentionConfiguration {
+    fun selected(enabled: Boolean, value: Long, fallback: Long) =
+        CapturePolicy.enabledValue(mode == RetentionMode.SIZE, frame, enabled, value, fallback)
+    return when (mode) {
+        RetentionMode.TIME -> copy(oneShotSeconds = selected(oneShot, oneShotSeconds, defaults.oneShotSeconds),
+            loopingSeconds = selected(looping, loopingSeconds, defaults.loopingSeconds))
+        RetentionMode.SIZE -> copy(oneShotSizeBytes = selected(oneShot, oneShotSizeBytes, defaults.oneShotSizeBytes),
+            loopingSizeBytes = selected(looping, loopingSizeBytes, defaults.loopingSizeBytes))
+    }
 }
 
 internal fun configuredBufferAvailability(
@@ -365,14 +366,10 @@ internal fun configuredBufferAvailability(
     sampleFormat: PcmSampleFormat,
 ): ConfiguredBufferAvailability {
     if (retention == null) return ConfiguredBufferAvailability(false, false)
-    fun enabled(seconds: Long, sizeBytes: Long): Boolean = when (retention.mode) {
-        RetentionMode.SIZE -> configuredSizeHasWholeFrame(sizeBytes, channelMode, sampleFormat)
-        RetentionMode.TIME -> seconds > 0L
-    }
-    return ConfiguredBufferAvailability(
-        oneShotEnabled = enabled(retention.oneShotSeconds, retention.oneShotSizeBytes),
-        loopingEnabled = enabled(retention.loopingSeconds, retention.loopingSizeBytes),
-    )
+    val mask = CapturePolicy.availableBuffers(retention.mode == RetentionMode.SIZE,
+        retention.loopingSeconds, retention.loopingSizeBytes, retention.oneShotSeconds, retention.oneShotSizeBytes,
+        channelMode.channelCount * sampleFormat.bytesPerSample)
+    return ConfiguredBufferAvailability(oneShotEnabled = mask and 1 != 0, loopingEnabled = mask and 2 != 0)
 }
 
 internal fun getConfiguredBufferAvailability(context: Context): ConfiguredBufferAvailability =
@@ -421,38 +418,8 @@ internal fun finishOnboarding(
         val defaults = defaultRetentionConfiguration()
         val configuredChannelMode = getConfiguredChannelMode(context)
         val configuredSampleFormat = getConfiguredPcmSampleFormat(context)
-        val updated = when (current.mode) {
-            RetentionMode.TIME -> current.copy(
-                oneShotSeconds = if (oneShotEnabled) {
-                    current.oneShotSeconds.takeIf { it > 0L } ?: defaults.oneShotSeconds
-                } else {
-                    0L
-                },
-                loopingSeconds = if (loopingEnabled) {
-                    current.loopingSeconds.takeIf { it > 0L } ?: defaults.loopingSeconds
-                } else {
-                    0L
-                },
-            )
-            RetentionMode.SIZE -> current.copy(
-                oneShotSizeBytes = if (oneShotEnabled) {
-                    current.oneShotSizeBytes.takeIf {
-                        configuredSizeHasWholeFrame(it, configuredChannelMode, configuredSampleFormat)
-                    }
-                        ?: defaults.oneShotSizeBytes
-                } else {
-                    0L
-                },
-                loopingSizeBytes = if (loopingEnabled) {
-                    current.loopingSizeBytes.takeIf {
-                        configuredSizeHasWholeFrame(it, configuredChannelMode, configuredSampleFormat)
-                    }
-                        ?: defaults.loopingSizeBytes
-                } else {
-                    0L
-                },
-            )
-        }
+        val updated = current.withEnabledBuffers(defaults, oneShotEnabled, loopingEnabled,
+            configuredChannelMode.channelCount * configuredSampleFormat.bytesPerSample)
         SilenceGatePreferences.withOnboardingTransaction(context) { currentSilence ->
             val audio = resolveOnboardingAudioSelection(
                 original = originalAudio,
@@ -557,7 +524,7 @@ fun getConfiguredSampleRate(context: Context): Int {
     val prefs = getRecorderPreferences(context)
     if (prefs.contains(PrefKey.SAMPLE_RATE)) {
         val requested = prefs.safeInt(PrefKey.SAMPLE_RATE, 0)
-        if (requested in STANDARD_SAMPLE_RATES) return requested
+        if (requested in SupportedRates.rates) return requested
     }
     return PREFERRED_DEFAULT_SAMPLE_RATE
 }
@@ -570,13 +537,8 @@ fun getConfiguredMemorySizeBytes(
 ): Long {
     val retention = retentionConfigurationForOperationalRead(context) ?: return 0L
     return when (retention.mode) {
-        RetentionMode.SIZE -> {
-            val frameBytes = channelMode.channelCount.toLong() * sampleFormat.bytesPerSample.toLong()
-            if (frameBytes <= 0L || retention.loopingSizeBytes <= 0L) 0L else {
-                (retention.loopingSizeBytes / frameBytes) * frameBytes
-            }
-        }
-
+        RetentionMode.SIZE -> CapturePolicy.retentionValue(true, 0L, retention.loopingSizeBytes,
+            channelMode.channelCount * sampleFormat.bytesPerSample)
         RetentionMode.TIME -> bytesForRetentionSeconds(
             retention.loopingSeconds, sampleRate,
             channelMode.channelCount, sampleFormat,
@@ -589,68 +551,32 @@ fun bytesForRetentionSeconds(
     sampleRate: Int,
     channelCount: Int,
     sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Long {
-    if (sampleRate <= 0 || channelCount <= 0) return 0
-    val bytesPerSecond = bytesPerSecond(sampleRate, channelCount, sampleFormat)
-    if (bytesPerSecond <= 0L || seconds <= 0L) return 0L
-    if (seconds > Long.MAX_VALUE / bytesPerSecond) {
-        return Long.MAX_VALUE
-    }
-    return seconds * bytesPerSecond
-}
+): Long = CapturePolicy.convertRetention(true, seconds, sampleRate, channelCount, sampleFormat.bytesPerSample)
 
 fun retentionSecondsForBytes(
     bytes: Long,
     sampleRate: Int,
     channelCount: Int,
     sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Long {
-    val bytesPerSecond = bytesPerSecond(sampleRate, channelCount, sampleFormat)
-    if (bytesPerSecond <= 0L || bytes <= 0L) return 0
-    return bytes / bytesPerSecond
-}
+): Long = CapturePolicy.convertRetention(false, bytes, sampleRate, channelCount, sampleFormat.bytesPerSample)
 
 fun parseDurationInput(value: String): Int? {
-    val trimmed = value.trim()
-    if (trimmed.isEmpty()) return null
-    val parts = trimmed.split(":")
-    if (parts.size == 1) {
-        val minutes = parts[0].toIntOrNull() ?: return null
-        if (minutes < 0) return null
-        val product = minutes.toLong() * 60L
-        return if (product > Int.MAX_VALUE.toLong()) null else product.toInt()
-    }
-    if (parts.size !in 2..3) return null
-
-    var seconds = 0L
-    for ((index, part) in parts.withIndex()) {
-        val unit = part.toLongOrNull() ?: return null
-        if (unit < 0) return null
-        if (index > 0 && unit >= 60) return null
-        seconds = seconds * 60L + unit
-        if (seconds > Int.MAX_VALUE.toLong()) return null
-    }
-    val result = seconds.toInt()
-    return if (result >= 0) result else null
+    // Use the platform decimal parser for Unicode digits. Rust owns units, ranges and overflow.
+    val parts = value.trim().split(':', limit = 4)
+    fun unit(i: Int) = parts.getOrNull(i)?.toIntOrNull() ?: -1
+    return CapturePolicy.durationSeconds(parts.size, unit(0), unit(1), unit(2)).takeIf { it >= 0 }
 }
 
 fun formatDurationInput(seconds: Int): String = smallthingz.ui.common.formatDurationInput(seconds)
 
 fun formatDurationInput(seconds: Long): String = smallthingz.ui.common.formatDurationInput(seconds)
 
-fun exportFileSizeLimitBytes(format: ExportFormat): Long =
-    // RIFF ChunkSize is fileSize - 8, so a max unsigned-32 ChunkSize permits eight
-    // additional physical file bytes beyond 0xFFFF_FFFF.
-    if (format == ExportFormat.FLAC) Long.MAX_VALUE else WAV_MAX_RIFF_CHUNK_BYTES + WAV_RIFF_SIZE_EXCLUDED_PREFIX_BYTES
+fun exportFileSizeLimitBytes(format: ExportFormat): Long = CapturePolicy.exportSize(format == ExportFormat.FLAC, 0)
 
 fun exportPayloadLimitBytes(
     format: ExportFormat,
     sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Long {
-    val headerBytes = if (sampleFormat == PcmSampleFormat.PCM_FLOAT) FLOAT_WAV_HEADER_BYTES else PCM_WAV_HEADER_BYTES
-    val budget = (exportFileSizeLimitBytes(format) - headerBytes).coerceAtLeast(0L)
-    return if (sampleFormat == PcmSampleFormat.PCM_8) (budget - 1L).coerceAtLeast(0L) else budget
-}
+): Long = CapturePolicy.exportSize(format == ExportFormat.FLAC, sampleFormat.storageCode.toInt())
 
 fun exportFrameLimit(
     format: ExportFormat,
@@ -658,21 +584,8 @@ fun exportFrameLimit(
     sampleRate: Int,
     channelCount: Int,
     sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Long {
-    if (sampleRate <= 0 || channelCount <= 0) return 0L
-    if (!isExportConfigurationSupported(format, codec, sampleRate, channelCount)) return 0L
-    if (format == ExportFormat.FLAC) return 0xF_FFFF_FFFFL
-    val bytesPerSecond = bytesPerSecond(sampleRate, channelCount, sampleFormat)
-    if (bytesPerSecond <= 0L) return 0L
-    val frameBytes = channelCount.toLong() * sampleFormat.bytesPerSample.toLong()
-    if (frameBytes <= 0L) return 0L
-    // WavAudioFileWriter accepts only complete PCM frames. Keep the UI/service limit on the
-    // largest whole-frame payload that fits the container so a duration cannot render safe
-    // and then fail merely because the raw byte budget ends in the middle of a frame.
-    val payloadBudget = exportPayloadLimitBytes(format, sampleFormat)
-    val frameAlignedPayloadBudget = payloadBudget - payloadBudget % frameBytes
-    return frameAlignedPayloadBudget / frameBytes
-}
+): Long = CapturePolicy.exportFrames(format == ExportFormat.FLAC, codec == ExportCodec.PCM_16,
+    sampleRate, channelCount, sampleFormat.storageCode.toInt())
 
 fun exportDurationLimitExactSeconds(
     format: ExportFormat,
@@ -692,20 +605,9 @@ fun resolveOperationalSampleRate(
     codec: ExportCodec,
     channelMode: ChannelMode,
     sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Int {
-    if (requestedRate > 0 &&
-        isCodecSupported(format, codec, requestedRate, channelMode) &&
-        isInputConfigSupported(context, requestedRate, sourceMode, routeMode, channelMode, sampleFormat)
-    ) {
-        return requestedRate
-    }
-    return orderSampleRatesByPreference(
-        standardSampleRates().filter { it != requestedRate },
-        requestedRate,
-    ).firstOrNull { rate ->
-        isCodecSupported(format, codec, rate, channelMode) &&
-            isInputConfigSupported(context, rate, sourceMode, routeMode, channelMode, sampleFormat)
-    } ?: 0
+): Int = CapturePolicy.resolveRate(requestedRate, format == ExportFormat.FLAC, codec == ExportCodec.PCM_16,
+    channelMode.channelCount) { rate ->
+    isInputConfigSupported(context, rate, sourceMode, routeMode, channelMode, sampleFormat)
 }
 
 fun supportedInputRouteModes(context: Context): List<InputRouteMode> = buildList {
@@ -713,7 +615,7 @@ fun supportedInputRouteModes(context: Context): List<InputRouteMode> = buildList
     if (findBuiltInMicrophone(context) != null) add(InputRouteMode.BUILTIN_MIC)
 }
 
-fun standardSampleRates(): List<Int> = STANDARD_SAMPLE_RATES
+fun standardSampleRates(): List<Int> = SupportedRates.rates
 
 fun sampleRateLabel(sampleRate: Int): String {
     if (sampleRate % 1000 == 0) return "${sampleRate / 1000} kHz"
@@ -796,14 +698,6 @@ fun isCodecSupported(
     sampleRate: Int,
     channelMode: ChannelMode,
 ): Boolean = isExportConfigurationSupported(format, codec, sampleRate, channelMode.channelCount)
-private fun bytesPerSecond(
-    sampleRate: Int,
-    channelCount: Int,
-    sampleFormat: PcmSampleFormat = PcmSampleFormat.PCM_16,
-): Long {
-    if (sampleRate <= 0 || channelCount <= 0) return 0L
-    return sampleRate.toLong() * channelCount.toLong() * sampleFormat.bytesPerSample.toLong()
-}
 
 internal fun isExportConfigurationSupported(
     format: ExportFormat,

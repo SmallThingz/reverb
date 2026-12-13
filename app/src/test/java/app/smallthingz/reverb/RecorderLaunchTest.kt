@@ -6,10 +6,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecorderLaunchTest {
-    private val start = listOf(CREATE, INSTALL, CURRENT, INITIALIZED, START, CURRENT,
-        RECORDING, ARM, READY, QUEUE, ACTIVATE)
-    private val recover = listOf(SEAL, CURRENT, RELEASE, CURRENT, PREPARE, CREATE, INSTALL,
-        INITIALIZED, CURRENT, START, CURRENT, RECORDING, ARM, READY, QUEUE, ACTIVATE)
+    private val start = listOf(CREATE, INSTALL, CURRENT, INITIALIZED, PREPARE, CURRENT,
+        START, CURRENT, RECORDING, ARM, READY, QUEUE, ACTIVATE)
+    private val recover = listOf(SEAL, CURRENT, RELEASE, CURRENT, CREATE, INSTALL,
+        INITIALIZED, CURRENT, PREPARE, CURRENT, START, CURRENT, RECORDING, ARM, READY, QUEUE, ACTIVATE)
 
     private fun checkLaunch(recovery: Boolean, expected: List<InputEffect>, outcome: Int,
         rejectAt: Int = -1) {
@@ -26,8 +26,8 @@ class RecorderLaunchTest {
         checkLaunch(false, start, CapturePolicy.STARTED)
         checkLaunch(true, recover, CapturePolicy.STARTED)
         checkLaunch(false, start.take(3), CapturePolicy.INVALID_INPUT, 0)
-        checkLaunch(true, recover.take(6), CapturePolicy.INVALID_INPUT, 5)
-        checkLaunch(true, recover.take(7) + DISCARD, 0, 6)
+        checkLaunch(true, recover.take(5), CapturePolicy.INVALID_INPUT, 4)
+        checkLaunch(true, recover.take(6) + DISCARD, 0, 5)
         checkLaunch(true, recover.take(3), 0, 2)
         for ((recovery, path) in listOf(false to start, true to recover)) {
             path.forEachIndexed { index, effect ->
@@ -36,7 +36,7 @@ class RecorderLaunchTest {
                     INITIALIZED, RECORDING -> checkLaunch(recovery, prefix, CapturePolicy.INVALID_INPUT, index)
                     CURRENT -> checkLaunch(recovery, if (INSTALL in prefix) prefix + RELEASE else prefix, 0, index)
                     ARM, READY -> checkLaunch(recovery, if (recovery) prefix + RELEASE else prefix, 0, index)
-                    QUEUE, START -> checkLaunch(recovery, prefix, 0, index)
+                    QUEUE, START, PREPARE -> checkLaunch(recovery, prefix, 0, index)
                     else -> Unit
                 }
             }

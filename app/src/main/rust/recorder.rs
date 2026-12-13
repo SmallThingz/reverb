@@ -549,7 +549,6 @@ fn launch(recovery: bool, effect: impl Fn(InputEffect) -> Option<bool>) -> Optio
         if !effect(Current)? || !effect(Release)? || !effect(Current)? {
             return Some(RETIRED);
         }
-        effect(Prepare)?;
     }
     let created = effect(Create)?;
     if recovery && !created {
@@ -570,6 +569,16 @@ fn launch(recovery: bool, effect: impl Fn(InputEffect) -> Option<bool>) -> Optio
         return Some(INVALID_INPUT);
     }
     if recovery && !effect(Current)? {
+        effect(Release)?;
+        return Some(RETIRED);
+    }
+    // Up to 4.6 MB of PCM staging is unnecessary for a failed probe or a
+    // superseded start. Allocate after the native input exists, before start,
+    // and recheck the exact owner across this potentially lengthy allocation.
+    if !effect(Prepare)? {
+        return Some(RETIRED);
+    }
+    if !effect(Current)? {
         effect(Release)?;
         return Some(RETIRED);
     }

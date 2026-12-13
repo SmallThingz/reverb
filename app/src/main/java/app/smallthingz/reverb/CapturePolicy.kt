@@ -6,6 +6,15 @@ internal object CapturePolicy {
     external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
     external fun bufferBytes(minimum: Int): Int
     external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
+    external fun standardRates(): IntArray
+    external fun resolveRate(requested: Int, flac: Boolean, pcm16: Boolean, channels: Int,
+        probe: java.util.function.IntPredicate): Int
+    external fun exportSize(flac: Boolean, sampleFormat: Int): Long
+    external fun exportFrames(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int, sampleFormat: Int): Long
+    external fun durationSeconds(count: Int, first: Int, second: Int, third: Int): Int
+    external fun convertRetention(toBytes: Boolean, amount: Long, rate: Int, channels: Int, width: Int): Long
+    external fun enabledValue(size: Boolean, frame: Int, enabled: Boolean, current: Long, fallback: Long): Long
+    external fun availableBuffers(size: Boolean, loopTime: Long, loopSize: Long, oneTime: Long, oneSize: Long, frame: Int): Int
     const val MANUAL = 0
     const val AVAILABLE = 1
     const val STARTUP = 2
@@ -104,6 +113,13 @@ internal object CapturePolicy {
         listening: Boolean, valid: Boolean, enabled: Boolean, owned: Boolean, sameRecord: Boolean,
         microphone: Boolean, command: Long, current: Long, continuity: Long, generation: Long): Boolean
     external fun bootQuery(state: LongArray, event: Int, epoch: Long, start: Long, now: Long): Boolean
+    external fun bootNotice(previous: Int, event: Int, value: Boolean, automatic: Boolean): Int
+    external fun bootDeadline(now: Long): Long
+    external fun bootDelay(deadline: Long, now: Long, launches: Int): Long
+    external fun bootAllowance(remaining: Long, pending: Boolean): Long
+    external fun bootRemaining(created: Long, timeout: Long, now: Long): Long
+    external fun bootAdmission(state: Int, event: Int, created: Long, timeout: Long, now: Long,
+        visible: Boolean, allowed: Boolean): Int
     external fun inputWitness(state: Int, event: Int, value: Int, pending: Int, open: Boolean): Long
     external fun observationSlot(balance: Int, limit: Int, release: Boolean): Long
     external fun observationRetry(failed: Int): Long
