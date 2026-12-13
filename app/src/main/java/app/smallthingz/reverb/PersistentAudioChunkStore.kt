@@ -1657,14 +1657,6 @@ internal class PersistentAudioChunkStore internal constructor(
         val continuesPreviousChunk: Boolean,
     )
 
-    private data class ParsedMutableSlot(
-        val generation: Long,
-        val state: ChunkState,
-        val payloadChecksum: Int,
-        val payloadBytes: Long,
-        val sampleFrames: Long,
-    )
-
     private fun releaseDirectoryAfterTerminalLocked() {
         if (!closed || activeRangeLeases != 0) return
         val owner = directoryOwner ?: return
@@ -2654,23 +2646,12 @@ internal class PersistentAudioChunkStore internal constructor(
         val frameBytes = frameBytesLong.toInt()
 
         val actualPayload = (diskHeader.length - header.payloadOffsetBytes).coerceAtLeast(0L)
-        if (actualPayload > CHUNK_PAYLOAD_BYTES.toLong()) return null
-        val alignedActualPayload = actualPayload - actualPayload % frameBytes.toLong()
-        if (alignedActualPayload <= 0L) {
-            // No complete frame can be recovered, but preserve the bytes for forensic/future
-            // recovery instead of silently deleting a crash-torn write.
-            return null
-        }
-
-        val sampleFrames = alignedActualPayload / frameBytes
-        val checksum = if (header.state == ChunkState.FINALIZED) {
-            if (
-                actualPayload != alignedActualPayload ||
-                header.payloadBytes != actualPayload ||
-                header.sampleFrames != sampleFrames
-            ) {
-                return null
-            }
+        val finalized = header.state == ChunkState.FINALIZED
+        val alignedActualPayload = CaptureWriter.recover(
+            actualPayload, frameBytes, finalized, header.payloadBytes, header.sampleFrames,
+        )
+        if (alignedActualPayload == 0L) return null
+        val checksum = if (finalized) {
             header.payloadChecksum
         } else {
             // ACTIVE metadata can lag the payload after a crash, but the latest valid mutable
@@ -2679,14 +2660,7 @@ internal class PersistentAudioChunkStore internal constructor(
             // its geometry/checksum first. Bytes appended after that checkpoint have no prior CRC,
             // so they remain best-effort crash recovery once the authoritative prefix is intact.
             requireUnpinnedMutationLocked(File(chunksDirectory, filenameId.toString()))
-            if (
-                header.payloadBytes < 0L ||
-                header.payloadBytes % frameBytes.toLong() != 0L ||
-                header.sampleFrames != header.payloadBytes / frameBytes.toLong() ||
-                alignedActualPayload < header.payloadBytes
-            ) {
-                return null
-            }
+            if (alignedActualPayload < 0L) return null
             if (header.payloadBytes > 0L) {
                 val checkpointChecksum = crc32FilePayload(file, header.payloadOffsetBytes, header.payloadBytes)
                 if (checkpointChecksum != header.payloadChecksum) return null
@@ -2709,7 +2683,7 @@ internal class PersistentAudioChunkStore internal constructor(
             state = ChunkState.FINALIZED,
             createdAtMillis = header.createdAtMillis,
             payloadBytes = alignedActualPayload,
-            sampleFrames = sampleFrames,
+            sampleFrames = alignedActualPayload / frameBytes,
             sampleRate = header.sampleRate,
             channelCount = header.channelCount,
             sampleFormat = header.sampleFormat,
@@ -4015,50 +3989,22 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     private fun parseChunkHeader(bytes: ByteArray): ParsedHeader? {
-        if (readIntLE(bytes, 0) != CHUNK_MAGIC || readIntLE(bytes, 4) != CHUNK_VERSION) return null
-        if (readIntLE(bytes, 12) != CHUNK_HEADER_BYTES) return null
-        if (readIntLE(bytes, 40) != crc32(bytes, 0, CHUNK_IMMUTABLE_CRC_OFFSET)) return null
-
-        val sampleFormat = sampleFormatFromCode(readIntLE(bytes, 32)) ?: return null
-        val first = readMutableSlot(bytes, CHUNK_SLOT_A_OFFSET)
-        val second = readMutableSlot(bytes, CHUNK_SLOT_B_OFFSET)
-        val mutable = when {
-            first == null -> second
-            second == null -> first
-            first.generation >= second.generation -> first
-            else -> second
-        } ?: return null
-
+        val slot = CaptureWriter.checkpoint(bytes)
+        if (slot < 0) throw IOException("Unable to access chunk checkpoint")
+        if (slot == 0) return null
         return ParsedHeader(
             id = readIntLE(bytes, 8).toUInt(),
-            state = mutable.state,
-            generation = mutable.generation,
+            state = ChunkState.fromCode(readIntLE(bytes, slot + 8)) ?: return null,
+            generation = readLongLE(bytes, slot),
             createdAtMillis = readLongLE(bytes, 16),
-            payloadBytes = mutable.payloadBytes,
-            sampleFrames = mutable.sampleFrames,
+            payloadBytes = readLongLE(bytes, slot + 16),
+            sampleFrames = readLongLE(bytes, slot + 24),
             sampleRate = readIntLE(bytes, 24),
             channelCount = readIntLE(bytes, 28),
-            sampleFormat = sampleFormat,
-            payloadChecksum = mutable.payloadChecksum,
+            sampleFormat = sampleFormatFromCode(readIntLE(bytes, 32)) ?: return null,
+            payloadChecksum = readIntLE(bytes, slot + 12),
             payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
             continuesPreviousChunk = readIntLE(bytes, 36) == CHUNK_CONTINUES_PREVIOUS,
-        )
-    }
-
-    private fun readMutableSlot(bytes: ByteArray, offset: Int): ParsedMutableSlot? {
-        if (readIntLE(bytes, offset + 32) != crc32(bytes, offset, CHUNK_SLOT_CRC_OFFSET)) return null
-        val generation = readLongLE(bytes, offset)
-        if (generation <= 0L) return null
-        val state = ChunkState.fromCode(readIntLE(bytes, offset + 8)) ?: return null
-        val payloadBytes = readLongLE(bytes, offset + 16)
-        val sampleFrames = readLongLE(bytes, offset + 24)
-        if (payloadBytes < 0L || sampleFrames < 0L) return null
-        return ParsedMutableSlot(
-            generation = generation,
-            state = state,
-            payloadChecksum = readIntLE(bytes, offset + 12),
-            payloadBytes = payloadBytes,
-            sampleFrames = sampleFrames,
         )
     }
 

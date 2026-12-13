@@ -1,5 +1,5 @@
 //! Recorder persistence boundary. All lengths are bytes except explicitly named frame counts.
-//! Only scalar decisions cross JNI. The JVM owns the locked descriptor and PCM array.
+//! Scalar decisions and a bounded checkpoint header cross JNI. The JVM owns the locked descriptor and PCM array.
 
 const MAX_PAYLOAD: i64 = 1024 * 1024;
 const MIN_CHUNKS: i64 = 16;
@@ -148,5 +148,96 @@ pub extern "C" fn reverb_writer_plan(
         !count
     } else {
         count
+    }
+}
+
+// RVCH v2. Verify only the defined regions; reserved padding is not covered.
+fn crc_matches(data: &[u8], len: usize) -> bool {
+    const IEEE: [u32; 16] = [
+        0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278,
+        0xbdbdf21c,
+    ];
+    let mut crc = !0u32;
+    for &byte in &data[..len] {
+        crc ^= byte as u32;
+        for _ in 0..2 {
+            crc = (crc >> 4) ^ IEEE[(crc & 15) as usize];
+        }
+    }
+    !crc == word(data, len)
+}
+
+fn word(bytes: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap())
+}
+
+fn signed_long(bytes: &[u8], pos: usize) -> i64 {
+    i64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap())
+}
+
+// Zero ranks below all valid generations. Never fall back for a bad *payload*
+// here: a valid newer slot remains authoritative even if PCM was corrupted.
+fn generation(slot: &[u8]) -> i64 {
+    let id = signed_long(slot, 0);
+    if id > 0
+        && matches!(word(slot, 8), 1 | 2)
+        && signed_long(slot, 16) >= 0
+        && signed_long(slot, 24) >= 0
+        && crc_matches(slot, 32)
+    {
+        id
+    } else {
+        0
+    }
+}
+
+/// The JNI adapter borrows exactly one complete immutable header for this call.
+#[no_mangle]
+pub extern "C" fn reverb_writer_checkpoint(bytes: &[u8; 128]) -> i32 {
+    if word(bytes, 0) != 0x52564348
+        || word(bytes, 4) != 2
+        || word(bytes, 12) != 128
+        || !crc_matches(bytes, 40)
+    {
+        return 0;
+    }
+    let a = generation(&bytes[48..88]);
+    let b = generation(&bytes[88..]);
+    if b > a {
+        88
+    } else if a > 0 {
+        48
+    } else {
+        0
+    }
+}
+
+// Zero rejects before mutation admission. A corrupt ACTIVE prefix must
+// still encounter the durable pin guard before being classified as damaged.
+#[no_mangle]
+pub extern "C" fn reverb_writer_recover(
+    actual: i64,
+    frame: i32,
+    finalized: i32,
+    payload: i64,
+    frames: i64,
+) -> i64 {
+    let frame = i64::from(frame);
+    if frame <= 0 || actual < frame || actual > MAX_PAYLOAD {
+        return 0;
+    }
+    let aligned = align(actual, frame);
+    let coherent = payload >= 0 && payload % frame == 0 && frames == payload / frame;
+    if finalized != 0 {
+        if coherent && payload == actual {
+            actual
+        } else {
+            0
+        }
+    } else if coherent && payload <= aligned {
+        aligned
+    } else {
+        -1
     }
 }

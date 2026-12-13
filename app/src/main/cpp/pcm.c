@@ -1,0 +1,30 @@
+#include <jni.h>
+#include <stdint.h>
+
+extern int32_t reverb_pcm_tile(void *, int32_t, int32_t, const float *, uint8_t *,
+        int32_t, int32_t, int32_t, int32_t, int64_t, int64_t, int64_t, int64_t,
+        int32_t, double, double, int32_t, int32_t);
+
+JNIEXPORT jint JNICALL Java_app_smallthingz_reverb_PcmTile_convert(
+        JNIEnv *env, jobject self, jobject scratch, jint kept, jint size, jfloatArray table,
+        jbyteArray output, jint offset, jint width, jint channels, jint out_width, jint out_channels,
+        jlong low, jlong first, jlong source_frames, jlong target_frames, jint before,
+        jdouble step, jdouble grid_start, jint radius, jint count) {
+    (void)self;
+    if (!output || offset < 0 || (table && (*env)->GetArrayLength(env, table) != 32769)) return 0;
+    if (!scratch || radius < 0 || radius > 4096 ||
+            (*env)->GetDirectBufferCapacity(env, scratch) < (radius * 4 + 516) * 8) return 0;
+    void *tile = (*env)->GetDirectBufferAddress(env, scratch);
+    if (!tile || ((uintptr_t)tile & 7u)) return 0;
+    jint available = (*env)->GetArrayLength(env, output) - offset;
+    uint8_t encoded[256 * 8] = {0};
+    // The optional read-only kernel is released before writing the JVM batch. No callbacks.
+    const float *kernel = table ? (*env)->GetPrimitiveArrayCritical(env, table, NULL) : NULL;
+    if (table && !kernel) return 0;
+    int32_t n = reverb_pcm_tile(tile, kept, size, kernel, encoded, width, channels, out_width, out_channels,
+            low, first, source_frames, target_frames, before, step, grid_start, radius, count);
+    if (kernel) (*env)->ReleasePrimitiveArrayCritical(env, table, (void *)kernel, JNI_ABORT);
+    if (n <= 0 || n > available || n > (int32_t)sizeof encoded) return 0;
+    (*env)->SetByteArrayRegion(env, output, offset, n, (const jbyte *)encoded);
+    return n;
+}

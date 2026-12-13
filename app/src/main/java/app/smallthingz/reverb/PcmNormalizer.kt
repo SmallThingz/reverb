@@ -12,6 +12,13 @@ internal object PcmNormalizer {
     /** Retains the largest slice requested by one synchronous stream normalization. */
     internal class SegmentScratch {
         private var bytes: ByteArray? = null
+        private var tile: java.nio.ByteBuffer? = null
+
+        fun tileFor(count: Int): java.nio.ByteBuffer {
+            val current = tile
+            if (current != null && current.capacity() >= count) return current
+            return java.nio.ByteBuffer.allocateDirect(count).also { tile = it }
+        }
 
         fun bytesFor(count: Int): ByteArray {
             val current = bytes

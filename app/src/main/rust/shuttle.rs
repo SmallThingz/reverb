@@ -72,4 +72,5 @@ mod library;
 mod visualization;
 mod visualization_ffi;
 mod wav;
+mod pcm;
 mod capture_writer;

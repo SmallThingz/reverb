@@ -31,3 +31,22 @@ JNIEXPORT jint JNICALL WRITER(prefix)(JNIEnv *env, jobject self, jlong start, jl
     (void)env; (void)self;
     return reverb_writer_prefix(start, end, requested, frame);
 }
+
+extern int32_t reverb_writer_checkpoint(const uint8_t (*)[128]);
+extern int64_t reverb_writer_recover(int64_t, int32_t, int32_t, int64_t, int64_t);
+
+JNIEXPORT jint JNICALL WRITER(checkpoint)(JNIEnv *env, jobject self, jbyteArray bytes) {
+    (void)self;
+    if (!bytes || (*env)->GetArrayLength(env, bytes) != 128) return 0;
+    void *header = (*env)->GetPrimitiveArrayCritical(env, bytes, NULL);
+    if (!header) return -1; // Never classify VM failure as a damaged chunk.
+    jint slot = reverb_writer_checkpoint(header);
+    (*env)->ReleasePrimitiveArrayCritical(env, bytes, header, JNI_ABORT);
+    return slot;
+}
+
+JNIEXPORT jlong JNICALL WRITER(recover)(JNIEnv *env, jobject self, jlong actual, jint frame,
+        jboolean finalized, jlong payload, jlong frames) {
+    (void)env; (void)self;
+    return reverb_writer_recover(actual, frame, finalized, payload, frames);
+}

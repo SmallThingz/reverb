@@ -1,7 +1,19 @@
 package app.smallthingz.reverb
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import kotlin.math.floor
+
+private object PcmTile {
+    init { System.loadLibrary("reverb_file_move") }
+
+    external fun convert(
+        scratch: ByteBuffer, kept: Int, size: Int, table: FloatArray?, output: ByteArray, offset: Int,
+        width: Int, channels: Int, outWidth: Int, outChannels: Int, low: Long, first: Long,
+        sourceFrames: Long, targetFrames: Long, before: Int, step: Double, gridStart: Double,
+        radius: Int, count: Int,
+    ): Int
+}
 
 /** A lease-proven continuous run shares one phase, independent of storage chunk boundaries. */
 internal object PcmStreamNormalizer {
@@ -89,82 +101,57 @@ internal object PcmStreamNormalizer {
             sliceContext(trailingContext, 0L, extraAfter),
             ownBefore, ownAfter,
         )
-        val capacity = radius * 2 + 3
-        val window = FloatArray(capacity * channels)
+        // No tile spans more than 256 channel observations or 512 source frames plus the FIR halo.
+        // Borrow only whole-CRC-verified bytes. No JNI references survive a checkpoint or callback.
+        require(channels in 1..2)
+        val tileFrames = minOf(256 / channels, (512 / step).toInt().coerceAtLeast(1))
+        val scratch = segmentScratch.tileFor((radius * 4 + 516) * 8)
         val cursor = VerifiedFrames(readSegments, segmentScratch)
-        var firstWindowFrame = 0
-        var lastWindowFrame = 0
-        var windowStart = 0
-        val converter = PcmRateConverter(capacity, step) { frame, channel ->
-            val relative = frame.coerceIn(firstWindowFrame, lastWindowFrame) - firstWindowFrame
-            val slot = windowStart + relative
-            window[(if (slot >= capacity) slot - capacity else slot) * channels + channel]
-        }
-        val stereoSamples = PcmStereoFrames { frame, target ->
-            val relative = frame.coerceIn(firstWindowFrame, lastWindowFrame) - firstWindowFrame
-            val slot = windowStart + relative
-            val index = (if (slot >= capacity) slot - capacity else slot) * channels
-            target.left = window[index]
-            target.right = window[index + 1]
-        }
-        val stereoOutput = FloatArray(2)
+        val kernel = if (radius == 0) null else PcmRateConverter.kernelTableForShuttle()
         val framesPerBatch = maximumOutputBatchBytes / outputFrameBytes
         val output = ByteArray(framesPerBatch * outputFrameBytes)
+        val gridStart = outputGrid?.firstSourcePosition ?: Double.NaN
+        require(outputGrid == null || gridStart.isFinite())
+        fun center(frame: Long): Long = floor(before + if (outputGrid == null) {
+            frame.toDouble() * sourceFrames / targetFrameCount
+        } else gridStart + frame * step).toLong()
+
         var targetIndex = firstTargetFrame
-        var nextFrame = -1L
-        var produced = 0L
+        var start = 0L
+        var end = 0L
         while (targetIndex < targetFrameCount) {
-            checkPcmConversionNotInterrupted()
             val batch = minOf(framesPerBatch.toLong(), targetFrameCount - targetIndex).toInt()
             var offset = 0
-            repeat(batch) { index ->
-                val frame = (targetIndex + index).toDouble()
-                val sourcePosition = if (outputGrid == null) frame * sourceFrames / targetFrameCount
-                    else outputGrid.firstSourcePosition + frame * step
-                val position = before + sourcePosition
-                val center = floor(position).toLong()
-                val low = (center - radius).coerceIn(0L, bufferedFrames - 1)
-                val high = (center + maxOf(radius, 1)).coerceIn(0L, bufferedFrames - 1)
-                if (nextFrame < low) {
-                    // Newest-output limits skip entire unneeded payloads, retaining the global phase.
-                    cursor.seek(low)
-                    nextFrame = low
-                }
-                while (nextFrame <= high) {
-                    cursor.next(window, (nextFrame % capacity).toInt() * channels)
-                    nextFrame++
-                }
-                val base = center - radius
-                // The verified window spans less than one ring. Resolve its absolute
-                // position once, avoiding Long remainder for every filter tap/channel.
-                firstWindowFrame = (low - base).toInt()
-                lastWindowFrame = firstWindowFrame + minOf(
-                    (capacity - 1 - firstWindowFrame).toLong(), bufferedFrames - 1 - low,
-                ).toInt()
-                windowStart = (low % capacity).toInt()
-                val localPosition = radius + (position - center)
-                val left: Float
-                val right: Float
-                if (channels == 2) {
-                    converter.sampleStereo(localPosition, stereoSamples, stereoOutput)
-                    left = stereoOutput[0]
-                    right = stereoOutput[1]
-                } else {
-                    left = converter.sample(localPosition, 0)
-                    right = left
-                }
-                if (targetChannelCount == 1) {
-                    offset = PcmNormalizer.encodeSample(output, offset, if (channels == 2) (left + right) * 0.5f else left, targetSampleFormat)
-                } else {
-                    offset = PcmNormalizer.encodeSample(output, offset, left, targetSampleFormat)
-                    offset = PcmNormalizer.encodeSample(output, offset, right, targetSampleFormat)
-                }
+            while (offset < batch) {
+                checkPcmConversionNotInterrupted()
+                val count = minOf(tileFrames, batch - offset)
+                val low = (center(targetIndex) - radius).coerceIn(0L, bufferedFrames - 1)
+                val high = (center(targetIndex + count - 1) + maxOf(radius, 1)).coerceIn(0L, bufferedFrames - 1) + 1
+                val kept = maxOf(0L, end - low).toInt()
+                // Retain decoded pairs, then append packed bytes in the free tail. The kernel
+                // expands backwards in place; no second raw halo or pinned input array.
+                scratch.clear()
+                if (kept > 0 && low > start) {
+                    scratch.limit(((end - start) * 8).toInt()).position(((low - start) * 8).toInt())
+                    scratch.compact()
+                } else scratch.position(kept * 8)
+                if (low > end) cursor.seek(low)
+                val size = Math.toIntExact(high - low)
+                cursor.read(scratch, (size - kept) * frameBytes)
+                start = low
+                end = high
+                val written = PcmTile.convert(scratch, kept, size, kernel, output, offset * outputFrameBytes,
+                    format.bytesPerSample, channels, targetSampleFormat.bytesPerSample, targetChannelCount,
+                    low, targetIndex, sourceFrames, targetFrameCount, before.toInt(), step, gridStart, radius, count)
+                if (written != count * outputFrameBytes) throw IOException("Invalid normalized PCM tile")
+                targetIndex += count
+                offset += count
             }
-            if (consumer.consume(output, 0, offset) != offset) throw IOException("PCM consumer rejected normalized output")
-            targetIndex += batch
-            produced += offset
+            checkPcmConversionNotInterrupted()
+            val bytes = batch * outputFrameBytes
+            if (consumer.consume(output, 0, bytes) != bytes) throw IOException("PCM consumer rejected normalized output")
         }
-        return produced
+        return (targetFrameCount - firstTargetFrame) * outputFrameBytes
     }
 
     private fun sliceContext(segments: List<PersistentAudioChunkStore.Segment>,
@@ -216,7 +203,7 @@ internal object PcmStreamNormalizer {
         }
     }
 
-    /** Holds one whole-CRC-verified payload slice plus the caller's bounded decoded ring. */
+    /** Holds one whole-CRC-verified payload slice plus the caller's bounded decoded window. */
     private class VerifiedFrames(
         private val segments: List<PersistentAudioChunkStore.Segment>,
         private val segmentScratch: PcmNormalizer.SegmentScratch,
@@ -249,18 +236,21 @@ internal object PcmStreamNormalizer {
             frameInSegment = frame - start
         }
 
-        fun next(output: FloatArray, offset: Int) {
-            if (frameInSegment == frames) advance()
-            val source = bytes ?: PcmNormalizer.readVerifiedSegment(
-                segment.record.file, segment.payloadOffsetBytes, segment.payloadBytesAtAcquire,
-                segment.payloadChecksumAtAcquire, segment.startFrame * frameBytes, frames * frameBytes,
-                segmentScratch,
-            ).also { bytes = it }
-            val byteOffset = Math.toIntExact(frameInSegment * frameBytes)
-            for (channel in 0 until channels) {
-                output[offset + channel] = PcmNormalizer.decodeSample(source, byteOffset + channel * format.bytesPerSample, format)
+        fun read(output: ByteBuffer, length: Int) {
+            var remaining = length
+            while (remaining > 0) {
+                if (frameInSegment == frames) advance()
+                val source = bytes ?: PcmNormalizer.readVerifiedSegment(
+                    segment.record.file, segment.payloadOffsetBytes, segment.payloadBytesAtAcquire,
+                    segment.payloadChecksumAtAcquire, segment.startFrame * frameBytes, frames * frameBytes,
+                    segmentScratch,
+                ).also { bytes = it }
+                val from = Math.toIntExact(frameInSegment * frameBytes)
+                val count = minOf(remaining, Math.toIntExact((frames - frameInSegment) * frameBytes))
+                output.put(source, from, count)
+                frameInSegment += count / frameBytes
+                remaining -= count
             }
-            frameInSegment++
         }
     }
 }

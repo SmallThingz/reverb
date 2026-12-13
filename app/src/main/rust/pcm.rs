@@ -1,0 +1,191 @@
+//! One bounded tile from the verified source window. The caller owns chunk/CRC lifetime.
+//! Neither the native kernel nor its JNI adapter retains addresses across admission checks.
+
+#[inline(always)]
+fn decode(bytes: &[u8], width: usize) -> f32 {
+    match width {
+        1 => (bytes[0] as i32 - 128) as f32 / 128.0,
+        2 => i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0,
+        _ => {
+            let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+// JVM roundToInt: half ties go toward +infinity. Adding 0.5 first rounds some ULP neighbors twice.
+fn nearest(x: f32) -> i32 {
+    let n = x as i32;
+    let f = x - n as f32;
+    n + (f >= 0.5) as i32 - (f < -0.5) as i32
+}
+
+fn encode(out: &mut [u8], value: f32) {
+    let x = value.clamp(-1.0, 1.0);
+    match out.len() {
+        1 => out[0] = nearest(x * 128.0 + 128.0).min(255) as u8,
+        2 => out.copy_from_slice(&(nearest(x * 32768.0).min(32767) as i16).to_le_bytes()),
+        _ => out.copy_from_slice(&x.to_le_bytes()),
+    }
+}
+
+/// Safety: the JNI adapter supplies 32769 table entries when non-null,
+/// a private 8-byte-aligned direct buffer of (4*radius + 516)*8 initialized bytes,
+/// and a disjoint 2048-byte output. All arithmetic below is bounded before slicing.
+#[no_mangle]
+pub unsafe extern "C" fn reverb_pcm_tile(
+    scratch: *mut [f32; 2],
+    kept: i32,
+    size: i32,
+    table: *const f32,
+    output: *mut u8,
+    width: i32,
+    channels: i32,
+    out_width: i32,
+    out_channels: i32,
+    low: i64,
+    first: i64,
+    source_frames: i64,
+    target_frames: i64,
+    before: i32,
+    step: f64,
+    grid_start: f64,
+    radius: i32,
+    count: i32,
+) -> i32 {
+    if !matches!(width, 1 | 2 | 4)
+        || !matches!(out_width, 1 | 2 | 4)
+        || !(1..=2).contains(&channels)
+        || !(1..=2).contains(&out_channels)
+        || !(1..=256).contains(&count)
+        || size <= 0
+        || !(0..=4096).contains(&radius)
+        || !(0..=size).contains(&kept)
+        || size > radius * 2 + 515
+        || (radius != 0 && table.is_null())
+        || low < 0
+        || first < 0
+        || source_frames <= 0
+        || target_frames < count as i64
+        || first > target_frames - count as i64
+        || !step.is_finite()
+        || step <= 0.0
+    {
+        return 0;
+    }
+    let length = count * out_width * out_channels;
+    let output = core::slice::from_raw_parts_mut(output, length as usize);
+    let stride = (width * channels) as usize;
+    let position = |i: i64| {
+        // Keep multiplication before division. Precomputing a reciprocal changes the phase.
+        before as f64
+            + if grid_start.is_nan() {
+                i as f64 * source_frames as f64 / target_frames as f64
+            } else {
+                grid_start + i as f64 * step
+            }
+    };
+    let floor = |x: f64| x as i64 - (x < (x as i64) as f64) as i64;
+    let first_pos = position(first);
+    let last_pos = position(first + count as i64 - 1);
+    if !(first_pos.abs() < 4.0e18 && last_pos.abs() < 4.0e18) {
+        return 0;
+    }
+    let origin = floor(first_pos) - radius as i64;
+    let needed = floor(last_pos) - origin + radius.max(1) as i64 + 2;
+    let capacity = 2 * radius as usize + 515;
+    if !(1..=capacity as i64).contains(&needed) {
+        return 0;
+    }
+    // Prefix: decoded stereo pairs from the previous tile. Tail: packed source bytes.
+    // Expand backwards so a store cannot overwrite a sample that has not yet been read.
+    let raw = scratch.add(kept as usize).cast::<u8>();
+    for i in (kept as usize..size as usize).rev() {
+        let bytes = core::slice::from_raw_parts(raw.add((i - kept as usize) * stride), stride);
+        let a = decode(bytes, width as usize);
+        let b = if channels == 1 {
+            a
+        } else {
+            decode(&bytes[width as usize..], width as usize)
+        };
+        scratch.add(i).write([a, b]);
+    }
+    let n = size as usize;
+    if n > needed as usize {
+        return 0;
+    }
+    let decoded = core::slice::from_raw_parts_mut(scratch, needed as usize);
+    let pad = low.saturating_sub(origin).clamp(0, needed - size as i64) as usize;
+    let (left_edge, right_edge) = (decoded[0], decoded[n - 1]);
+    if pad > 0 {
+        decoded.copy_within(..n, pad);
+        decoded[..pad].fill(left_edge);
+    }
+    decoded[pad + n..].fill(right_edge);
+    let weights = core::slice::from_raw_parts_mut(
+        scratch.add(capacity).cast::<f64>(),
+        2 * radius as usize + 1,
+    );
+    let cutoff = 0.9 / step;
+    let mut previous = f64::NAN;
+    let mut sum = 1.0;
+    for (frame, dst) in output
+        .chunks_exact_mut((out_width * out_channels) as usize)
+        .enumerate()
+    {
+        let pos = position(first + frame as i64);
+        let center = floor(pos);
+        let local = radius as f64 + (pos - center as f64);
+        let base = (center - origin + local as i64 - 2 * radius as i64) as usize;
+        let part = local - local as i64 as f64;
+        let (left, right) = if radius == 0 {
+            let [a, b] = decoded[base];
+            let [c, d] = decoded[base + 1];
+            (a + (c - a) * part as f32, b + (d - b) * part as f32)
+        } else {
+            if part != previous {
+                let kernel = &*table.cast::<[f32; 32769]>();
+                sum = 0.0;
+                for (k, w) in weights.iter_mut().enumerate() {
+                    let x = (((k as i32 - radius) as f64 - part) * cutoff).abs() * 1024.0;
+                    *w = if x >= 32768.0 {
+                        0.0
+                    } else {
+                        let k = x as u32 as usize;
+                        kernel[k] as f64 + (kernel[k + 1] - kernel[k]) as f64 * (x - k as f64)
+                    };
+                    sum += *w;
+                }
+                previous = part;
+            }
+            let (mut l, mut r) = (0.0, 0.0);
+            for (&[a, b], &w) in decoded[base..].iter().zip(weights.iter()) {
+                l += a as f64 * w;
+                r += b as f64 * w;
+            }
+            ((l / sum) as f32, (r / sum) as f32)
+        };
+        if out_channels == 1 {
+            encode(
+                dst,
+                if channels == 2 {
+                    (left + right) * 0.5
+                } else {
+                    left
+                },
+            );
+        } else {
+            let (a, b) = dst.split_at_mut(out_width as usize);
+            encode(a, left);
+            encode(b, right);
+        }
+    }
+    if pad > 0 {
+        decoded.copy_within(pad..pad + n, 0);
+    }
+    length
+}

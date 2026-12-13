@@ -31,6 +31,7 @@ get_filename_component(ui "${src}/../../../../ui/reverb-ui" REALPATH)
 target_sources(reverb_file_move PRIVATE library_route.c visualization.c)
 target_sources(reverb_file_move PRIVATE capture_writer.c)
 target_sources(reverb_file_move PRIVATE wav.c)
+target_sources(reverb_file_move PRIVATE pcm.c)
 set(cargo_dir "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(lib "${cargo_dir}/${triple}/release/libreverb_shuttle.a")
 # RISC-V Android is Tier 3. Build core from the same pinned compiler for every ABI.
@@ -43,6 +44,7 @@ add_custom_command(OUTPUT "${lib}"
     DEPENDS "${src}/visualization.rs" "${src}/visualization_ffi.rs" "${src}/Cargo.toml" "${src}/Cargo.lock" "${src}/shuttle.rs" "${src}/library.rs"
         "${src}/capture_writer.rs"
         "${src}/wav.rs"
+        "${src}/pcm.rs"
         "${ui}/Cargo.toml" "${ui}/src/lib.rs" VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)

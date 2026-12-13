@@ -13,6 +13,8 @@ internal object CaptureWriter {
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
     external fun limit(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
+    external fun checkpoint(header: ByteArray): Int
+    external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long
     external fun prefix(start: Long, observed: Long, requested: Int, frame: Int): Int
 
     /** Zero: stop. Positive: write count. Negative: write the inverted count and seal. */

@@ -1,0 +1,89 @@
+//! rustc --edition 2021 --test app/src/test/rust/pcm.rs -o /tmp/pcm-test && /tmp/pcm-test
+#[path = "../../main/rust/pcm.rs"]
+mod pcm;
+
+#[test]
+fn float_sanitization_and_half_ties_match_android() {
+    let samples = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -2.0,
+        2.0,
+        -0.5 / 32768.0,
+        0.5 / 32768.0,
+        -1.5 / 32768.0,
+        1.5 / 32768.0,
+        f32::from_bits(0.5f32.to_bits() - 1) / 32768.0,
+    ];
+    let mut scratch = [0u64; 516];
+    let mut out = [0u8; 2048];
+    let n = samples.len() as i32;
+    unsafe {
+        let ptr = scratch.as_mut_ptr().cast::<u8>();
+        for (i, x) in samples.into_iter().enumerate() {
+            ptr.add(i * 4)
+                .copy_from_nonoverlapping(x.to_le_bytes().as_ptr(), 4);
+        }
+        let len = pcm::reverb_pcm_tile(
+            ptr.cast(),
+            0,
+            n,
+            core::ptr::null(),
+            out.as_mut_ptr(),
+            4,
+            1,
+            2,
+            1,
+            0,
+            0,
+            n.into(),
+            n.into(),
+            0,
+            1.0,
+            f64::NAN,
+            0,
+            n,
+        );
+        assert_eq!(len, n * 2);
+    }
+    for (i, sample) in [0i16, 0, 0, -32768, 32767, 0, 1, -1, 2, 0]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(&out[2 * i..2 * i + 2], &sample.to_le_bytes());
+    }
+}
+
+#[test]
+fn a_retained_pair_precedes_packed_linear_lookahead() {
+    let mut scratch = [0u64; 516];
+    let mut out = [0u8; 2048];
+    unsafe {
+        let ptr = scratch.as_mut_ptr().cast::<u8>();
+        ptr.cast::<[f32; 2]>().write([-1.0, -1.0]);
+        ptr.add(8).write(192);
+        let len = pcm::reverb_pcm_tile(
+            ptr.cast(),
+            1,
+            2,
+            core::ptr::null(),
+            out.as_mut_ptr(),
+            1,
+            1,
+            1,
+            2,
+            0,
+            0,
+            2,
+            4,
+            0,
+            0.5,
+            f64::NAN,
+            0,
+            4,
+        );
+        assert_eq!(len, 8);
+    }
+    assert_eq!(&out[..8], &[0, 0, 96, 96, 192, 192, 192, 192]);
+}
