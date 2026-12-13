@@ -339,6 +339,8 @@ internal class PersistentAudioChunkStore internal constructor(
     private var activeAccess: RandomAccessFile? = null
     // Retention reads run under the store monitor and consume each block before reading the next.
     private var retentionReadBuffer: ByteArray? = null
+    // Slot writes are serialized by this store; the descriptor consumes the array synchronously.
+    private val chunkSlotBytes = ByteArray(CHUNK_SLOT_BYTES)
     private var activePayloadCrc = CRC32()
     private val writerMode: Int get() = retentionMode.storageCode.toInt() or
         (if (overwriteOldest) CaptureWriter.LOOPING else 0)
@@ -3724,24 +3726,12 @@ internal class PersistentAudioChunkStore internal constructor(
     ) {
         requireUnpinnedMutationLocked(record.file)
         val bytes = ByteArray(CHUNK_HEADER_BYTES)
-        writeIntLE(bytes, 0, CHUNK_MAGIC)
-        writeIntLE(bytes, 4, CHUNK_VERSION)
-        writeIntLE(bytes, 8, record.id.toInt())
-        writeIntLE(bytes, 12, CHUNK_HEADER_BYTES)
-        writeLongLE(bytes, 16, record.createdAtMillis)
-        writeIntLE(bytes, 24, record.sampleRate)
-        writeIntLE(bytes, 28, record.channelCount)
-        writeIntLE(bytes, 32, sampleFormatCode(record.sampleFormat))
-        // Optional v2 extension in an existing CRC-covered reserved word. Old readers
-        // ignore it; legacy zero and unknown values never establish continuity.
-        writeIntLE(bytes, 36, if (record.continuesPreviousChunk) CHUNK_CONTINUES_PREVIOUS else 0)
-        writeIntLE(bytes, 40, crc32(bytes, 0, CHUNK_IMMUTABLE_CRC_OFFSET))
-        writeIntLE(bytes, 44, 0)
-
-        // Slot A starts at generation 1. Slot B remains all zeroes until the first
-        // checkpoint/finalization. Immutable metadata is never rewritten afterward.
+        if (!CaptureWriter.encodeChunkHeader(
+                bytes, record.id.toInt(), record.createdAtMillis, record.sampleRate,
+                record.channelCount, sampleFormatCode(record.sampleFormat), record.continuesPreviousChunk,
+                record.state.code.toInt(), record.payloadChecksum, record.payloadBytes, record.sampleFrames,
+            )) throw IOException("Unable to encode chunk header")
         record.headerGeneration = 1L
-        writeMutableSlotBytes(bytes, CHUNK_SLOT_A_OFFSET, record)
 
         access.seek(0L)
         access.write(bytes)
@@ -3756,13 +3746,15 @@ internal class PersistentAudioChunkStore internal constructor(
         forceToDisk: Boolean,
     ) {
         requireUnpinnedMutationLocked(record.file)
-        val nextGeneration = if (record.headerGeneration == Long.MAX_VALUE) 1L else record.headerGeneration + 1L
-        val slotOffset = if ((nextGeneration and 1L) == 0L) CHUNK_SLOT_B_OFFSET else CHUNK_SLOT_A_OFFSET
-        val bytes = ByteArray(CHUNK_SLOT_BYTES)
         val previousGeneration = record.headerGeneration
+        val nextGeneration = if (previousGeneration == Long.MAX_VALUE) 1L else previousGeneration + 1L
+        val bytes = chunkSlotBytes
+        val slotOffset = CaptureWriter.encodeChunkSlot(
+            bytes, nextGeneration, record.state.code.toInt(), record.payloadChecksum, record.payloadBytes, record.sampleFrames,
+        )
+        if (slotOffset < 0) throw IOException("Unable to encode chunk checkpoint")
         record.headerGeneration = nextGeneration
         try {
-            writeMutableSlotBytes(bytes, 0, record)
             if (access != null) {
                 access.seek(slotOffset.toLong())
                 access.write(bytes)
@@ -3779,20 +3771,6 @@ internal class PersistentAudioChunkStore internal constructor(
             record.headerGeneration = previousGeneration
             throw error
         }
-    }
-
-    private fun writeMutableSlotBytes(
-        bytes: ByteArray,
-        offset: Int,
-        record: ChunkRecord,
-    ) {
-        writeLongLE(bytes, offset, record.headerGeneration)
-        writeIntLE(bytes, offset + 8, record.state.code.toInt())
-        writeIntLE(bytes, offset + 12, record.payloadChecksum)
-        writeLongLE(bytes, offset + 16, record.payloadBytes)
-        writeLongLE(bytes, offset + 24, record.sampleFrames)
-        writeIntLE(bytes, offset + 32, crc32(bytes, offset, CHUNK_SLOT_CRC_OFFSET))
-        writeIntLE(bytes, offset + 36, 0)
     }
 
     private data class ChunkHeaderSnapshot(val header: ParsedHeader, val length: Long)
@@ -4104,15 +4082,9 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val RECOVERY_RETIREMENT_BATCH = 64
         private const val MAX_CACHED_CHUNK_HEADERS = 32_768
         private val chunkHeaderCache = LinkedHashMap<String, CachedChunkHeader>(256, 0.75f, true)
-        private const val CHUNK_MAGIC = 0x52564348 // RVCH
-        private const val CHUNK_VERSION = 2
         private const val CHUNK_HEADER_BYTES = 128
-        private const val CHUNK_IMMUTABLE_CRC_OFFSET = 40
         private const val CHUNK_CONTINUES_PREVIOUS = 1
-        private const val CHUNK_SLOT_A_OFFSET = 48
-        private const val CHUNK_SLOT_B_OFFSET = 88
         private const val CHUNK_SLOT_BYTES = 40
-        private const val CHUNK_SLOT_CRC_OFFSET = 32
         private const val CHUNK_PAYLOAD_BYTES = 1024 * 1024
         private const val MAX_CHANNEL_COUNT = 2
         private const val UINT32_HALF_RANGE = 0x8000_0000L
@@ -4138,12 +4110,6 @@ internal class PersistentAudioChunkStore internal constructor(
             return if (b > 0L && a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
         }
 
-        private fun crc32(bytes: ByteArray, offset: Int, count: Int): Int {
-            val crc = CRC32()
-            crc.update(bytes, offset, count)
-            return crc.value.toInt()
-        }
-
         private fun readIntLE(bytes: ByteArray, offset: Int): Int {
             return (bytes[offset].toInt() and 0xff) or
                 ((bytes[offset + 1].toInt() and 0xff) shl 8) or
@@ -4166,11 +4132,6 @@ internal class PersistentAudioChunkStore internal constructor(
             return value
         }
 
-        private fun writeLongLE(bytes: ByteArray, offset: Int, value: Long) {
-            for (index in 0 until 8) {
-                bytes[offset + index] = (value ushr (index * 8)).toByte()
-            }
-        }
         /** Atomic pair admission never waits under a store monitor or publishes a partial pair. */
         internal fun awaitDirectoryOwnership(stores: List<PersistentAudioChunkStore>, cancelled: () -> Boolean) {
             val registry = stores.firstOrNull()?.directoryOwnership ?: return

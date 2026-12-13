@@ -31,6 +31,13 @@ internal object CaptureWriter {
     /** With next = -1, order the full ring or report a repeated row ID. */
     external fun orderRecovered(ids: IntArray, next: Long): Int
     external fun checkpoint(header: ByteArray): Int
+    external fun encodeChunkHeader(
+        bytes: ByteArray, id: Int, created: Long, rate: Int, channels: Int, format: Int,
+        continues: Boolean, state: Int, checksum: Int, payload: Long, frames: Long,
+    ): Boolean
+    external fun encodeChunkSlot(
+        bytes: ByteArray, generation: Long, state: Int, checksum: Int, payload: Long, frames: Long,
+    ): Int
     external fun recover(actual: Long, frame: Int, finalized: Boolean, payload: Long, frames: Long): Long
     external fun prefix(start: Long, observed: Long, requested: Int, frame: Int): Int
 

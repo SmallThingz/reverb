@@ -147,20 +147,58 @@ pub(crate) fn reverb_writer_plan(
 }
 
 // RVCH v2. Verify only the defined regions; reserved padding is not covered.
-fn crc_matches(data: &[u8], len: usize) -> bool {
+fn chunk_crc(data: &[u8]) -> u32 {
     const IEEE: [u32; 16] = [
         0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
         0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278,
         0xbdbdf21c,
     ];
     let mut crc = !0u32;
-    for &byte in &data[..len] {
+    for &byte in data {
         crc ^= byte as u32;
         for _ in 0..2 {
             crc = (crc >> 4) ^ IEEE[(crc & 15) as usize];
         }
     }
-    !crc == word(data, len)
+    !crc
+}
+
+fn crc_matches(data: &[u8], len: usize) -> bool {
+    chunk_crc(&data[..len]) == word(data, len)
+}
+
+pub(crate) fn encode_chunk_slot(
+    generation: i64, state: i32, checksum: i32, payload: i64, frames: i64,
+) -> [u8; 40] {
+    let mut bytes = [0; 40];
+    bytes[..8].copy_from_slice(&generation.to_le_bytes());
+    bytes[8..12].copy_from_slice(&state.to_le_bytes());
+    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+    bytes[16..24].copy_from_slice(&payload.to_le_bytes());
+    bytes[24..32].copy_from_slice(&frames.to_le_bytes());
+    let crc = chunk_crc(&bytes[..32]);
+    bytes[32..36].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+pub(crate) fn encode_chunk_header(
+    id: i32, created: i64, rate: i32, channels: i32, format: i32, continues: bool,
+    slot: &[u8; 40],
+) -> [u8; 128] {
+    let mut bytes = [0; 128];
+    bytes[..4].copy_from_slice(&0x52564348u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&id.to_le_bytes());
+    bytes[12..16].copy_from_slice(&128u32.to_le_bytes());
+    bytes[16..24].copy_from_slice(&created.to_le_bytes());
+    bytes[24..28].copy_from_slice(&rate.to_le_bytes());
+    bytes[28..32].copy_from_slice(&channels.to_le_bytes());
+    bytes[32..36].copy_from_slice(&format.to_le_bytes());
+    bytes[36] = u8::from(continues);
+    let crc = chunk_crc(&bytes[..40]);
+    bytes[40..44].copy_from_slice(&crc.to_le_bytes());
+    bytes[48..88].copy_from_slice(slot);
+    bytes
 }
 
 fn word(bytes: &[u8], pos: usize) -> u32 {

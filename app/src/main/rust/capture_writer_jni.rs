@@ -38,6 +38,38 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_checkpoint(
     critical(env, bytes, false, |p| reverb_writer_checkpoint(&*p.cast())).unwrap_or(-1)
 }
 
+unsafe fn write_chunk_bytes<const N: usize>(env: Env, dest: Object, bytes: &[u8; N]) -> bool {
+    let table = &**env;
+    if dest.is_null() || (table.get_array_length)(env, dest) != N as i32 {
+        return false;
+    }
+    // A single fixed-size copy: no VM pin spans chunk encoding or disk I/O.
+    (table.set_byte_region)(env, dest, 0, N as i32, bytes.as_ptr().cast());
+    (table.exception_check)(env) == 0
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_encodeChunkHeader(
+    env: Env, _this: Object, dest: Object, id: i32, created: i64, rate: i32, channels: i32,
+    format: i32, continues: u8, state: i32, checksum: i32, payload: i64, frames: i64,
+) -> u8 {
+    let slot = encode_chunk_slot(1, state, checksum, payload, frames);
+    let bytes = encode_chunk_header(id, created, rate, channels, format, continues != 0, &slot);
+    u8::from(write_chunk_bytes(env, dest, &bytes))
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_encodeChunkSlot(
+    env: Env, _this: Object, dest: Object, generation: i64, state: i32, checksum: i32,
+    payload: i64, frames: i64,
+) -> i32 {
+    let bytes = encode_chunk_slot(generation, state, checksum, payload, frames);
+    if !write_chunk_bytes(env, dest, &bytes) {
+        return -1;
+    }
+    if generation & 1 == 0 { 88 } else { 48 }
+}
+
 unsafe fn block_size(env: Env, bytes: Object) -> Option<i32> {
     if bytes.is_null() {
         return None;
