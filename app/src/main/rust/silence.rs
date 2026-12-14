@@ -234,6 +234,7 @@ impl Window<'_> {
             }
         }
         let scale = 4. / (self.gain * self.gain);
+        let hz_per_bin = self.rate / self.n as f64;
         for bin in bins {
             let angle = -2. * PI * bin as f64 / self.n as f64;
             let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
@@ -255,7 +256,7 @@ impl Window<'_> {
                 } else {
                     scale
                 };
-            out.hz[bin] = bin as f64 * self.rate / self.n as f64;
+            out.hz[bin] = bin as f64 * hz_per_bin;
         }
     }
 
@@ -348,9 +349,13 @@ impl Window<'_> {
         } else {
             1.
         };
+        // n is a power of two. Scaling the integer rate first is exact and
+        // yields the same rounded bin coordinates for these normal, finite values.
+        let hz_per_bin = self.rate / n as f64;
+        let error = hz_per_bin / (n - 1) as f64;
         for i in 0..=ny {
             let mut power = raw[i];
-            let mut hz = i as f64 * self.rate / n as f64;
+            let mut hz = i as f64 * hz_per_bin;
             if self.frames >= ny
                 && (2..ny - 1).contains(&i)
                 && power > 0.
@@ -382,8 +387,7 @@ impl Window<'_> {
                     unsafe { sin(PI * x) / (PI * x * (1. - x * x)) }
                 };
                 power /= gain * gain;
-                hz = (i as f64 + delta) * self.rate / n as f64;
-                let error = self.rate / n as f64 / (n - 1) as f64;
+                hz = (i as f64 + delta) * hz_per_bin;
                 if hz > 20000. && hz - 20000. <= error {
                     hz = 20000.
                 }
@@ -708,18 +712,30 @@ unsafe fn reverb_silence_analyze(
     } else {
         2. * PI * offset / (n - 1) as f64
     };
+    // Digital silence is common after native input policy mutes a client.
+    // Detect the unsigned PCM8 midpoint and signed PCM/f32 +0 directly;
+    // f32 -0 and all nonfinite representations still use normal decoding.
+    let quiet_byte = if w == 1 { 128 } else { 0 };
+    let (words, tail) = pcm.as_chunks::<8>();
+    let digital_zero = words.iter().all(|word| *word == [quiet_byte; 8])
+        && tail.iter().all(|&byte| byte == quiet_byte);
     let mut invalid = 0;
+    let mut zero_lanes = 0;
     fp.fill(0.);
     stats.fill(0.);
     for c in 0..ch {
         let samples = &mut samples[..m];
-        let (sum, zero) = decode_lane(pcm, w, ch, c, samples, &mut invalid);
-        if m < n / 2 {
+        let (sum, zero) = if digital_zero {
+            (0., true)
+        } else {
+            decode_lane(pcm, w, ch, c, samples, &mut invalid)
+        };
+        if !zero && m < n / 2 {
             for &v in samples.iter() {
                 stats[0] = stats[0].max(v * v);
             }
         }
-        if observe != 0 {
+        if !zero && observe != 0 {
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut first, mut left, mut right) = (0., 0., 0.);
             let mid = m / 2;
@@ -745,9 +761,11 @@ unsafe fn reverb_silence_analyze(
         // Digital silence, not an amplitude threshold. Invalid samples still force
         // retention; never let observations from an earlier channel/window leak.
         if zero {
+            zero_lanes |= 1 << c;
+            let hz_per_bin = rate / n as f64;
             powers[c * bins..(c + 1) * bins].fill(0.);
             for (bin, hz) in freq[c * bins..(c + 1) * bins].iter_mut().enumerate() {
-                *hz = bin as f64 * rate / n as f64;
+                *hz = bin as f64 * hz_per_bin;
             }
             continue;
         }
@@ -779,7 +797,7 @@ unsafe fn reverb_silence_analyze(
         return invalid;
     }
     let obs = Observation::read(arena, n, ch, m, rate as i32, invalid != 0);
-    invalid | gate.step(&obs, thresholds, count, observe, rate as i32)
+    invalid | gate.step(&obs, thresholds, count, observe, rate as i32, zero_lanes)
 }
 
 // The configuration and frame clock live behind the existing FFT workspace.
@@ -881,7 +899,14 @@ impl<'a> Observation<'a> {
         bits
     }
 
-    fn classify(&self, thresholds: &[f64], points: &[i32], minimum: f64, scale: f64) -> i32 {
+    fn classify(
+        &self,
+        thresholds: &[f64],
+        points: &[i32],
+        minimum: f64,
+        scale: f64,
+        zero_lanes: i32,
+    ) -> i32 {
         if self.invalid || (self.frames < self.n / 2 && self.stats[0] > minimum) {
             return BASELINE;
         }
@@ -897,7 +922,11 @@ impl<'a> Observation<'a> {
             false
         };
         let bins = self.n / 2 + 1;
+        let hz_per_bin = self.rate / self.n as f64;
         for c in 0..self.channels {
+            if zero_lanes & (1 << c) != 0 {
+                continue;
+            }
             for (bin, &t) in thresholds.iter().enumerate().skip(1) {
                 let i = c * bins + bin;
                 let hz = self.freq[i];
@@ -906,7 +935,7 @@ impl<'a> Observation<'a> {
                 }
                 let cutoff = if !points.is_empty()
                     && (!flat || !t.is_finite())
-                    && hz != bin as f64 * self.rate / self.n as f64
+                    && hz != bin as f64 * hz_per_bin
                 {
                     power(threshold(points, hz))
                 } else {
@@ -944,6 +973,7 @@ impl Gate {
         count: i32,
         edges: i32,
         rate: i32,
+        zero_lanes: i32,
     ) -> i32 {
         let hold_count = rate * 200 / 1000;
         // A pending boundary may only promote to baseline. Never advance the
@@ -956,7 +986,7 @@ impl Gate {
         };
         let points = &self.curve[..2 * self.points as usize];
         let decision = if self.enabled != 0 {
-            obs.classify(thresholds, points, self.minimum, scale)
+            obs.classify(thresholds, points, self.minimum, scale, zero_lanes)
         } else {
             QUIET
         };
@@ -1031,11 +1061,12 @@ unsafe fn reverb_silence_config(
     gate.points = len as u32 / 2;
     gate.enabled = enabled as u32;
     gate.minimum = min_power(curve);
+    let hz_per_bin = f64::from(rate) / f64::from(n);
     for (i, t) in slice::from_raw_parts_mut(tail.add(GATE_WORDS), bins)
         .iter_mut()
         .enumerate()
     {
-        let hz = i as f64 * rate as f64 / n as f64;
+        let hz = i as f64 * hz_per_bin;
         *t = if (20.0..=20000.0).contains(&hz) {
             power(threshold(curve, hz))
         } else {
@@ -1080,6 +1111,7 @@ unsafe fn reverb_silence_probe(
         points,
         min_power(points),
         scale,
+        0, // caller-supplied thresholds may not be powers of a dB curve
     )
 }
 
