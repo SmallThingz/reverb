@@ -902,7 +902,9 @@ class ReverbServiceStateDeliveryTest {
             val priorFeedbackIds = AppFeedbackCenter.events.value.map { it.id }.toSet()
             val sampling = entry != OptionalCaptureAdmissionEntry.UI_BIND && entry != OptionalCaptureAdmissionEntry.UI_REBIND &&
                 entry != OptionalCaptureAdmissionEntry.UI_FOREGROUND && entry != OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY
-            val retryGate = field("foregroundCaptureRetryGate").get(service) as ForegroundCaptureRetryGate
+            val retryField = field("foregroundPhase")
+            fun retryPhase() = retryField.getInt(service)
+            fun blocked() = retryPhase() and CaptureLifetime.BLOCKED != 0
             val retryOwner = Any()
             val foregroundStarts = AtomicInteger()
             val initial = entry == OptionalCaptureAdmissionEntry.INITIAL_HELD || entry == OptionalCaptureAdmissionEntry.INITIAL_TIMED
@@ -930,8 +932,8 @@ class ReverbServiceStateDeliveryTest {
                 setField("audioRecord", input)
                 setField("configuredCaptureSnapshot", service.getConfigurationSnapshot())
                 if (entry == OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY) {
-                    retryGate.startFailed(foregroundAtAttempt = false)
-                    setField("foregroundStartBlocked", true)
+                    retryField.setInt(service, CaptureLifetime.startFailed(retryPhase(), foregroundAtAttempt = false))
+                    assertTrue(blocked())
                     setField("foregroundServiceTimedOut", true)
                     setField("state", ReverbService.STATE_PAUSED)
                     setField("audioRecord", null)
@@ -979,8 +981,8 @@ class ReverbServiceStateDeliveryTest {
                     OptionalCaptureAdmissionEntry.UI_FOREGROUND -> service.setAppUiForeground(Any(), true)
                     OptionalCaptureAdmissionEntry.UI_RETRY_ELIGIBILITY -> {
                         service.setAppUiForeground(retryOwner, true)
-                        assertTrue("A refused observation must not spend retry eligibility", retryGate.retryAvailable)
-                        assertTrue(field("foregroundStartBlocked").getBoolean(service))
+                        assertTrue("A refused observation must not spend retry eligibility", CaptureLifetime.retryAvailable(retryPhase()))
+                        assertTrue(blocked())
                         assertTrue(field("foregroundServiceTimedOut").getBoolean(service))
                         assertFalse(field("persistenceFailureBlocked").getBoolean(service))
                         assertEquals(0, foregroundStarts.get())
@@ -988,13 +990,13 @@ class ReverbServiceStateDeliveryTest {
                         assertEquals(64, completedControls.get())
                         service.setAppUiForeground(retryOwner, false)
                         service.setAppUiForeground(retryOwner, true)
-                        assertTrue("Admission alone must not spend retry eligibility", retryGate.retryAvailable)
-                        assertTrue(field("foregroundStartBlocked").getBoolean(service))
+                        assertTrue("Admission alone must not spend retry eligibility", CaptureLifetime.retryAvailable(retryPhase()))
+                        assertTrue(blocked())
                         assertTrue(field("foregroundServiceTimedOut").getBoolean(service))
                         assertEquals(0, foregroundStarts.get())
                         drain()
-                        assertFalse("Only the accepted audio callback consumes the retry", retryGate.retryAvailable)
-                        assertFalse(field("foregroundStartBlocked").getBoolean(service))
+                        assertFalse("Only the accepted audio callback consumes the retry", CaptureLifetime.retryAvailable(retryPhase()))
+                        assertFalse(blocked())
                         assertFalse(field("foregroundServiceTimedOut").getBoolean(service))
                         assertEquals("Accepted retry reaches the platform handoff without opening input", 1, foregroundStarts.get())
                     }

@@ -12,7 +12,9 @@ Separate checks exhaust lifetime flags, format changes and retention alignment b
 Input effects are decided before reading listening authority. The continuation decision
 runs only after resolving retention and observing current store ownership. Combining those
 calls would require speculative reads across reentrant operations. Lifetime decisions
-use a single 128-byte table from Rust with fresh flags, never cached service state.
+use the 128-byte prefix of a Rust table with fresh flags, never cached service state.
+Five 8-byte rows encode foreground block and retry transitions; only the service
+owns the current word.
 No input sample or visualizer callback participates in this policy.
 
 This tests the Linux host DSO, not Android scheduling, permissions, device input,

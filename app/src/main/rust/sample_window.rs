@@ -598,6 +598,24 @@ pub extern "system" fn boot_notice(
     state
 }
 
+// Two bits per state, [active, waiting]. Window edges select a watch action;
+// a blocked first attempt waits without arming a timer. Later retries never
+// restart the deadline. Only visible attempts may advance the backoff.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootRetryPlan"]
+pub extern "system" fn boot_retry_plan(_: Env, _: Object) -> i32 {
+    const fn pair(active: i32, waiting: i32) -> i32 { active | (waiting << 2) }
+    const WAIT: i32 = 1;
+    const START: i32 = 2;
+    const LAUNCH: i32 = 1;
+    const ADVANCE: i32 = 2;
+    (0x425 << 20)
+        | pair(0, START)                      // ready edge
+        | (pair(WAIT, WAIT) << 4)             // screen off or blocked
+        | (pair(0, 0) << 8)                   // retain active clock
+        | (pair(START, WAIT) << 12)           // first clock and trying notice
+        | (pair(LAUNCH | ADVANCE, 0) << 16)   // after admission and again after timer arm
+}
+
 // A single elapsed-time window starts on the first ready screen. Waiting for
 // unlock never advances backoff or extends an existing deadline.
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_bootDeadline"]

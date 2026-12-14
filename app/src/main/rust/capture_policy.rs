@@ -397,10 +397,11 @@ pub extern "system" fn settings_resume(
 
 // Compile the finite lifetime state space once. Android indexes this table with
 // fresh facts at every existing observation point, including after reentrant work.
-const fn lifetime_table() -> [u8; 128] {
-    let mut decisions = [0; 128];
+const LIFETIME_BYTES: usize = 128 + 5 * 8;
+const fn lifetime_table() -> [u8; LIFETIME_BYTES] {
+    let mut decisions = [0; LIFETIME_BYTES];
     let mut i = 0;
-    while i < decisions.len() {
+    while i < 128 {
         let intent = i & 1 != 0;
         let blocked = i & 2 != 0;
         let timeout = i & 4 != 0;
@@ -421,10 +422,22 @@ const fn lifetime_table() -> [u8; 128] {
         }
         i += 1;
     }
+    // Bits 0..1: fresh, eligible, spent. Bit 2: foreground start blocked.
+    // A background failure grants at most one retry per explicit intent.
+    let mut state = 0;
+    while state < 8 {
+        let budget = (state & 3) as u8;
+        decisions[128 + state] = budget; // activate without renewing the budget
+        decisions[136 + state] = (state & 4) as u8; // explicit control resets only the budget
+        decisions[144 + state] = if budget <= 1 { 5 } else { 6 }; // background failure
+        decisions[152 + state] = 6; // foreground failure
+        decisions[160 + state] = 2; // retry adopted
+        state += 1;
+    }
     decisions
 }
 
-pub static REVERB_CAPTURE_LIFETIME: [u8; 128] = lifetime_table();
+pub static REVERB_CAPTURE_LIFETIME: [u8; LIFETIME_BYTES] = lifetime_table();
 
 // RecordingTileService observes the cache on both the audio owner and Android
 // main thread. Compile all small boolean decisions once; never retain their

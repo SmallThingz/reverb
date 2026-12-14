@@ -1625,12 +1625,12 @@ class FormattingAndHistoryMathTest {
 
     @Test
     fun backgroundForegroundFailureGetsOneAutomaticRetryAcrossErrorSheetFocusReturns() {
-        val gate = ForegroundCaptureRetryGate()
-        gate.startFailed(foregroundAtAttempt = false)
+        var gate = CaptureLifetime.initialPhase
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
         assertFalse(foregroundRetryForTest(gate, focused = false))
         assertTrue(foregroundRetryForTest(gate, focused = true))
-        gate.retryAccepted()
-        gate.startFailed(foregroundAtAttempt = true)
+        gate = CaptureLifetime.retryAccepted(gate)
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = true)
         for (focused in listOf(false, true, false, true)) {
             assertFalse(foregroundRetryForTest(gate, focused))
         }
@@ -1638,42 +1638,42 @@ class FormattingAndHistoryMathTest {
 
     @Test
     fun failedEligibleStartDoesNotCreateARecoveryOpportunityWhenItsErrorSheetCloses() {
-        val gate = ForegroundCaptureRetryGate()
+        var gate = CaptureLifetime.initialPhase
         // The attempt was foreground even if its failure callback is delivered after a
         // window took focus. Classification follows the captured attempt, not delivery.
-        gate.startFailed(foregroundAtAttempt = true)
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = true)
         assertFalse(foregroundRetryForTest(gate, focused = false))
         assertFalse(foregroundRetryForTest(gate, focused = true))
     }
 
     @Test
     fun consumedForegroundRetryCannotRearmWhenFocusChangesBeforeFailureDelivery() {
-        val gate = ForegroundCaptureRetryGate()
-        gate.startFailed(foregroundAtAttempt = false)
-        gate.retryAccepted()
+        var gate = CaptureLifetime.initialPhase
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
+        gate = CaptureLifetime.retryAccepted(gate)
         // Even a retry that raced back into background cannot grant itself another try.
-        gate.startFailed(foregroundAtAttempt = false)
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
         assertFalse(foregroundRetryForTest(gate, focused = true))
     }
 
     @Test
     fun acceptedExplicitCaptureIntentResetsAutomaticRetryBudgetWithoutStartingItself() {
-        val gate = ForegroundCaptureRetryGate()
-        gate.startFailed(foregroundAtAttempt = true)
-        assertFalse(gate.retryAvailable)
+        var gate = CaptureLifetime.initialPhase
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = true)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
         // The same reset runs after accepted Start or Stop. Start itself calls the normal
         // start path; reset alone must not schedule capture or fabricate a failed attempt.
-        gate.resetForExplicitIntent()
-        assertFalse(gate.retryAvailable)
-        gate.startFailed(foregroundAtAttempt = false)
+        gate = CaptureLifetime.resetForExplicitIntent(gate)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
         assertTrue(foregroundRetryForTest(gate, focused = true))
-        gate.retryAccepted()
-        gate.resetForExplicitIntent()
-        gate.startFailed(foregroundAtAttempt = false)
+        gate = CaptureLifetime.retryAccepted(gate)
+        gate = CaptureLifetime.resetForExplicitIntent(gate)
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
         assertTrue(foregroundRetryForTest(gate, focused = true))
     }
 
-    private fun foregroundRetryForTest(gate: ForegroundCaptureRetryGate, focused: Boolean): Boolean =
+    private fun foregroundRetryForTest(gate: Int, focused: Boolean): Boolean =
         shouldRetrySuspendedListeningWithForegroundUi(
             listeningIntentEnabled = true,
             serviceDestroying = false,
@@ -1681,7 +1681,7 @@ class FormattingAndHistoryMathTest {
             foregroundStartBlocked = true,
             foregroundServiceTimedOut = false,
             persistenceFailureBlocked = false,
-            foregroundStartRetryAvailable = gate.retryAvailable,
+            foregroundStartRetryAvailable = CaptureLifetime.retryAvailable(gate),
         )
 
     @Test

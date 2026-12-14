@@ -378,10 +378,8 @@ open class ReverbService : Service() {
     @Volatile private var durableCaptureBufferSlot: BufferSlot? = null
     @Volatile private var durableCaptureIntentAuthorityValid = false
 
-    @Volatile
-    private var foregroundStartBlocked = false
-    // Guarded by listeningIntentLock. A focus-return retry is bounded to this capture intent.
-    private val foregroundCaptureRetryGate = ForegroundCaptureRetryGate()
+    @Volatile private var foregroundPhase = CaptureLifetime.initialPhase
+    private val foregroundStartBlocked get() = foregroundPhase and CaptureLifetime.BLOCKED != 0
 
     private var activeExportToken: ExportCancellationToken? = null
 
@@ -747,11 +745,10 @@ open class ReverbService : Service() {
                         foregroundStartBlocked = foregroundStartBlocked,
                         foregroundServiceTimedOut = foregroundServiceTimedOut,
                         persistenceFailureBlocked = persistenceFailureBlocked,
-                        foregroundStartRetryAvailable = foregroundCaptureRetryGate.retryAvailable,
+                        foregroundStartRetryAvailable = CaptureLifetime.retryAvailable(foregroundPhase),
                     )
                 ) {
-                    foregroundCaptureRetryGate.retryAccepted()
-                    foregroundStartBlocked = false
+                    foregroundPhase = CaptureLifetime.retryAccepted(foregroundPhase)
                     foregroundServiceTimedOut = false
                     listeningCommandGeneration.get()
                 } else {
@@ -1326,7 +1323,7 @@ open class ReverbService : Service() {
                     }
                     CapturePolicy.ACTIVATE -> {
                         activeBufferSlot = requestedSlot
-                        foregroundStartBlocked = false
+                        foregroundPhase = CaptureLifetime.activate(foregroundPhase)
                         foregroundServiceTimedOut = false
                     }
                     CapturePolicy.CLEAR_FAILURE -> persistenceFailureBlocked = false
@@ -1337,7 +1334,7 @@ open class ReverbService : Service() {
                         if (enabled) BootResumeNotification.dismissAutomaticStatus(this)
                         else BootResumeNotification.dismiss(this)
                         foregroundAdmissionGeneration.incrementAndGet()
-                        foregroundCaptureRetryGate.resetForExplicitIntent()
+                        foregroundPhase = CaptureLifetime.resetForExplicitIntent(foregroundPhase)
                         captureControlFence.recordAcceptedControl(expectedControl)
                     }
                     CapturePolicy.INGRESS -> publishCaptureIngress()
@@ -1615,8 +1612,7 @@ open class ReverbService : Service() {
             // Background microphone-FGS rejection can recover on genuine UI foregrounding.
             // A failed eligible attempt must not be retried by its own error sheet losing
             // and restoring focus. Keep the attempt snapshot even if delivery was delayed.
-            foregroundCaptureRetryGate.startFailed(attempt.foregroundAtAttempt)
-            foregroundStartBlocked = true
+            foregroundPhase = CaptureLifetime.startFailed(foregroundPhase, attempt.foregroundAtAttempt)
             captureContinuityGeneration.incrementAndGet()
             state = STATE_PAUSED
             val next = listeningCommandGeneration.incrementAndGet()
@@ -6410,15 +6406,6 @@ internal data class ForegroundCaptureAttempt(
 ) {
     fun isCurrent(currentCommandGeneration: Long, currentAdmissionGeneration: Long): Boolean =
         commandGeneration == currentCommandGeneration && admissionGeneration == currentAdmissionGeneration
-}
-
-/** One automatic eligibility retry per capture intent; explicit Start/Stop begins a new intent. */
-internal class ForegroundCaptureRetryGate {
-    private var state = 0
-    val retryAvailable get() = state == 1
-    fun startFailed(foregroundAtAttempt: Boolean) { state = CapturePolicy.retryAfterFailure(state, foregroundAtAttempt) }
-    fun retryAccepted() { state = 2 }
-    fun resetForExplicitIntent() { state = 0 }
 }
 
 internal fun shouldRetrySuspendedListeningWithForegroundUi(

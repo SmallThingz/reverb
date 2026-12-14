@@ -11,6 +11,33 @@ import org.junit.Test
 class ServiceForegroundLifetimeTest {
 
     @Test
+    fun foregroundActivationAndAcceptedControlObserveTheCurrentRetryStateSeparately() {
+        var gate = CaptureLifetime.initialPhase
+        assertFalse(gate and CaptureLifetime.BLOCKED != 0)
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
+        assertTrue(gate and CaptureLifetime.BLOCKED != 0)
+        assertTrue(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.activate(gate)
+        assertFalse(gate and CaptureLifetime.BLOCKED != 0)
+        assertTrue(CaptureLifetime.retryAvailable(gate))
+        // Dismissal reenters before the accepted command renews the budget.
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = true)
+        assertTrue(gate and CaptureLifetime.BLOCKED != 0)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.resetForExplicitIntent(gate)
+        assertTrue(gate and CaptureLifetime.BLOCKED != 0)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
+        assertTrue(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.retryAccepted(gate)
+        assertFalse(gate and CaptureLifetime.BLOCKED != 0)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
+        gate = CaptureLifetime.startFailed(gate, foregroundAtAttempt = false)
+        assertTrue(gate and CaptureLifetime.BLOCKED != 0)
+        assertFalse(CaptureLifetime.retryAvailable(gate))
+    }
+
+    @Test
     fun durableLifecycleRejectionHasFactualReasonAndNoPlatformCause() {
         for (rejection in DurableSaveLifetimeRejection.entries) {
             val result = attemptDurableSaveLifetimeProtection(rejection,

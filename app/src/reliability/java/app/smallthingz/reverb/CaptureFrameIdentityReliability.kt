@@ -687,7 +687,7 @@ private fun verifyBlockedWriterNewStart(context: Context, report: StringBuilder)
                 check(replacement.entered.await(10, TimeUnit.SECONDS)) {
                     val intentState = synchronized(checkNotNull(fixture.service.frameField("listeningIntentLock"))) {
                         "state=${fixture.service.frameField("state")}, " +
-                            "foregroundStartBlocked=${fixture.service.frameField("foregroundStartBlocked")}, " +
+                            "foregroundStartBlocked=${(fixture.service.frameField("foregroundPhase") as Int) and CaptureLifetime.BLOCKED != 0}, " +
                             "persistenceFailureBlocked=${fixture.service.frameField("persistenceFailureBlocked")}, " +
                             "durableListeningIntentEnabled=${fixture.service.frameField("durableListeningIntentEnabled")}, " +
                             "commandGeneration=${fixture.service.frameField("listeningCommandGeneration")}, " +

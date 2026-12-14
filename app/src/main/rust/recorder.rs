@@ -246,16 +246,6 @@ pub extern "system" fn restore_foreground(
     }
 }
 
-// One retry after a background-only failure; repeated failures cannot renew it.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retryAfterFailure"]
-pub extern "system" fn retry_after_failure(_: Env, _: Object, state: i32, foreground: u8) -> i32 {
-    if (0..=1).contains(&state) && foreground == 0 {
-        1
-    } else {
-        2
-    }
-}
-
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_automaticStop"]
 pub extern "system" fn automatic_stop(
     _: Env,

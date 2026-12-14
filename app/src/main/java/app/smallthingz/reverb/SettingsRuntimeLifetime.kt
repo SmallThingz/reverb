@@ -30,9 +30,29 @@ internal class SettingsRuntimeLifetime {
     fun isActive(): Boolean = ledger.get() >= 8
 }
 
-// Only the policy is cached. Never cache a service observation or a command generation.
-private object CaptureLifetime {
-    val table = CapturePolicy.lifetimeTable()
+/**
+ * Writers hold listeningIntentLock. Publish block and retry budget together;
+ * readers outside that lock only observe the block bit. The service owns the
+ * word; only Rust's immutable policy is shared across instances.
+ */
+internal object CaptureLifetime {
+    private val table = CapturePolicy.lifetimeTable().also {
+        check(it.size == 168) { "Capture lifetime ABI: expected 168 bytes, got ${it.size}; rebuild Kotlin and Rust together" }
+    }
+
+    fun allows(key: Int, decision: Int) = table[key].toInt() and decision != 0
+
+    const val BLOCKED = 4
+    val initialPhase = 0
+    fun retryAvailable(phase: Int) = phase and 3 == 1
+
+    // ACTIVATE and ACCEPT_CONTROL straddle notification dismissal, which may
+    // reenter. Stop runs only the latter; it must not clear a current block.
+    fun activate(phase: Int) = table[128 + phase].toInt()
+    fun resetForExplicitIntent(phase: Int) = table[136 + phase].toInt()
+    fun startFailed(phase: Int, foregroundAtAttempt: Boolean) =
+        table[(if (foregroundAtAttempt) 152 else 144) + phase].toInt()
+    fun retryAccepted(phase: Int) = table[160 + phase].toInt()
 }
 
 internal fun captureLifetimeAllows(
@@ -52,7 +72,7 @@ internal fun captureLifetimeAllows(
     if (destroying) key = key or 16
     if (foreground) key = key or 32
     if (retryAvailable) key = key or 64
-    return CaptureLifetime.table[key].toInt() and decision != 0
+    return CaptureLifetime.allows(key, decision)
 }
 
 internal const val KEEP_STICKY = 1

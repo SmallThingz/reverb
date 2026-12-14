@@ -66,7 +66,6 @@ internal object CapturePolicy {
     const val DROP_FOREGROUND = 1
     const val RESTORE_MIC = 2
     external fun restoreForeground(exportEnded: Boolean, timedOut: Boolean, listening: Boolean, enabled: Boolean, blocked: Boolean): Int
-    external fun retryAfterFailure(state: Int, foreground: Boolean): Int
     external fun automaticStop(destroying: Boolean, requested: Long, current: Long, listening: Boolean): Boolean
     external fun stopDisposition(intent: Boolean, incident: Boolean): Int
     external fun probeInputs(routes: Int, route: Int, sources: Int, source: Int, channels: Int, channel: Int,
@@ -149,6 +148,7 @@ internal object CapturePolicy {
     external fun bootQuery(state: LongArray, event: Int, epoch: Long, start: Long, now: Long): Boolean
     external fun bootWorker(mode: Int, effect: java.util.function.IntUnaryOperator): Boolean
     external fun bootNotice(previous: Int, event: Int, value: Boolean, automatic: Boolean): Int
+    external fun bootRetryPlan(): Int
     external fun bootDeadline(now: Long): Long
     external fun bootDelay(deadline: Long, now: Long, launches: Int): Long
     external fun bootAllowance(remaining: Long, pending: Boolean): Long

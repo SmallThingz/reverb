@@ -20,6 +20,13 @@ internal class BootResumeRetry(
     private val attempting: (deadline: Long) -> Unit = {},
     private val ended: (BootResumeFailure?) -> Unit = {},
 ) : Closeable {
+    // Read once per auto-start session; no callbacks or timers on disabled boots.
+    private val plan = try {
+        CapturePolicy.bootRetryPlan().also { check(it ushr 20 == 0x425) }
+    } catch (missing: UnsatisfiedLinkError) {
+        // Retire the automatic owner and preserve the manual reminder.
+        throw IllegalStateException(missing)
+    }
     private val closed = AtomicBoolean(false)
     @Volatile private var deadline = 0L
     private var windowWatch: Closeable? = null
@@ -56,11 +63,17 @@ internal class BootResumeRetry(
         return true
     }
 
+    // Rust supplies pairs of two-bit actions for [active, waiting]. Re-read
+    // waiting after platform effects: a window callback may have reentered.
+    private fun action(pair: Int) = (plan ushr (pair + if (waitingForWindow) 2 else 0)) and 3
+
     private fun windowChanged(screenTurnedOff: Boolean) {
         try {
             if (retireIfNecessary()) return
-            if (screenTurnedOff || !windowReady()) waitingForWindow = true
-            else if (waitingForWindow) attempt()
+            when (action(if (screenTurnedOff || !windowReady()) 4 else 0)) {
+                1 -> waitingForWindow = true
+                2 -> attempt()
+            }
         } catch (error: Exception) {
             end(BootResumeFailure.UNEXPECTED)
             report(error)
@@ -73,21 +86,21 @@ internal class BootResumeRetry(
             if (retireIfNecessary()) return
             if (!durableIntentEnabled()) return close()
             waitingForWindow = !windowReady()
-            val firstAttempt = deadline == 0L
-            if (firstAttempt) {
-                if (waitingForWindow) return
-                deadline = CapturePolicy.bootDeadline(elapsedMillis())
+            val clock = action(if (deadline == 0L) 12 else 8)
+            when (clock) {
+                1 -> return
+                2 -> deadline = CapturePolicy.bootDeadline(elapsedMillis())
             }
             val end = deadline
             if (retireIfNecessary()) return
-            if (!waitingForWindow) launch(end, ::current, ::close)
-            if (firstAttempt && current()) attempting(end)
+            if (action(16) and 1 != 0) launch(end, { current() }, { close() })
+            if (clock == 2 && current()) attempting(end)
             val revision = timerRevision
             timer = schedule(CapturePolicy.bootDelay(end, elapsedMillis(), launches)) {
                 // Cancellation can race a timer whose callback has already reached the worker queue.
                 if (timerRevision == revision) attempt()
             }
-            if (!waitingForWindow) launches++
+            if (action(16) and 2 != 0) launches++
         } catch (error: Exception) {
             end(BootResumeFailure.UNEXPECTED)
             report(error)
