@@ -183,6 +183,17 @@ fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: 
             *flags &= !TICK_RUNNING;
             return observe(flags, option, true);
         }
+        // Freeze the external command before publishing. A MediaSession seek
+        // is an unbounded Long (even MAX is a seek); a start supplies an exact
+        // signed Int, or NO_SEEK. Never consult a later intent at delivery.
+        38 | 39 => {
+            transition(words, 3, 0, false);
+            if event == 38 && value == NO_SEEK {
+                return 1 << 32; // play without seeking
+            }
+            let target = if event == 39 { value.clamp(0, i32::MAX as i64) } else { value };
+            return ((2 + i64::from(option)) << 32) | i64::from(target as u32);
+        }
         35 => *flags &= !TICK_QUEUED, // main Handler rejected the post
         _ => (),
     }

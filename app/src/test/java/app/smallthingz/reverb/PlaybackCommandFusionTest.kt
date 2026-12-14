@@ -4,6 +4,33 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Test
 
 class PlaybackCommandFusionTest {
+    @Test fun externalCommandFreezesTheOriginalSeekAndIntentBeforePublishing() {
+        val old = RecordingPlaybackOwnership()
+        val next = RecordingPlaybackOwnership()
+        for (flags in 0L..8191L) {
+            for (kind in 0..2) for (value in longArrayOf(Long.MIN_VALUE, Int.MIN_VALUE.toLong(),
+                -1, 0, 1, Int.MAX_VALUE.toLong(), Long.MAX_VALUE)) {
+                val session = kind != 0
+                if (!session && value == Long.MIN_VALUE) continue
+                val restart = kind != 1
+                val seed = old.seeks.transport
+                seed[0] = flags
+                seed[2] = Long.MAX_VALUE
+                seed.copyInto(next.seeks.transport)
+                old.beginExternalCommand()
+                val command = next.beginExternalCommand(value, restart, session)
+                assertArrayEquals(seed, next.seeks.transport)
+                if (!session && value == Long.MAX_VALUE) {
+                    org.junit.Assert.assertEquals(1L shl 32, command)
+                } else {
+                    val target = if (session) value.coerceIn(0L, Int.MAX_VALUE.toLong()) else value
+                    org.junit.Assert.assertEquals(target.toInt(), command.toInt())
+                    org.junit.Assert.assertEquals(if (restart) 3L else 2L, command ushr 32)
+                }
+            }
+        }
+    }
+
     @Test fun commandsPreserveAllTransportWordsIncludingQueuedSeeksAndWrappingClocks() {
         val baseline = RecordingPlaybackOwnership()
         val current = RecordingPlaybackOwnership()
@@ -47,3 +74,8 @@ internal fun RecordingPlaybackOwnership.suspendForGesture() {
 
 internal fun RecordingPlaybackOwnership.seekTo(position: Int) =
     PlaybackWire.step(seeks.transport, 23, position.toLong())
+
+internal fun RecordingPlaybackOwnership.beginExternalCommand(): Long {
+    PlaybackWire.step(seeks.transport, 3)
+    return transportIntentRevision
+}

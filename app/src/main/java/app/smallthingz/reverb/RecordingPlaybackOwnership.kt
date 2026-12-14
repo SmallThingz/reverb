@@ -5,7 +5,6 @@ internal object PlaybackWire {
     const val REPLACE = 0
     const val PLAY = 1
     const val SUSPEND = 2
-    const val EXTERNAL = 3
     const val PAUSE = 4
     const val RETIRE = 5
     const val SEEK = 6
@@ -91,9 +90,9 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun current(token: Long): Boolean = active && generation == token
     fun currentGesture(token: Long, intentToken: Long): Boolean = current(token) && transportIntentRevision == intentToken
     fun resume() { PlaybackWire.step(state, PlaybackWire.PLAY) }
-    fun beginExternalCommand(): Long {
-        PlaybackWire.step(state, PlaybackWire.EXTERNAL)
-        return transportIntentRevision
-    }
+    fun beginExternalCommand(target: Long, restart: Boolean, sessionSeek: Boolean): Long =
+        PlaybackWire.step(state, if (sessionSeek) 39 else 38, target, restart).also {
+            check(it ushr 32 in 1L..3L)
+        }
     fun retire() { PlaybackWire.step(state, PlaybackWire.RETIRE) }
 }

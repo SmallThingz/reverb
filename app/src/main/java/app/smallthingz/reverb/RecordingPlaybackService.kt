@@ -126,7 +126,7 @@ class RecordingPlaybackService : Service() {
             }
             override fun onSeekTo(pos: Long) {
                 if (ownership.current(generation)) {
-                    queueExternalSeek(pos.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(), ownership.wantsPlayback)
+                    queueExternalTransport(pos, ownership.wantsPlayback, sessionSeek = true)
                 }
             }
         }, main)
@@ -161,7 +161,7 @@ class RecordingPlaybackService : Service() {
                 when (intent.action) {
                     ACTION_PAUSE -> pauseFromControls()
                     ACTION_STOP -> stopFromControls()
-                    ACTION_PLAY -> { ensureForeground(); ownership.resume(); queueExternalTransport(::resume) }
+                    ACTION_PLAY -> { ensureForeground(); ownership.resume(); queueExternalTransport() }
                 }
             } else if (!ownership.active && !RecordingPlayback.hasPendingStart()) stopSelfResult(startId)
         }
@@ -184,8 +184,7 @@ class RecordingPlaybackService : Service() {
         if (recording?.let { samePlaybackRecording(it, next) } == true && ownership.active) {
             if (promote) ensureForeground()
             ownership.resume()
-            if (requestedPosition != null) queueExternalSeek(requestedPosition, resume = true)
-            else queueExternalTransport(::resume)
+            queueExternalTransport(requestedPosition?.toLong() ?: Long.MAX_VALUE)
             return
         }
         releaseTransport()
@@ -362,26 +361,28 @@ class RecordingPlaybackService : Service() {
         }
     }
 
-    private fun queueExternalSeek(target: Int, resume: Boolean) = queueExternalTransport {
-        // A verified rename may have rebound the pinned stream within this command's generation.
-        recording?.let { seekMatching(it, target, resume) }
-    }
-
-    private fun queueExternalTransport(command: () -> Unit) = guarded {
+    private fun queueExternalTransport(
+        target: Long = Long.MAX_VALUE, restart: Boolean = true, sessionSeek: Boolean = false,
+    ) = guarded {
         ownership.discontinuity()
         quietStart?.cancel()
         quietStart = null
         ownership.clearQuiet()
         main.removeCallbacks(idleRelease)
         val generation = ownership.generation
-        val revision = ownership.beginExternalCommand()
+        val command = ownership.beginExternalCommand(target, restart, sessionSeek)
+        val revision = ownership.transportIntentRevision
         // Publishing synchronously revokes the exact scrub lease; UI collector scheduling is
         // not part of audible authority. No UI callback is retained by the service.
         publish()
         check(main.post {
             if (!destroyed && ownership.currentGesture(generation, revision)) {
                 ownership.delivered()
-                guarded(command)
+                guarded {
+                    // Resolve the row only after delivery: a verified rename may have rebound it.
+                    if (command == 1L shl 32) resume()
+                    else recording?.let { seekMatching(it, command.toInt(), command ushr 32 == 3L) }
+                }
             }
         }) { "Playback command dispatch was rejected" }
     }
