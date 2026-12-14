@@ -65,7 +65,20 @@ unsafe extern "system" fn step(
     if core::ptr::addr_of!((*ptr).state.epoch).read() != MAGIC {
         return -1;
     }
-    transfer(&mut *ptr, op, a, b)
+    let owner = &mut *ptr;
+    if (36..=39).contains(&op) {
+        // Live reservation: resolve the cadence from this read's facts under
+        // the ring lock. The same FIFO handles partial grants and fences.
+        let bytes = crate::capture_policy::read_request(
+            a as i32, b as i32, owner.state.max_read, op & 1 != 0, op & 2 != 0,
+        );
+        let sequence = transfer(owner, ring::RESERVE, i64::from(bytes), b);
+        if sequence <= 0 {
+            owner.reply[4] = i64::from(bytes); // failure diagnostics only; STATUS rewrites it
+        }
+        return sequence;
+    }
+    transfer(owner, op, a, b)
 }
 
 // The pump and individual queue methods return the same compact grants.

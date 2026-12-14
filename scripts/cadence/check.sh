@@ -10,6 +10,9 @@ git show "$base:$j/ReverbService.kt" >"$d/service"
 git show "$base:$j/RecorderPreferences.kt" >"$d/prefs"
 {
     echo 'package app.smallthingz.reverb'
+    # Keep the retired JVM cache as a historical microbenchmark control only.
+    git show "0c39431276eb775741336909ff589a27e7c5af92:$j/CapturePolicy.kt" |
+        sed -n '/^internal class CaptureCadence(/,/^}/p'
     echo 'enum class ExportFormat { WAV, FLAC }'
     echo 'enum class ExportCodec { PCM_16, OTHER }'
     echo 'object ReverbService {'

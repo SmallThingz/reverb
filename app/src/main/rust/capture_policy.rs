@@ -227,17 +227,22 @@ pub extern "system" fn read_bytes(
     visual: u8,
     foreground: u8,
 ) -> i32 {
-    let millis = if visual != 0 {
+    let frame = frame.max(1);
+    let bytes = read_request(rate, frame, capacity.max(frame), visual != 0, foreground != 0);
+    bytes - bytes % frame
+}
+
+// Both ring capacity and the reservation ceiling are whole frames in production.
+pub(crate) fn read_request(rate: i32, frame: i32, capacity: i32, visual: bool, foreground: bool) -> i32 {
+    let millis = if visual {
         8
-    } else if foreground != 0 {
+    } else if foreground {
         40
     } else {
         1000
     };
-    let frame = frame.max(1);
     let frames = (i64::from(rate.max(1)) * millis / 1000).max(1);
-    let bytes = (frames * i64::from(frame)).min(i64::from(capacity.max(frame))) as i32;
-    bytes - bytes % frame
+    (frames * i64::from(frame)).min(i64::from(capacity)) as i32
 }
 
 fn order_rates(rates: &mut [i32], requested: i32) -> i32 {

@@ -3,7 +3,7 @@
 
 // The C ABI accepts arbitrary integers. Reject unknown opcodes without casting to enum.
 const STATUS: i32 = 0;
-const RESERVE: i32 = 1;
+pub const RESERVE: i32 = 1;
 pub const ACK: i32 = 2;
 pub const POLL: i32 = 3;
 pub const TRANSFER: i32 = 4;
@@ -80,7 +80,7 @@ enum Terminal {
 pub struct Ring {
     pub epoch: i64,
     frame: i32,
-    max_read: i32,
+    pub(crate) max_read: i32,
     capacity: i32,
     slots: usize,
     queue: [u32; MAX_PACKETS],

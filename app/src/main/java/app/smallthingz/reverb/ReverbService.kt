@@ -3977,7 +3977,6 @@ open class ReverbService : Service() {
         preparedCaptureStorage = null
         val release = audioRecordReleaseGeneration.get()
         val continuity = captureContinuityGeneration.get()
-        val cadence = CaptureCadence(storage.budget.frameBytes, storage.budget.maxReadBytes)
         val installed = try { captureIo.install(record, release, continuity, storage,
             admit = { ring -> synchronized(captureIngressLock) {
                 val accepted = captureIngress
@@ -3987,9 +3986,8 @@ open class ReverbService : Service() {
                     null
                 } else {
                     val visualizationEpoch = visualizationCallbacks.currentEpoch()
-                    val requested = cadence.requested(accepted.sampleRate, visualizationEpoch != null,
-                        appUiForeground || silenceSampleRequest?.running() == true)
-                    ring.reserveLive(requested, accepted.stamp, System.nanoTime(), visualizationEpoch)
+                    val foreground = appUiForeground || silenceSampleRequest?.running() == true
+                    ring.reserveLive(foreground, accepted.stamp, System.nanoTime(), visualizationEpoch)
                 }
             } },
             mayComplete = { lease -> synchronized(captureIngressLock) {

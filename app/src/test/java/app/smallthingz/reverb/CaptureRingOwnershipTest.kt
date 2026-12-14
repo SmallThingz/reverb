@@ -191,11 +191,37 @@ class CaptureRingOwnershipTest {
         }
     }
 
+    @Test fun liveCadenceUsesEachReadsFactsAndOnlyThenClampsToAvailableSpace() {
+        val q = CapturePcmRing(CapturePcmBudget(4, 192_000, 384_000, 8))
+        val source = ByteBuffer.allocateDirect(192_000)
+        for (rate in intArrayOf(7_350, 11_025, 44_100, 48_000, 96_000, Int.MAX_VALUE)) {
+            val stamp = CaptureReadStamp(1, 2, 3, 0, rate, 2, 2, 2)
+            for (mode in 0..3) {
+                val visual = mode and 1 != 0
+                val foreground = mode and 2 != 0
+                val lease = q.reserveLive(foreground, stamp, 0, if (visual) 0L else null)!!
+                val millis = if (visual) 8 else if (foreground) 40 else 1000
+                val bytes = (rate.toLong() * millis / 1000 * 4).coerceAtMost(192_000).toInt()
+                assertEquals(bytes, lease.requestedBytes)
+                assertTrue(q.complete(lease, source, bytes, 0, null, 0))
+                q.completePacket(q.takeForWriter(Long.MAX_VALUE)!!)
+            }
+        }
+        val stamp = CaptureReadStamp(1, 2, 3, 0, 48_000, 2, 2, 2)
+        for (bytes in intArrayOf(192_000, 4, 191_996)) {
+            val lease = q.reserveLive(false, stamp, 0, null)!!
+            assertEquals(if (bytes == 4) 192_000 else bytes, lease.requestedBytes)
+            assertTrue(q.complete(lease, source, bytes, 0, null, 0))
+        }
+        assertNull(q.reserveLive(true, stamp, 0, null))
+        assertTrue("7680 bytes requested" in q.exhaustionFailure()!!.message!!)
+    }
+
     @Test fun liveLeaseOwnsImmutableBootClockAndVisualizationAcrossHandoffsAndRetirement() {
         val q = ring()
         val source = ByteBuffer.allocateDirect(8)
         fun reserve(n: Long, visual: Long?) = requireNotNull(
-            q.reserveLive(8, CaptureReadStamp(n + 10, n + 20, n + 30, (n % 2).toByte(), 44_100, 1, 2, 2),
+            q.reserveLive(false, CaptureReadStamp(n + 10, n + 20, n + 30, (n % 2).toByte(), 44_100, 1, 2, 2),
                 Long.MIN_VALUE + n, visual)
         )
         fun publish(n: Long, visual: Long?): CapturePcmRing.Lease {
@@ -247,7 +273,7 @@ class CaptureRingOwnershipTest {
         val stamp = CaptureReadStamp(60, 61, 62, 1, 48_000, 1, 2, 2)
         val q = ring()
         fun capture(n: Long): CaptureReadIdentity {
-            val lease = requireNotNull(q.reserveLive(8, stamp, n, if (n == 0L) null else n))
+            val lease = requireNotNull(q.reserveLive(false, stamp, n, if (n == 0L) null else n))
             source.putLong(0, n)
             assertTrue(q.complete(lease, source, 8, n, null, n))
             val packet = requireNotNull(q.takeForWriter(n + 1))

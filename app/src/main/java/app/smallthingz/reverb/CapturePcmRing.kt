@@ -63,6 +63,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val TAKE_FENCED = 31
         private const val SETTLE_PACKET = 32
         private const val COMMAND_FENCE = 33
+        private const val LIVE = 36 // JNI combines visual and foreground bits with RESERVE.
 
         // Packed nativePump result; zero never owns a packet.
         private const val SLOT_MASK = 1023
@@ -151,26 +152,27 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
     }
 
     @Synchronized fun reserveLive(
-        requestedBytes: Int, stamp: CaptureReadStamp, startedAtNanos: Long, visualizationEpoch: Long?,
+        foreground: Boolean, stamp: CaptureReadStamp, startedAtNanos: Long, visualizationEpoch: Long?,
     ): Lease? {
-        val sequence = reserveSequence(requestedBytes, stamp.frameBytes)
+        val op = LIVE or (if (visualizationEpoch != null) 1 else 0) or (if (foreground) 2 else 0)
+        val sequence = reserveSequence(stamp.sampleRate, stamp.frameBytes, op)
         if (sequence == 0L) return null
         return LiveLease(sequence, word(1).toInt(), stamp, startedAtNanos, visualizationEpoch).also { reading = it }
     }
 
-    private fun reserveSequence(requestedBytes: Int, frameBytes: Int): Long {
-        val sequence = step(RESERVE, requestedBytes.toLong(), frameBytes.toLong())
+    private fun reserveSequence(sizeOrRate: Int, frameBytes: Int, op: Int = RESERVE): Long {
+        val sequence = step(op, sizeOrRate.toLong(), frameBytes.toLong())
+        if (sequence > 0) return sequence
+        val requestedBytes = if (op == RESERVE) sizeOrRate else word(4).toInt()
         if (sequence < 0) {
             check(reading == null)
             require(frameBytes == budget.frameBytes && requestedBytes in 1..budget.maxReadBytes &&
                 requestedBytes % budget.frameBytes == 0)
             error("Capture sequence or byte position overflow")
         }
-        if (sequence == 0L) {
-            if (exhaustion == null && terminal() == Terminal.EXHAUSTED) {
-                exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${budget.ringBytes} ring bytes, " +
-                    "${word(2)}/${events.size} packet slots, $requestedBytes bytes requested")
-            }
+        if (exhaustion == null && terminal() == Terminal.EXHAUSTED) {
+            exhaustion = IOException("Capture PCM backlog exhausted: ${word(1)}/${budget.ringBytes} ring bytes, " +
+                "${word(2)}/${events.size} packet slots, $requestedBytes bytes requested")
         }
         return sequence
     }
