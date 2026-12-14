@@ -1,6 +1,6 @@
 //! Fixed-width RIS/Pending marker tail, separate from Android AtomicFile,
 //! process identity and publication barriers.
-use crate::jni::{Env, Object, Value};
+use crate::jni::{ByteStream, Env, Object, Value};
 
 const LEGACY: usize = 37;
 const CURRENT: usize = 41;
@@ -111,37 +111,6 @@ fn process_owner(bytes: &[u8]) -> Option<Owner> {
     (ended > 0).then_some([i64::from(pid), started, ended])
 }
 
-struct ProcessStream {
-    env: Env,
-    stream: Object,
-    method: Object,
-}
-
-impl ProcessStream {
-    unsafe fn new(env: Env, stream: Object, name: &core::ffi::CStr) -> Option<Self> {
-        let j = &**env;
-        if stream.is_null() { return None; }
-        let class = (j.get_object_class)(env, stream);
-        if class.is_null() { return None; }
-        let method = (j.get_method_id)(env, class, name.as_ptr(), c"([BII)V".as_ptr());
-        (!method.is_null()).then_some(Self { env, stream, method })
-    }
-
-    unsafe fn run(&self, buffer: Object, size: usize) -> Option<()> {
-        let j = &**self.env;
-        let args = [Value { object: buffer }, Value { int: 0 }, Value { int: size as i32 }];
-        (j.call_void_a)(self.env, self.stream, self.method, args.as_ptr());
-        ((j.exception_check)(self.env) == 0).then_some(())
-    }
-
-    unsafe fn read(&self, buffer: Object, bytes: &mut [u8]) -> Option<()> {
-        self.run(buffer, bytes.len())?;
-        let j = &**self.env;
-        (j.get_byte_region)(self.env, buffer, 0, bytes.len() as i32, bytes.as_mut_ptr().cast());
-        ((j.exception_check)(self.env) == 0).then_some(())
-    }
-}
-
 struct ProcessDigest {
     object: Object,
     update: Object,
@@ -192,7 +161,7 @@ impl ProcessDigest {
 
 unsafe fn read_process_state(env: Env, stream: Object) -> Option<Object> {
     let j = &**env;
-    let input = ProcessStream::new(env, stream, c"readFully")?;
+    let input = ByteStream::new(env, stream, c"readFully")?;
     let header = (j.new_byte_array)(env, 12);
     if header.is_null() { return None; }
     let mut bytes = [0; PROCESS_BLOCK];
@@ -271,9 +240,7 @@ unsafe fn write_process_state(env: Env, stream: Object, pid: i32, started: i64, 
     let length = PROCESS_HEADER + count * OWNER_BYTES;
     let buffer = (j.new_byte_array)(env, length as i32);
     if buffer.is_null() { return None; }
-    (j.set_byte_region)(env, buffer, 0, length as i32, bytes.as_ptr().cast());
-    if (j.exception_check)(env) != 0 { return None; }
-    ProcessStream::new(env, stream, c"write")?.run(buffer, length)
+    ByteStream::new(env, stream, c"write")?.write(buffer, &bytes[..length])
 }
 
 #[no_mangle]

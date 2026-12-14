@@ -2300,37 +2300,26 @@ internal object RecordingIncidentStore {
     }
 
     internal fun readHistoryPayload(input: DataInputStream): List<RecordingIncident> {
-        val wire = ByteArray(IncidentHistoryWire.PREFIX)
-        input.readFully(wire, 0, IncidentHistoryWire.HEADER)
-        val layout = IncidentHistoryWire.header(wire, MAX_VISIBLE_RECORDING_INCIDENTS, MAX_RECORDING_INCIDENT_HISTORY_RECORDS)
-        if (layout < 0) throw IOException(when (layout) {
-            -2 -> "Unsupported recording incident history version ${wire[4].toInt() and 255}"
-            -3 -> "Incident count exceeds its versioned recording history capacity"
-            else -> "Invalid recording incident history magic"
-        })
-        val version = layout ushr 16
-        val count = layout and 0xffff
-        val legacy = version == 1
-        val size = if (legacy) IncidentHistoryWire.LEGACY_PREFIX else IncidentHistoryWire.PREFIX
         val fields = LongArray(IncidentHistoryWire.FIELDS)
-        val incidents = buildList(count) {
-            repeat(count) {
-                input.readFully(wire, 0, size)
-                // Keep the native JVM implementation of the format's modified UTF.
-                val text = if (legacy) null else input.readUTF().takeIf { it.isNotBlank() }?.take(MAX_DESCRIPTION_CHARS)
-                val observation = if (version >= 4) input.readLong() else 0L
-                if (!IncidentHistoryWire.decode(wire, version, observation, fields)) {
-                    throw IOException("Invalid recording incident row")
-                }
+        val incidents = buildList(0) {
+            val status = IncidentHistoryWire.read(input, MAX_VISIBLE_RECORDING_INCIDENTS,
+                MAX_RECORDING_INCIDENT_HISTORY_RECORDS, fields) { text ->
                 add(RecordingIncident(
                     occurredAtMillis = fields[1], resumedAtMillis = fields[2], acknowledgedAtMillis = fields[3],
                     kind = checkNotNull(RecordingIncidentKind.fromStorageCode(fields[0].toByte())),
                     exitReason = fields[4].toInt(), exitStatus = fields[5].toInt(),
                     pid = fields[6].toInt(), importance = fields[7].toInt(), pssKb = fields[8], rssKb = fields[9],
                     processStartedAtMillis = fields[10], captureArmedAtMillis = fields[11],
-                    description = text, observationId = fields[12],
+                    description = text?.takeIf { it.isNotBlank() }?.take(MAX_DESCRIPTION_CHARS),
+                    observationId = fields[12],
                 ))
             }
+            if (status != 0) throw IOException(when {
+                status <= -256 -> "Unsupported recording incident history version ${-status - 256}"
+                status == -3 -> "Incident count exceeds its versioned recording history capacity"
+                status == -1 -> "Invalid recording incident history magic"
+                else -> "Invalid recording incident row"
+            })
         }
         validateRecordingIncidentHistorySize(incidents)
         return incidents
@@ -2357,13 +2346,10 @@ internal object RecordingIncidentStore {
 
     internal fun writeHistoryPayload(output: DataOutputStream, incidents: List<RecordingIncident>) {
         validateRecordingIncidentHistorySize(incidents)
-        val wire = ByteArray(IncidentHistoryWire.PREFIX)
-        if (!IncidentHistoryWire.writeHeader(wire, incidents.size, MAX_RECORDING_INCIDENT_HISTORY_RECORDS)) {
-            throw IOException("Unable to encode recording incident history header")
-        }
-        output.write(wire, 0, IncidentHistoryWire.HEADER)
         val fields = LongArray(IncidentHistoryWire.FIELDS)
-        incidents.forEach { row ->
+        val rows = incidents.iterator()
+        val written = IncidentHistoryWire.write(output, incidents.size, MAX_RECORDING_INCIDENT_HISTORY_RECORDS, fields) {
+            val row = rows.next()
             fields[0] = row.kind.storageCode.toLong()
             fields[1] = row.occurredAtMillis
             fields[2] = row.resumedAtMillis
@@ -2377,11 +2363,9 @@ internal object RecordingIncidentStore {
             fields[10] = row.processStartedAtMillis
             fields[11] = row.captureArmedAtMillis
             fields[12] = row.observationId
-            if (!IncidentHistoryWire.encode(wire, fields)) throw IOException("Invalid capture observation identity")
-            output.write(wire)
-            output.writeUTF(row.description.orEmpty().take(MAX_DESCRIPTION_CHARS))
-            output.writeLong(row.observationId)
+            row.description.orEmpty().take(MAX_DESCRIPTION_CHARS)
         }
+        if (!written) throw IOException("Invalid capture observation identity")
     }
 
     private inline fun <T> readAtomic(

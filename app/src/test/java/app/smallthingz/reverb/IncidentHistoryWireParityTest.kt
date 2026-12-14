@@ -5,10 +5,14 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.UTFDataFormatException
 import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 class IncidentHistoryWireParityTest {
@@ -79,4 +83,37 @@ class IncidentHistoryWireParityTest {
         val invalidV2Count = legacyBytes(2, List(MAX_VISIBLE_RECORDING_INCIDENTS + 1) { one })
         assertThrows(IOException::class.java) { read(invalidV2Count) }
     }
+    @Test fun platformModifiedUtfAndMaximumHistoryKeepExactRowsAndFailures() {
+        val descriptions = listOf("   \u00A0", "NUL=\u0000", "\uD800", "\uD83D\uDC7E", "a".repeat(383) + "👾")
+        val rows = List(MAX_RECORDING_INCIDENT_HISTORY_RECORDS) { i ->
+            RecordingIncident(i.toLong() + 1, acknowledgedAtMillis = Long.MIN_VALUE,
+                description = descriptions[i % descriptions.size])
+        }
+        val expected = legacyBytes(4, rows)
+        val output = ByteArrayOutputStream()
+        RecordingIncidentStore.writeHistoryPayload(DataOutputStream(output), rows)
+        assertArrayEquals(expected, output.toByteArray())
+        val fragmented = object : ByteArrayInputStream(expected) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(len, 9))
+        }
+        assertEquals(rows.map { it.copy(description = it.description?.takeIf(String::isNotBlank)?.take(384)) },
+            readIncidentPayloadExact(DataInputStream(fragmented), "fragmented", RecordingIncidentStore::readHistoryPayload))
+        val malformedText = legacyBytes(4, listOf(RecordingIncident(1L, description = "x")))
+            .apply { this[7 + 73 + 2] = 0xff.toByte() }
+        assertThrows(UTFDataFormatException::class.java) { read(malformedText) }
+
+        val inputFailure = IOException("input failed")
+        val input = DataInputStream(object : InputStream() {
+            override fun read(): Int = throw inputFailure
+        })
+        assertSame(inputFailure, assertThrows(IOException::class.java) { RecordingIncidentStore.readHistoryPayload(input) })
+        val outputFailure = IOException("output failed")
+        val sink = DataOutputStream(object : OutputStream() {
+            override fun write(value: Int): Unit = throw outputFailure
+        })
+        assertSame(outputFailure, assertThrows(IOException::class.java) {
+            RecordingIncidentStore.writeHistoryPayload(sink, rows)
+        })
+    }
+
 }

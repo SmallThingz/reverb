@@ -22,7 +22,8 @@ pub(crate) struct Table {
     pub exception_occurred: unsafe extern "system" fn(Env) -> Object,
     _slot_16: *const c_void,
     pub exception_clear: unsafe extern "system" fn(Env),
-    _slots_18_to_23: [*const c_void; 6],
+    _slots_18_to_22: [*const c_void; 5],
+    pub delete_local_ref: unsafe extern "system" fn(Env, Object),
     pub is_same_object: unsafe extern "system" fn(Env, Object, Object) -> u8,
     _slots_25_to_29: [*const c_void; 5],
     pub new_object_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> Object,
@@ -108,6 +109,7 @@ const _: () = {
     assert!(offset_of!(Table, throw_new) == 14 * pointer);
     assert!(offset_of!(Table, exception_occurred) == 15 * pointer);
     assert!(offset_of!(Table, exception_clear) == 17 * pointer);
+    assert!(offset_of!(Table, delete_local_ref) == 23 * pointer);
     assert!(offset_of!(Table, is_same_object) == 24 * pointer);
     assert!(offset_of!(Table, new_object_a) == 30 * pointer);
     assert!(offset_of!(Table, get_object_class) == 31 * pointer);
@@ -177,4 +179,48 @@ pub(crate) unsafe fn critical<T>(
     let result = action(data.cast());
     ((**env).release_critical)(env, array, data, if write { 0 } else { JNI_ABORT });
     Some(result)
+}
+
+pub(crate) struct ByteStream {
+    env: Env,
+    pub(crate) stream: Object,
+    class: Object,
+    method: Object,
+}
+
+impl ByteStream {
+    pub(crate) unsafe fn new(env: Env, stream: Object, name: &core::ffi::CStr) -> Option<Self> {
+        let j = &**env;
+        if stream.is_null() { return None; }
+        let class = (j.get_object_class)(env, stream);
+        if class.is_null() { return None; }
+        let method = (j.get_method_id)(env, class, name.as_ptr(), c"([BII)V".as_ptr());
+        (!method.is_null()).then_some(Self { env, stream, class, method })
+    }
+
+    pub(crate) unsafe fn run(&self, buffer: Object, size: usize) -> Option<()> {
+        let j = &**self.env;
+        let args = [Value { object: buffer }, Value { int: 0 }, Value { int: size as i32 }];
+        (j.call_void_a)(self.env, self.stream, self.method, args.as_ptr());
+        ((j.exception_check)(self.env) == 0).then_some(())
+    }
+
+    pub(crate) unsafe fn read(&self, buffer: Object, bytes: &mut [u8]) -> Option<()> {
+        self.run(buffer, bytes.len())?;
+        let j = &**self.env;
+        (j.get_byte_region)(self.env, buffer, 0, bytes.len() as i32, bytes.as_mut_ptr().cast());
+        ((j.exception_check)(self.env) == 0).then_some(())
+    }
+
+    pub(crate) unsafe fn method(&self, name: &core::ffi::CStr, signature: &core::ffi::CStr) -> Option<Object> {
+        let m = ((**self.env).get_method_id)(self.env, self.class, name.as_ptr(), signature.as_ptr());
+        (!m.is_null()).then_some(m)
+    }
+
+    pub(crate) unsafe fn write(&self, buffer: Object, bytes: &[u8]) -> Option<()> {
+        let j = &**self.env;
+        (j.set_byte_region)(self.env, buffer, 0, bytes.len() as i32, bytes.as_ptr().cast());
+        if (j.exception_check)(self.env) != 0 { return None; }
+        self.run(buffer, bytes.len())
+    }
 }

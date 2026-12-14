@@ -1,15 +1,16 @@
 package app.smallthingz.reverb
 
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.util.function.Consumer
+import java.util.function.IntFunction
+
 internal object IncidentHistoryWire {
     init { System.loadLibrary("reverb_file_move") }
-
-    const val HEADER = 7
-    const val LEGACY_PREFIX = 9
-    const val PREFIX = 73
     const val FIELDS = 13
 
-    external fun header(wire: ByteArray, visible: Int, total: Int): Int
-    external fun writeHeader(wire: ByteArray, count: Int, total: Int): Boolean
-    external fun decode(wire: ByteArray, version: Int, observation: Long, fields: LongArray): Boolean
-    external fun encode(wire: ByteArray, fields: LongArray): Boolean
+    external fun read(input: DataInputStream, visible: Int, total: Int, fields: LongArray,
+        receiver: Consumer<String?>): Int
+    external fun write(output: DataOutputStream, count: Int, total: Int, fields: LongArray,
+        source: IntFunction<String>): Boolean
 }
