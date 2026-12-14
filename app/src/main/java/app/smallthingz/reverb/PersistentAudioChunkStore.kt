@@ -297,6 +297,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private val writerMode: Int get() = retentionMode.storageCode.toInt() or
         (if (overwriteOldest) CaptureWriter.LOOPING else 0)
     private var writerGrant = 0L
+    private var oneShotInterior = 0L
     private var activeDurablePayloadBytes = 0L
     private var activeAppendBoundaryFailure: IOException? = null
     private var terminalStorageFailure: IOException? = null
@@ -391,6 +392,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
         // A resize can leave a chunk open. Never carry its previous ceiling across configuration.
         writerGrant = 0L
+        oneShotInterior = 0L
         retentionMode = requestedRetentionMode
         retentionValue = normalizedRetention
         deferredRetentionCleanup = deferRetentionCleanup
@@ -399,6 +401,11 @@ internal class PersistentAudioChunkStore internal constructor(
         configuredSampleFormat = sampleFormat
         writerGrant = CaptureWriter.grant(writerMode or CaptureWriter.PROBE_BOUND,
             retentionValue, configuredSampleRate, normalizedFrameBytes)
+
+        if (writerGrant < 0L) {
+            oneShotInterior = CaptureWriter.grant(writerMode or CaptureWriter.INTERIOR,
+                retentionValue, configuredSampleRate, normalizedFrameBytes)
+        }
 
         if (overwriteOldest && activeRecord != null && retentionExceededLocked()) {
             finalizeActiveLocked()
@@ -488,7 +495,9 @@ internal class PersistentAudioChunkStore internal constructor(
 
                 // Only frame-aligned inner writes use the grant. Every edge, including
                 // an already-full chunk after a resize, goes through Rust settlement.
-                val plan = if (record.payloadBytes in 0L until (writerGrant - remaining)) remaining
+                val cap = if (writerGrant >= 0L) writerGrant else if (oneShotInterior > 0L &&
+                    belowLiveBound(oneShotInterior ushr 21)) oneShotInterior and 0x1fffff else 0L
+                val plan = if (record.payloadBytes in 0L until (cap - remaining)) remaining
                     else CaptureWriter.plan(remaining, writerMode, retentionValue, retainedPayloadBytes,
                         retainedDurationSeconds, configuredSampleRate, frameBytes, record.payloadBytes)
                 if (plan == 0) break
@@ -656,15 +665,14 @@ internal class PersistentAudioChunkStore internal constructor(
         if (overwriteOldest) return retentionValue <= 0L
         val frameBytes = configuredFrameBytesLocked()
         if (frameBytes <= 0 || retentionValue <= 0L) return true
-        if (writerGrant < 0L) {
-            // Query the current totals, not a cached result. Resize replaces the grant.
-            val bound = writerGrant.inv()
-            when (retentionMode) {
-                RetentionMode.SIZE -> if (retainedPayloadBytes < bound) return false
-                RetentionMode.TIME -> if (retainedDurationSeconds < bound.toDouble()) return false
-            }
-        }
+        if (writerGrant < 0L && belowLiveBound(writerGrant.inv())) return false
         return writableBytesLocked(frameBytes) < frameBytes.toLong()
+    }
+
+    // Never cache live totals. Resize replaces both native bounds under this monitor.
+    private fun belowLiveBound(bound: Long) = when (retentionMode) {
+        RetentionMode.SIZE -> retainedPayloadBytes in 0L until bound
+        RetentionMode.TIME -> retainedDurationSeconds >= 0.0 && retainedDurationSeconds < bound.toDouble()
     }
 
     @Synchronized

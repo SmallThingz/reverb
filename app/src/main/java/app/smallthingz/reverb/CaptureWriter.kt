@@ -7,12 +7,15 @@ internal object CaptureWriter {
     const val LOOPING = 2
     const val PROBE_BOUND = 4 // Configure grant only; legacy Rust ignores this bit and returns -1 for one-shot.
 
+    // Packed one-shot ceiling below an exclusive live bound. Older Rust returns -1.
+    const val INTERIOR = 8
+
     init {
         System.loadLibrary("reverb_file_move")
     }
 
     external fun available(mode: Int, limit: Long, used: Long, seconds: Double, rate: Int, frame: Int): Long
-    /** Zero: disabled. Positive: aligned append ceiling. Negative: probe-only bound (inverted). */
+    /** Without INTERIOR: zero disables. Positive: aligned append ceiling. Negative: probe-only bound (inverted). */
     external fun grant(mode: Int, retention: Long, rate: Int, frame: Int): Long
     external fun trim(mode: Int, limit: Long, used: Long, seconds: Double, units: Long, rate: Int, frame: Int): Long
     const val ACTIVE_BOUNDARY = -1L

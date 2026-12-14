@@ -5,6 +5,7 @@ const MAX_PAYLOAD: i64 = 1024 * 1024;
 const MIN_CHUNKS: i64 = 16;
 const TIME: i32 = 1;
 const LOOPING: i32 = 2;
+const INTERIOR: i32 = 8;
 const PROBE_BOUND: i32 = 4; // grant wire only; older callers expect exactly -1
 
 fn align(bytes: i64, frame: i64) -> i64 {
@@ -78,6 +79,26 @@ pub(crate) fn reverb_writer_grant(mode: i32, limit: i64, rate: i32, frame: i32) 
     let cap = reverb_writer_limit(mode, limit, rate, frame);
     if cap == 0 || mode & LOOPING != 0 {
         return cap;
+    }
+    if mode & INTERIOR != 0 {
+        // One-shot only. Prove capacity for an entire chunk, never a live cursor.
+        // The monitor checks BOTH strict bounds again at every inner write.
+        // Reserve 21 low bits for the aligned ceiling (up to and including 1 MiB).
+        let bound = if mode & TIME == 0 {
+            limit - cap + 1
+        } else {
+            let frames = cap / i64::from(frame);
+            limit - (frames - 1) / i64::from(rate) - 1
+        }
+        .clamp(0, i64::MAX >> 21);
+        // At the largest admissible totals the full planner must still agree.
+        // In particular, a rounded product must never grant a missing frame.
+        if bound == 0
+            || reverb_writer_available(mode, limit, bound - 1, bound as f64, rate, frame) < cap
+        {
+            return 0;
+        }
+        return (bound << 21) | cap;
     }
     if mode & PROBE_BOUND == 0 {
         return -1;

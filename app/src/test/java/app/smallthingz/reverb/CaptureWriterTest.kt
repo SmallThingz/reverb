@@ -5,6 +5,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureWriterTest {
+    @Test fun oneShotInteriorHasCapacityForTheWholeChunkEvenAtTheLastGrantedTotal() {
+        for (mode in 0..1) for (rate in listOf(1, 7350, 44100, 96000, Int.MAX_VALUE)) {
+            for (frame in listOf(1, 2, 4, 6, 8)) for (limit in listOf(0L, 1L, 60L, 86400L,
+                1L shl 24, (1L shl 53) + 1, Long.MAX_VALUE)) {
+                val grant = CaptureWriter.grant(mode or CaptureWriter.INTERIOR, limit, rate, frame)
+                if (grant <= 0) continue
+                val cap = grant and 0x1fffff
+                val bound = grant ushr 21
+                assertEquals(CaptureWriter.grant(mode or CaptureWriter.LOOPING, limit, rate, frame), cap)
+                assertTrue(bound > 0 && cap > 0)
+                val seconds = Math.nextDown(bound.toDouble())
+                assertTrue(CaptureWriter.available(mode, limit, bound - 1, seconds, rate, frame) >= cap)
+                fun plan(bytes: Int) = CaptureWriter.plan(bytes, mode, limit, bound - 1, seconds, rate, frame, 0)
+                if (cap > frame) assertEquals(cap.toInt() - frame, plan(cap.toInt() - frame))
+                assertEquals(cap.toInt().inv(), plan(cap.toInt()))
+            }
+            assertTrue(CaptureWriter.grant(mode or CaptureWriter.INTERIOR, 86400, rate, 2) > 0)
+        }
+    }
+
     @Test fun probeWireKeepsLegacyCallersAndSignedWriteArithmeticSafe() {
         for (rate in listOf(1, 44100, 48000, 96000, Int.MAX_VALUE)) {
             for (frame in listOf(1, 2, 4, 6, 8)) {
