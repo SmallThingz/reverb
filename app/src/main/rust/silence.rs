@@ -26,12 +26,76 @@ struct Window<'a> {
     pad: usize,
     mean: f64,
     weights: &'a [f64],
-    samples: &'a [f64],
+    samples: &'a mut [f64],
     gain: f64,
     shift: f64,
     rc: f64,
     rs: f64,
     edges: usize,
+}
+
+// Each vector lane is an independent sum, not a horizontal reduction. Keep
+// every add in sample order and keep the rotor off fused multiply-add.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn fit_sums(weights: &[f64], weighted: &[f64], _mean: f64, dc: f64, ds: f64) -> [f64; 7] {
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::aarch64::{
+        vaddq_f64 as add, vdupq_n_f64 as splat, vextq_f64, vgetq_lane_f64, vld1q_f64,
+        vmulq_f64 as mul,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        _mm_add_pd as add, _mm_cvtsd_f64 as low, _mm_mul_pd as mul, _mm_set1_pd as splat,
+        _mm_setr_pd as pair, _mm_shuffle_pd,
+    };
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let (pair, flip) = (pair, |v| _mm_shuffle_pd::<1>(v, v));
+        #[cfg(target_arch = "aarch64")]
+        let (pair, flip) = (|a, b| vld1q_f64([a, b].as_ptr()), |v| vextq_f64::<1>(v, v));
+        #[cfg(target_arch = "aarch64")]
+        let low = |v| vgetq_lane_f64::<0>(v);
+        let (dc, ds) = (splat(dc), pair(-ds, ds));
+        let mut phase = pair(1., 0.);
+        let (mut variance, mut totals, mut products) = (splat(0.), splat(0.), splat(0.));
+        let mut cross = 0.;
+        for (&w, &weighted) in weights.iter().zip(weighted) {
+            let phases = mul(splat(w), phase);
+            let reversed = flip(phase);
+            variance = add(variance, mul(phases, phase));
+            cross += low(mul(phases, reversed));
+            totals = add(totals, phases);
+            products = add(products, mul(splat(weighted), phase));
+            phase = add(mul(phase, dc), mul(reversed, ds));
+        }
+        [
+            low(variance),
+            low(flip(variance)),
+            cross,
+            low(totals),
+            low(flip(totals)),
+            low(products),
+            low(flip(products)),
+        ]
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn fit_sums(weights: &[f64], samples: &[f64], mean: f64, dc: f64, ds: f64) -> [f64; 7] {
+    let (mut c, mut s) = (1., 0.);
+    let [mut cc, mut ss, mut cs, mut sc, mut sn, mut xc, mut xs] = [0.; 7];
+    for (&w, &sample) in weights.iter().zip(samples) {
+        let v = sample - mean;
+        cc += w * c * c;
+        ss += w * s * s;
+        cs += w * c * s;
+        sc += w * c;
+        sn += w * s;
+        xc += w * v * c;
+        xs += w * v * s;
+        (c, s) = (c * dc - s * ds, s * dc + c * ds);
+    }
+    [cc, ss, cs, sc, sn, xc, xs]
 }
 
 impl Window<'_> {
@@ -53,22 +117,12 @@ impl Window<'_> {
     }
 
     // Least squares on the same Hann observation as the interior FFT, including DC.
+    #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
     fn fit(&self, hz: f64, mean: f64, centered: f64) -> Fit {
         let angle = 2. * PI * hz / self.rate;
         let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
-        let (mut c, mut s) = (1., 0.);
-        let (mut cc, mut ss, mut cs, mut sc, mut sn, mut xc, mut xs) = (0., 0., 0., 0., 0., 0., 0.);
-        for (&w, &sample) in self.weights.iter().zip(self.samples) {
-            let v = sample - mean;
-            cc += w * c * c;
-            ss += w * s * s;
-            cs += w * c * s;
-            sc += w * c;
-            sn += w * s;
-            xc += w * v * c;
-            xs += w * v * s;
-            (c, s) = (c * dc - s * ds, s * dc + c * ds);
-        }
+        let [mut cc, mut ss, mut cs, sc, sn, mut xc, mut xs] =
+            fit_sums(self.weights, self.samples, mean, dc, ds);
         cc -= sc * sc / self.gain;
         ss -= sn * sn / self.gain;
         cs -= sc * sn / self.gain;
@@ -205,7 +259,7 @@ impl Window<'_> {
         }
     }
 
-    fn calibrate(&self, raw: &mut [f64], spill: &mut [f64], out: &mut Spectrum) {
+    fn calibrate(&mut self, raw: &mut [f64], spill: &mut [f64], out: &mut Spectrum) {
         // Edge eligibility is the final consumer of the raw FFT powers.
         // Each residual overwrites its entire fitted prefix before reading it.
         let ny = self.n / 2;
@@ -218,15 +272,21 @@ impl Window<'_> {
             return;
         }
         let mut sum = 0.;
-        for (&w, &v) in self.weights.iter().zip(self.samples) {
+        for (&w, &v) in self.weights.iter().zip(self.samples.iter()) {
             sum += w * v
         }
         let mean = sum / self.gain;
         let (mut energy, mut centered) = (0., 0.);
-        for (&w, &sample) in self.weights.iter().zip(self.samples) {
-            let v = sample - mean;
-            energy += w * v * v;
-            centered += w * v;
+        // FFT and boundary statistics are complete. Reuse the private decoded
+        // lane for weighted deviation, preserving the original accumulation order.
+        for (&w, sample) in self.weights.iter().zip(self.samples.iter_mut()) {
+            let v = *sample - mean;
+            let weighted = w * v;
+            energy += weighted * v;
+            centered += weighted;
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                *sample = weighted;
+            }
         }
         if energy <= 1e-24 {
             return;
@@ -257,7 +317,7 @@ impl Window<'_> {
         }
     }
 
-    fn analyze(&self, twiddle: &[f64], out: Spectrum) {
+    fn analyze(&mut self, twiddle: &[f64], out: Spectrum) {
         let n = self.n;
         let ny = n / 2;
         if self.frames < n {
@@ -605,7 +665,7 @@ unsafe fn reverb_silence_analyze(
             }
             continue;
         }
-        let input = Window {
+        let mut input = Window {
             mean: sum / m as f64,
             n,
             frames: m,
