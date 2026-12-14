@@ -323,7 +323,6 @@ impl Window<'_> {
         if self.frames < n {
             out.re[..n].fill(0.)
         }
-        out.im.fill(0.);
         for (i, (&v, &w)) in self.samples.iter().zip(self.weights).enumerate() {
             let index = (i + self.pad).reverse_bits() >> (usize::BITS - n.trailing_zeros());
             out.re[index] = (v - self.mean) * w;
@@ -415,18 +414,91 @@ impl Spectrum<'_> {
     }
 }
 
-fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
-    for pair in re.chunks_exact_mut(2) {
-        let (x, y) = (pair[0], pair[1] + 0.);
-        pair[0] = x + y;
-        pair[1] = x - y;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn butterfly_pairs<const BOTH: bool>(
+    ra: &mut [f64],
+    rb: &mut [f64],
+    ia: &mut [f64],
+    ib: &mut [f64],
+    twiddle: &[f64],
+    step: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::aarch64::{
+        vaddq_f64 as add, vld1q_f64 as load, vmulq_f64 as mul, vst1q_f64 as store, vsubq_f64 as sub,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        _mm_add_pd as add, _mm_loadu_pd as load, _mm_mul_pd as mul, _mm_setr_pd as pair,
+        _mm_storeu_pd as store, _mm_sub_pd as sub,
+    };
+    let step = 2 * step;
+    assert_eq!(ra.len(), rb.len());
+    assert_eq!(ra.len(), ia.len());
+    assert_eq!(ra.len(), ib.len());
+    assert!(ra.len() >= 2 && ra.len() % 2 == 0 && (ra.len() - 1) * step + 1 < twiddle.len());
+    // All four slices have paired elements and the asserted extent covers
+    // the final two complex twiddles. Buffers come from disjoint FFT halves.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        let pair = |a, b| load([a, b].as_ptr());
+        for j in (0..ra.len()).step_by(2) {
+            let k = j * step;
+            let tw = twiddle.as_ptr().add(k);
+            let c = pair(*tw, *tw.add(step));
+            let s = pair(*tw.add(1), *tw.add(step + 1));
+            let ap = ra.as_mut_ptr().add(j);
+            let bp = rb.as_mut_ptr().add(j);
+            let ip = ia.as_mut_ptr().add(j);
+            let jp = ib.as_mut_ptr().add(j);
+            let a = load(ap);
+            let b = load(bp);
+            let i = load(ip);
+            let j = load(jp);
+            let x = sub(mul(c, b), mul(s, j));
+            let y = add(mul(c, j), mul(s, b));
+            if BOTH {
+                store(bp, sub(a, x));
+                store(jp, sub(i, y));
+            }
+            store(ap, add(a, x));
+            store(ip, add(i, y));
+        }
     }
-    let mut len = 4;
+}
+
+fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
+    // The input is real. Start adjacent butterflies together and initialize
+    // imaginary lanes as their first complex values instead of clearing them.
+    let k = re.len() / 2;
+    let c0 = twiddle[0];
+    let s0 = twiddle[1];
+    let c1 = twiddle[k];
+    let s1 = twiddle[k + 1];
+    for (r, i) in re
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(im.as_chunks_mut::<4>().0)
+    {
+        let [a, b, c, d] = *r;
+        let (b, d) = (b + 0., d + 0.);
+        let (ar0, ar1, br0, br1) = (a + b, a - b, c + d, c - d);
+        // Keep the original zero products and add/subtract order for signed zeros.
+        let (x0, y0) = (c0 * br0 - s0 * 0., c0 * 0. + s0 * br0);
+        let (x1, y1) = (c1 * br1 - s1 * 0., c1 * 0. + s1 * br1);
+        *r = [ar0 + x0, ar1 + x1, ar0 - x0, ar1 - x1];
+        *i = [0. + y0, 0. + y1, 0. - y0, 0. - y1];
+    }
+    let mut len = 8;
     while len < re.len() {
         let step = re.len() / len;
         for (r, i) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
             let (ra, rb) = r.split_at_mut(len / 2);
             let (ia, ib) = i.split_at_mut(len / 2);
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            butterfly_pairs::<true>(ra, rb, ia, ib, twiddle, step);
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             for j in 0..len / 2 {
                 let k = 2 * j * step;
                 let (c, s) = (twiddle[k], twiddle[k + 1]);
@@ -452,11 +524,25 @@ fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
     ib[0] = dc_im - y;
     ra[0] += x;
     ia[0] += y;
-    for j in 1..len / 2 {
+    let scalar_end = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        2
+    } else {
+        len / 2
+    };
+    for j in 1..scalar_end {
         let (c, s) = (twiddle[2 * j], twiddle[2 * j + 1]);
         ra[j] += c * rb[j] - s * ib[j];
         ia[j] += c * ib[j] + s * rb[j];
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    butterfly_pairs::<false>(
+        &mut ra[2..],
+        &mut rb[2..],
+        &mut ia[2..],
+        &mut ib[2..],
+        &twiddle[4..],
+        1,
+    );
 }
 
 // Native-order integer PCM has no invalid values. Even 8192 signed extrema
