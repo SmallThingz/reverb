@@ -27,8 +27,6 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
-import java.security.DigestInputStream
-import java.security.MessageDigest
 import java.util.IdentityHashMap
 
 internal const val EXIT_REASON_MEMORY_LIMITER = 17
@@ -956,7 +954,6 @@ internal object RecordingIncidentStore {
     private var admittedCaptureEpoch: Any? = null
 
     private const val SESSION_MAGIC = 0x52495331 // RIS1
-    private const val PROCESS_MAGIC = 0x52495032 // RIP2
     private const val SESSION_FORMAT_VERSION = 3
     private const val MAX_DESCRIPTION_CHARS = 384
     private const val SESSION_FILE_NAME = "recording-session.bin"
@@ -2051,55 +2048,17 @@ internal object RecordingIncidentStore {
     }
 
     internal fun readProcessStatePayload(input: DataInputStream): AppProcessRecoveryState {
-        if (input.readInt() != PROCESS_MAGIC) throw IOException("Invalid app process state magic")
-        val version = input.readUnsignedByte()
-        if (version != 1 && version != PROCESS_FORMAT_VERSION) {
-            throw IOException("Unsupported app process state version $version")
+        val fields = RecordingMarkerWire.readProcessState(input) ?: throw IOException("Invalid app process state")
+        val pending = List(fields[3].toInt()) { row ->
+            val i = 4 + row * 3
+            PendingAppProcessExit(AppProcessMarker(fields[i].toInt(), fields[i + 1]), fields[i + 2])
         }
-        fun readMarker(source: DataInputStream): AppProcessMarker {
-            val marker = AppProcessMarker(source.readInt(), source.readLong())
-            if (marker.pid <= 0 || marker.processStartedAtMillis <= 0L) {
-                throw IOException("Invalid app process marker")
-            }
-            return marker
+        val ownerTail = 4 + pending.size * 3
+        val digest = if (fields.size == ownerTail) emptyList() else List(32) { i ->
+            (fields[ownerTail + i / 8] ushr ((7 - i % 8) * 8)).toByte()
         }
-        val current = readMarker(input)
-        if (version == 1) return AppProcessRecoveryState(current, sourceVersion = version)
-        val count = input.readInt()
-        if (count < 0) {
-            throw IOException("Invalid pending app process count")
-        }
-        fun readOwner(source: DataInputStream): PendingAppProcessExit {
-            val marker = readMarker(source)
-            val endedByMillis = source.readLong()
-            if (endedByMillis <= 0L) throw IOException("Invalid app process exit boundary")
-            return PendingAppProcessExit(marker, endedByMillis)
-        }
-        if (count <= MAX_PENDING_APP_PROCESSES) {
-            return AppProcessRecoveryState(current, List(count) { readOwner(input) })
-        }
-        // V2 had no product limit and could persist a rotated order. Validate even the owners
-        // we evict. The enclosing exact-EOF and descriptor checks precede any compaction write.
-        // A failed rename may leave the prior file. Bind every owner byte, including evictions,
-        // so an unrelated replacement with the same retained shortlist cannot authorize replay.
-        val digest = MessageDigest.getInstance("SHA-256")
-        val owners = DataInputStream(DigestInputStream(input, digest))
-        val block = ByteArray(RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK * RecordingMarkerWire.PROCESS_OWNER_BYTES)
-        val newest = LongArray(MAX_PENDING_APP_PROCESSES * 3)
-        var remaining = count
-        var retained = 0
-        while (remaining > 0) {
-            val rows = minOf(remaining, RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK)
-            owners.readFully(block, 0, rows * RecordingMarkerWire.PROCESS_OWNER_BYTES)
-            retained = RecordingMarkerWire.selectProcessOwners(block, rows, newest, retained)
-            if (retained < 0) throw IOException("Invalid legacy pending app process state")
-            remaining -= rows
-        }
-        val bounded = List(retained) {
-            val offset = it * 3
-            PendingAppProcessExit(AppProcessMarker(newest[offset].toInt(), newest[offset + 1]), newest[offset + 2])
-        }
-        return AppProcessRecoveryState(current, bounded, oversizedOwnerDigest = digest.digest().asList())
+        return AppProcessRecoveryState(AppProcessMarker(fields[1].toInt(), fields[2]), pending,
+            sourceVersion = fields[0].toInt(), oversizedOwnerDigest = digest)
     }
 
     private fun writeProcessState(
@@ -2112,15 +2071,15 @@ internal object RecordingIncidentStore {
 
     internal fun writeProcessStatePayload(output: DataOutputStream, state: AppProcessRecoveryState) {
         if (state.pending.size > MAX_PENDING_APP_PROCESSES) throw IOException("Too many pending app processes")
-        output.writeInt(PROCESS_MAGIC)
-        output.writeByte(PROCESS_FORMAT_VERSION)
-        output.writeInt(state.current.pid)
-        output.writeLong(state.current.processStartedAtMillis)
-        output.writeInt(state.pending.size)
-        state.pending.forEach { owner ->
-            output.writeInt(owner.marker.pid)
-            output.writeLong(owner.marker.processStartedAtMillis)
-            output.writeLong(owner.endedByMillis)
+        val fields = LongArray(state.pending.size * 3)
+        state.pending.forEachIndexed { row, owner ->
+            val i = row * 3
+            fields[i] = owner.marker.pid.toLong()
+            fields[i + 1] = owner.marker.processStartedAtMillis
+            fields[i + 2] = owner.endedByMillis
+        }
+        if (!RecordingMarkerWire.writeProcessState(output, state.current.pid, state.current.processStartedAtMillis, fields)) {
+            throw IOException("Unable to encode app process state")
         }
     }
 

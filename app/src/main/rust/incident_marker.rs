@@ -1,6 +1,6 @@
 //! Fixed-width RIS/Pending marker tail, separate from Android AtomicFile,
 //! process identity and publication barriers.
-use crate::jni::{Env, Object};
+use crate::jni::{Env, Object, Value};
 
 const LEGACY: usize = 37;
 const CURRENT: usize = 41;
@@ -78,11 +78,7 @@ fn newest_process_owners(
 ) -> Option<usize> {
     if count > retained.len() || wire.len() % OWNER_BYTES != 0 { return None; }
     for row in wire.chunks_exact(OWNER_BYTES) {
-        let pid = i64::from(i32::from_be_bytes(row[..4].try_into().ok()?));
-        let started = i64::from_be_bytes(row[4..12].try_into().ok()?);
-        let ended = i64::from_be_bytes(row[12..].try_into().ok()?);
-        if pid <= 0 || started <= 0 || ended <= 0 { return None; }
-        let owner = [pid, started, ended];
+        let owner = process_owner(row)?;
         if count == KEEP_OWNERS {
             if key(&owner) <= key(&retained[0]) { continue; }
             retained.copy_within(1..count, 0);
@@ -96,29 +92,195 @@ fn newest_process_owners(
     Some(count)
 }
 
-#[no_mangle]
-unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_selectProcessOwners(
-    env: Env, _receiver: Object, block: Object, rows: i32, output: Object, previous: i32,
-) -> i32 {
-    let jni = &**env;
-    if block.is_null() || output.is_null() || !(1..=OWNERS_PER_BLOCK as i32).contains(&rows) ||
-        !(0..=KEEP_OWNERS as i32).contains(&previous) ||
-        (jni.get_array_length)(env, block) != (OWNERS_PER_BLOCK * OWNER_BYTES) as i32 ||
-        (jni.get_array_length)(env, output) != (KEEP_OWNERS * 3) as i32
-    { return -1; }
-    let mut bytes = [0u8; OWNERS_PER_BLOCK * OWNER_BYTES];
-    let mut retained = [[0i64; 3]; KEEP_OWNERS];
-    let length = rows * OWNER_BYTES as i32;
-    (jni.get_byte_region)(env, block, 0, length, bytes.as_mut_ptr().cast());
-    if (jni.exception_check)(env) != 0 { return -1; }
-    if previous != 0 {
-        (jni.get_long_region)(env, output, 0, previous * 3, retained.as_mut_ptr().cast());
-        if (jni.exception_check)(env) != 0 { return -1; }
+// The Kotlin owner keeps AtomicFile, descriptor identity and exact EOF. Rust
+// owns RIP2 framing and all records; only oversized v2 calls platform SHA-256.
+const PROCESS_HEADER: usize = 21;
+const PROCESS_BLOCK: usize = OWNERS_PER_BLOCK * OWNER_BYTES;
+const PROCESS_FIELDS: usize = 4; // version, pid, start time, retained count
+const DIGEST_WORDS: usize = 4;
+
+fn process_marker(bytes: &[u8]) -> Option<(i32, i64)> {
+    let pid = i32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+    let started = i64::from_be_bytes(bytes.get(4..12)?.try_into().ok()?);
+    (pid > 0 && started > 0).then_some((pid, started))
+}
+
+fn process_owner(bytes: &[u8]) -> Option<Owner> {
+    let (pid, started) = process_marker(bytes)?;
+    let ended = i64::from_be_bytes(bytes.get(12..20)?.try_into().ok()?);
+    (ended > 0).then_some([i64::from(pid), started, ended])
+}
+
+struct ProcessStream {
+    env: Env,
+    stream: Object,
+    method: Object,
+}
+
+impl ProcessStream {
+    unsafe fn new(env: Env, stream: Object, name: &core::ffi::CStr) -> Option<Self> {
+        let j = &**env;
+        if stream.is_null() { return None; }
+        let class = (j.get_object_class)(env, stream);
+        if class.is_null() { return None; }
+        let method = (j.get_method_id)(env, class, name.as_ptr(), c"([BII)V".as_ptr());
+        (!method.is_null()).then_some(Self { env, stream, method })
     }
-    let Some(count) = newest_process_owners(&bytes[..length as usize], &mut retained, previous as usize)
-        else { return -1 };
-    (jni.set_long_region)(env, output, 0, (count * 3) as i32, retained.as_ptr().cast());
-    if (jni.exception_check)(env) == 0 { count as i32 } else { -1 }
+
+    unsafe fn run(&self, buffer: Object, size: usize) -> Option<()> {
+        let j = &**self.env;
+        let args = [Value { object: buffer }, Value { int: 0 }, Value { int: size as i32 }];
+        (j.call_void_a)(self.env, self.stream, self.method, args.as_ptr());
+        ((j.exception_check)(self.env) == 0).then_some(())
+    }
+
+    unsafe fn read(&self, buffer: Object, bytes: &mut [u8]) -> Option<()> {
+        self.run(buffer, bytes.len())?;
+        let j = &**self.env;
+        (j.get_byte_region)(self.env, buffer, 0, bytes.len() as i32, bytes.as_mut_ptr().cast());
+        ((j.exception_check)(self.env) == 0).then_some(())
+    }
+}
+
+struct ProcessDigest {
+    object: Object,
+    update: Object,
+    finish: Object,
+}
+
+impl ProcessDigest {
+    unsafe fn new(env: Env) -> Option<Self> {
+        let j = &**env;
+        let class = (j.find_class)(env, c"java/security/MessageDigest".as_ptr());
+        if class.is_null() { return None; }
+        let factory = (j.get_static_method_id)(env, class, c"getInstance".as_ptr(),
+            c"(Ljava/lang/String;)Ljava/security/MessageDigest;".as_ptr());
+        if factory.is_null() { return None; }
+        let update = (j.get_method_id)(env, class, c"update".as_ptr(), c"([BII)V".as_ptr());
+        if update.is_null() { return None; }
+        let finish = (j.get_method_id)(env, class, c"digest".as_ptr(), c"()[B".as_ptr());
+        if finish.is_null() { return None; }
+        let algorithm = [83u16, 72, 65, 45, 50, 53, 54]; // SHA-256
+        let name = (j.new_string)(env, algorithm.as_ptr(), algorithm.len() as i32);
+        if name.is_null() { return None; }
+        let object = (j.call_static_object_method_a)(env, class, factory, &Value { object: name });
+        if (j.exception_check)(env) != 0 || object.is_null() { return None; }
+        Some(Self { object, update, finish })
+    }
+
+    unsafe fn update(&self, env: Env, buffer: Object, size: usize) -> Option<()> {
+        let j = &**env;
+        let args = [Value { object: buffer }, Value { int: 0 }, Value { int: size as i32 }];
+        (j.call_void_a)(env, self.object, self.update, args.as_ptr());
+        ((j.exception_check)(env) == 0).then_some(())
+    }
+
+    unsafe fn finish(self, env: Env, out: &mut [i64]) -> Option<()> {
+        let j = &**env;
+        let raw = (j.call_object_method_a)(env, self.object, self.finish, core::ptr::null());
+        if (j.exception_check)(env) != 0 || raw.is_null() { return None; }
+        let mut bytes = [0u8; DIGEST_WORDS * 8];
+        if (j.get_array_length)(env, raw) != bytes.len() as i32 { return None; }
+        (j.get_byte_region)(env, raw, 0, bytes.len() as i32, bytes.as_mut_ptr().cast());
+        if (j.exception_check)(env) != 0 { return None; }
+        for (word, bytes) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+            *word = i64::from_be_bytes(bytes.try_into().ok()?);
+        }
+        Some(())
+    }
+}
+
+unsafe fn read_process_state(env: Env, stream: Object) -> Option<Object> {
+    let j = &**env;
+    let input = ProcessStream::new(env, stream, c"readFully")?;
+    let header = (j.new_byte_array)(env, 12);
+    if header.is_null() { return None; }
+    let mut bytes = [0; PROCESS_BLOCK];
+    input.read(header, &mut bytes[..5])?;
+    if &bytes[..4] != b"RIP2" || !matches!(bytes[4], 1 | 2) { return None; }
+    let version = bytes[4];
+    input.read(header, &mut bytes[..12])?;
+    let (pid, started) = process_marker(&bytes[..12])?;
+    let count = if version == 1 { 0 } else {
+        input.read(header, &mut bytes[..4])?;
+        usize::try_from(i32::from_be_bytes(bytes[..4].try_into().ok()?)).ok()?
+    };
+    let mut owners = [[0; 3]; KEEP_OWNERS];
+    let mut digest = if count > KEEP_OWNERS { Some(ProcessDigest::new(env)?) } else { None };
+    let mut kept = 0;
+    if count != 0 {
+        let buffer = (j.new_byte_array)(env, (count.min(OWNERS_PER_BLOCK) * OWNER_BYTES) as i32);
+        if buffer.is_null() { return None; }
+        let mut remaining = count;
+        while remaining != 0 {
+            let rows = remaining.min(OWNERS_PER_BLOCK);
+            let data = &mut bytes[..rows * OWNER_BYTES];
+            input.read(buffer, data)?;
+            if let Some(sha) = &digest {
+                sha.update(env, buffer, data.len())?;
+                kept = newest_process_owners(data, &mut owners, kept)?;
+            } else {
+                for (dst, row) in owners.iter_mut().zip(data.chunks_exact(OWNER_BYTES)) {
+                    *dst = process_owner(row)?;
+                }
+                kept = rows;
+            }
+            remaining -= rows;
+        }
+    }
+    let length = PROCESS_FIELDS + kept * 3 + if digest.is_some() { DIGEST_WORDS } else { 0 };
+    let mut result = [0; PROCESS_FIELDS + KEEP_OWNERS * 3 + DIGEST_WORDS];
+    result[..PROCESS_FIELDS].copy_from_slice(&[i64::from(version), i64::from(pid), started, kept as i64]);
+    for (out, owner) in result[PROCESS_FIELDS..].chunks_exact_mut(3).zip(owners.iter().take(kept)) {
+        out.copy_from_slice(owner);
+    }
+    if let Some(sha) = digest.take() { sha.finish(env, &mut result[length - DIGEST_WORDS..])?; }
+    let array = (j.new_long_array)(env, length as i32);
+    if array.is_null() { return None; }
+    (j.set_long_region)(env, array, 0, length as i32, result.as_ptr());
+    ((j.exception_check)(env) == 0).then_some(array)
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_readProcessState(
+    env: Env, _: Object, stream: Object,
+) -> Object {
+    read_process_state(env, stream).unwrap_or(core::ptr::null_mut())
+}
+
+unsafe fn write_process_state(env: Env, stream: Object, pid: i32, started: i64, owners: Object) -> Option<()> {
+    let j = &**env;
+    if owners.is_null() { return None; }
+    let fields = (j.get_array_length)(env, owners) as usize;
+    if fields > KEEP_OWNERS * 3 || fields % 3 != 0 { return None; }
+    let count = fields / 3;
+    let mut rows = [0i64; KEEP_OWNERS * 3];
+    (j.get_long_region)(env, owners, 0, fields as i32, rows.as_mut_ptr());
+    if (j.exception_check)(env) != 0 { return None; }
+    // Preserve the old writer's permissive marker fields; readers validate.
+    let mut bytes = [0u8; PROCESS_HEADER + KEEP_OWNERS * OWNER_BYTES];
+    bytes[..5].copy_from_slice(b"RIP2\x02");
+    bytes[5..9].copy_from_slice(&pid.to_be_bytes());
+    bytes[9..17].copy_from_slice(&started.to_be_bytes());
+    bytes[17..21].copy_from_slice(&(count as i32).to_be_bytes());
+    for (out, row) in bytes[PROCESS_HEADER..].chunks_exact_mut(OWNER_BYTES).zip(rows[..fields].chunks_exact(3)) {
+        out[..4].copy_from_slice(&(row[0] as i32).to_be_bytes());
+        out[4..12].copy_from_slice(&row[1].to_be_bytes());
+        out[12..].copy_from_slice(&row[2].to_be_bytes());
+    }
+    let length = PROCESS_HEADER + count * OWNER_BYTES;
+    let buffer = (j.new_byte_array)(env, length as i32);
+    if buffer.is_null() { return None; }
+    (j.set_byte_region)(env, buffer, 0, length as i32, bytes.as_ptr().cast());
+    if (j.exception_check)(env) != 0 { return None; }
+    ProcessStream::new(env, stream, c"write")?.run(buffer, length)
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_writeProcessState(
+    env: Env, _: Object, stream: Object, pid: i32, started: i64, owners: Object,
+) -> u8 {
+    u8::from(write_process_state(env, stream, pid, started, owners).is_some())
 }
 
 struct IncidentIdentity {

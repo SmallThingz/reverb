@@ -49,7 +49,9 @@ pub(crate) struct Table {
     pub set_int_field: unsafe extern "system" fn(Env, Object, Object, i32),
     _slots_110_to_112: [*const c_void; 3],
     pub get_static_method_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
-    _slots_114_to_118: [*const c_void; 5],
+    _slots_114_to_115: [*const c_void; 2],
+    pub call_static_object_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> Object,
+    _slots_117_to_118: [*const c_void; 2],
     pub call_static_boolean_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
     _slots_120_to_142: [*const c_void; 23],
     pub call_static_void_method_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
@@ -64,7 +66,7 @@ pub(crate) struct Table {
     pub new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
     _slots_177_to_178: [*const c_void; 2],
     pub new_int_array: unsafe extern "system" fn(Env, i32) -> Object,
-    _slot_180: *const c_void,
+    pub new_long_array: unsafe extern "system" fn(Env, i32) -> Object,
     pub new_float_array: unsafe extern "system" fn(Env, i32) -> Object,
     _slots_182_to_186: [*const c_void; 5],
     pub get_int_elements: unsafe extern "system" fn(Env, Object, *mut u8) -> *mut i32,
@@ -121,6 +123,7 @@ const _: () = {
     assert!(offset_of!(Table, set_object_field) == 104 * pointer);
     assert!(offset_of!(Table, set_int_field) == 109 * pointer);
     assert!(offset_of!(Table, get_static_method_id) == 113 * pointer);
+    assert!(offset_of!(Table, call_static_object_method_a) == 116 * pointer);
     assert!(offset_of!(Table, call_static_boolean_method_a) == 119 * pointer);
     assert!(offset_of!(Table, call_static_void_method_a) == 143 * pointer);
     assert!(offset_of!(Table, new_string) == 163 * pointer);
@@ -131,6 +134,7 @@ const _: () = {
     assert!(offset_of!(Table, get_array_length) == 171 * pointer);
     assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
     assert!(offset_of!(Table, new_int_array) == 179 * pointer);
+    assert!(offset_of!(Table, new_long_array) == 180 * pointer);
     assert!(offset_of!(Table, new_float_array) == 181 * pointer);
     assert!(offset_of!(Table, get_int_elements) == 187 * pointer);
     assert!(offset_of!(Table, get_double_elements) == 190 * pointer);

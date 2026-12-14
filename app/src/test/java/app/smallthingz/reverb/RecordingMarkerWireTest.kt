@@ -1,8 +1,10 @@
 package app.smallthingz.reverb
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.IOException
 import java.io.DataOutputStream
-import java.nio.ByteBuffer
 import java.util.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -57,32 +59,43 @@ class RecordingMarkerWireTest {
 
     @Test fun oversizedProcessQueueKeepsExactlyTheNewestValidatedOwners() {
         val random = Random(4192)
-        val blockRows = RecordingMarkerWire.PROCESS_OWNERS_PER_BLOCK
-        val bytes = ByteBuffer.allocate(RecordingMarkerWire.PROCESS_OWNER_BYTES * blockRows)
-        val retained = LongArray(MAX_PENDING_APP_PROCESSES * 3)
-        val expected = ArrayList<Triple<Int, Long, Long>>()
-        var count = 0
-        repeat(192) { block ->
-            val rows = 1 + block % blockRows
-            bytes.clear()
-            repeat(rows) {
-                val owner = Triple(random.nextInt(512) + 1, random.nextInt(64) + 1L, random.nextInt(512) + 1L)
-                expected += owner
-                bytes.putInt(owner.first).putLong(owner.second).putLong(owner.third)
+        for (count in listOf(0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 6_240)) {
+            val owners = List(count) {
+                PendingAppProcessExit(AppProcessMarker(random.nextInt(512) + 1, random.nextInt(64) + 1L),
+                    random.nextInt(512) + 1L)
             }
-            count = RecordingMarkerWire.selectProcessOwners(bytes.array(), rows, retained, count)
-            val newest = expected.sortedWith(compareBy({ it.third }, { it.second }, { it.first }))
-                .takeLast(MAX_PENDING_APP_PROCESSES)
-            org.junit.Assert.assertEquals(newest.size, count)
-            org.junit.Assert.assertEquals(newest, List(count) {
-                Triple(retained[it * 3].toInt(), retained[it * 3 + 1], retained[it * 3 + 2])
-            })
+            val bytes = ByteArrayOutputStream().let { raw ->
+                DataOutputStream(raw).use {
+                    it.writeInt(0x52495032)
+                    it.writeByte(2)
+                    it.writeInt(91)
+                    it.writeLong(500)
+                    it.writeInt(count)
+                    owners.forEach { owner ->
+                        it.writeInt(owner.marker.pid)
+                        it.writeLong(owner.marker.processStartedAtMillis)
+                        it.writeLong(owner.endedByMillis)
+                    }
+                }
+                raw.toByteArray()
+            }
+            fun decode(raw: ByteArray) = DataInputStream(ByteArrayInputStream(raw)).use {
+                readIncidentPayloadExact(it, "app process state", RecordingIncidentStore::readProcessStatePayload)
+            }
+            val compacted = count > MAX_PENDING_APP_PROCESSES
+            val expected = if (!compacted) owners else owners.sortedWith(compareBy(
+                { it.endedByMillis }, { it.marker.processStartedAtMillis }, { it.marker.pid },
+            )).takeLast(MAX_PENDING_APP_PROCESSES)
+            val state = decode(bytes)
+            org.junit.Assert.assertEquals(expected, state.pending)
+            org.junit.Assert.assertEquals(compacted, state.needsCompaction)
+            org.junit.Assert.assertEquals(AppProcessMarker(91, 500), state.current)
+            if (count != 0) {
+                val invalid = bytes.copyOf().apply { fill(0, 21, 25) }
+                org.junit.Assert.assertThrows(IOException::class.java) { decode(invalid) }
+            }
+            org.junit.Assert.assertThrows(IOException::class.java) { decode(bytes.copyOf(bytes.size - 1)) }
         }
-        bytes.clear()
-        bytes.putInt(0).putLong(1L).putLong(2L)
-        val before = retained.copyOf()
-        org.junit.Assert.assertEquals(-1, RecordingMarkerWire.selectProcessOwners(bytes.array(), 1, retained, count))
-        assertArrayEquals(before, retained)
     }
 
     @Test fun exactAndLegacyIncidentIdentityMatchPreviousRules() {

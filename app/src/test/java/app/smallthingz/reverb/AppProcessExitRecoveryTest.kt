@@ -7,6 +7,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -582,6 +585,34 @@ class AppProcessExitRecoveryTest {
             RecordingIncident(occurredAtMillis = 300L),
         )
         assertEquals(listOf(deleted), retained)
+    }
+
+    @Test
+    fun processCodecHashesEveryReleasedOversizedRowAndPreservesTransportErrors() {
+        val bytes = v2Payload(rotatedLegacy)
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes.copyOfRange(21, bytes.size)).asList()
+        val expected = AppProcessRecoveryState(second, listOf(newestAtCutoff) + survivors.dropLast(1), oversizedOwnerDigest = sha)
+        val fragmented = object : ByteArrayInputStream(bytes) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(len, 3))
+        }
+        assertEquals(expected, DataInputStream(fragmented).use {
+            readIncidentPayloadExact(it, "app process state", RecordingIncidentStore::readProcessStatePayload)
+        })
+
+        val inputFailure = IOException("source I/O")
+        val input = DataInputStream(object : InputStream() {
+            override fun read(): Int = throw inputFailure
+        })
+        assertSame(inputFailure, assertThrows(IOException::class.java) {
+            RecordingIncidentStore.readProcessStatePayload(input)
+        })
+        val outputFailure = IOException("sink I/O")
+        val output = DataOutputStream(object : OutputStream() {
+            override fun write(value: Int): Unit = throw outputFailure
+        })
+        assertSame(outputFailure, assertThrows(IOException::class.java) {
+            RecordingIncidentStore.writeProcessStatePayload(output, expected)
+        })
     }
 
     @Test
