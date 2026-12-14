@@ -19,6 +19,27 @@ Use `apksigcopier copy` to transfer the signature to the second unsigned build,
 verify the copied signature, and require both signed APKs to match byte for byte.
 Keep the APKs and evidence private.
 
+## Required in-place upgrade compatibility
+
+Reverb must accept updates from older releases without uninstalling, clearing
+app data, or resetting settings. Preserve the application ID, developer signing
+certificate, provider authorities and component identities, and advance the
+public Android version code. Continue reading each deployed durable format that
+the new code can encounter. Unknown or inconsistent data is not a fresh install;
+fail closed without deleting it.
+
+Before release, qualify both the immediately previous stable release and any
+older supported format that crosses a migration boundary. In an isolated test
+installation, seed synthetic saved recordings, rolling history, pending exports,
+and non-default settings in the old build. Update without clearing data, then
+verify those recordings and history byte for byte, settings and storage
+ownership, and recovery of pending work across another restart. Record each
+tested source version and data format. An isolated equivalent-signer QA pair
+tests data migration; it does not verify production certificate continuity.
+Check that continuity against the actual signed production APK separately.
+Do not update an ordinary installation to collect this evidence. A fresh install,
+or a restart of the same build, is not upgrade evidence.
+
 ## Final release after candidate QA
 
 The final developer-signed APK must pass the exact-tag signing and artifact gates
