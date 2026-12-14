@@ -20,7 +20,7 @@ import java.security.MessageDigest
 internal const val DEFAULT_FLAC_COMPRESSION = 5
 internal const val DEFAULT_QUICK_SAVE_SECONDS = 120
 internal fun validFlacCompression(level: Int): Boolean = level in 0..8
-internal fun validQuickSaveSeconds(seconds: Int): Boolean = seconds in 1..86_400
+internal fun validQuickSaveSeconds(seconds: Int): Boolean = CapturePolicy.quickSaveStatus(seconds, -1L) == 1
 
 internal fun flacPcmChecksumMatches(expected: ByteArray, actual: ByteArray): Boolean =
     expected.all { it == 0.toByte() } || expected.contentEquals(actual)

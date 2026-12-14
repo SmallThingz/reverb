@@ -19,7 +19,24 @@ fn duration(amount: i32, unit: i32) -> Option<i32> {
         return None;
     }
     let seconds = amount * [1, 60, 3600].get(unit as usize)?;
-    (seconds <= 86_400).then_some(seconds)
+    valid_seconds(seconds).then_some(seconds)
+}
+
+fn valid_seconds(seconds: i32) -> bool {
+    (1..=86_400).contains(&seconds)
+}
+
+// Admission has no final duration yet. A negative (unknown) duration must
+// never claim a shortfall; allow a millisecond of timestamp quantization.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_quickSaveStatus"]
+pub extern "system" fn save_status(_: Env, _: Object, seconds: i32, millis: i64) -> i32 {
+    if !valid_seconds(seconds) {
+        0
+    } else if millis >= 0 && millis < i64::from(seconds) * 1_000 - 1 {
+        2
+    } else {
+        1
+    }
 }
 
 // Unlock, asynchronous add results, and service observation all require a

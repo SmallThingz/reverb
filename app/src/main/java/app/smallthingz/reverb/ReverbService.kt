@@ -2202,7 +2202,7 @@ open class ReverbService : Service() {
             return
         }
         // Snapshot the tile/notification duration before queuing any audio work.
-        queueBufferedExport(bufferSlot, QuickSaveFileReceiver(applicationContext, seconds), "",
+        queueBufferedExport(bufferSlot, NotifyFileReceiver(applicationContext, seconds), "",
             "prepare quick save", ExportSelection.QUICK, seconds.toFloat())
     }
 

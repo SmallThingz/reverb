@@ -97,14 +97,25 @@ private fun ensureCaptureResultNotificationChannel(context: Context) {
     ReverbNotificationChannels.ensure(context, ReverbNotificationChannel.SAVE_RESULTS)
 }
 
-class NotifyFileReceiver(
-    context: Context,
-) : ReverbService.AudioFileReceiver {
-    private val appContext = context.applicationContext
-    override fun fileReady(recording: RecordingEntity) = fileReady(recording, null)
+internal fun quickSaveWasShortened(requestedSeconds: Int, actualDurationMillis: Long): Boolean =
+    requestedSeconds != 0 && CapturePolicy.quickSaveStatus(requestedSeconds, actualDurationMillis) == 2
 
-    /** A precomputed Quick Save detail changes presentation, not saved-output ownership. */
-    internal fun fileReady(recording: RecordingEntity, message: String?) {
+class NotifyFileReceiver internal constructor(
+    context: Context,
+    private val requestedSeconds: Int,
+) : ReverbService.AudioFileReceiver {
+    constructor(context: Context) : this(context, 0)
+    private val appContext = context.applicationContext
+
+    override fun fileReady(recording: RecordingEntity) {
+        // Resolve the detail before dispatch, using the request frozen at admission.
+        val message = if (quickSaveWasShortened(requestedSeconds, recording.durationMillis)) {
+            appContext.getString(
+                R.string.quick_save_shortened,
+                formatRangeTimeInput(recording.durationMillis / 1_000.0),
+                formatShortTimer(requestedSeconds.toFloat()),
+            )
+        } else null
         backgroundRecordingResultScope.launch {
             var preparedNotification: Notification? = null
             deliverDetachedSaveSuccess(

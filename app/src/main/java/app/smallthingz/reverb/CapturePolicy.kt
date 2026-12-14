@@ -121,6 +121,8 @@ internal object CapturePolicy {
     external fun recordingTiles(): ByteArray
     external fun quickTileRows(raw: String, history: Boolean): IntArray?
     external fun quickTileSeconds(amount: Int, unit: Int): Int
+    // 0 invalid, 1 admitted, 2 shortened. Unknown final duration is -1.
+    external fun quickSaveStatus(seconds: Int, actualMillis: Long): Int
     external fun quickTileCurrent(expected: Long, actual: Long, live: Boolean, matches: Boolean, failed: Boolean): Boolean
     external fun saveStates(): ByteArray
     external fun foregroundTable(): ByteArray
