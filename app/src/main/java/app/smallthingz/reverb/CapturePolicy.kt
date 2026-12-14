@@ -135,6 +135,10 @@ internal object CapturePolicy {
     external fun retentionBytes(mode: Int, oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long,
         journal: Boolean): ByteArray?
     external fun readRetention(input: ByteArray, fields: LongArray): Int
+    external fun retirementMarkerBytes(id: Long, created: Long, rate: Int, channels: Int, format: Int,
+        bytes: Long, frames: Long, crc: Int, generation: Long, encodedIdentity: String): ByteArray?
+    // Common fields, then v3 payload proof and packed UTF-16 identity offsets.
+    external fun readRetirementMarker(trimmed: String): LongArray?
     external fun retentionMode(explicit: Boolean, code: Int, sizeComplete: Boolean, timeComplete: Boolean,
         oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long, digest: Boolean, legacy: Boolean): Int
     external fun retentionSource(primary: Boolean, journal: Boolean, equal: Boolean, history: Boolean, display: Boolean): Int

@@ -1745,20 +1745,11 @@ internal class PersistentAudioChunkStore internal constructor(
         val temp = File(retiredDirectory, "${record.id}.tmp")
         val identity = resolveFileIdentity(record.file).takeIf { it.isNotBlank() }
             ?: throw IOException("Unable to bind retirement to its chunk object")
-        val body = buildString {
-            append("v3|")
-            append(record.id).append('|')
-            append(record.createdAtMillis).append('|')
-            append(record.sampleRate).append('|')
-            append(record.channelCount).append('|')
-            append(record.sampleFormat.storageCode.toInt()).append('|')
-            append(record.payloadBytes).append('|').append(record.sampleFrames).append('|')
-            append(record.payloadChecksum).append('|').append(record.headerGeneration).append('|')
-            append(Base64.getUrlEncoder().withoutPadding().encodeToString(identity.toByteArray(Charsets.UTF_8)))
-        }
-        val bodyBytes = body.toByteArray(Charsets.UTF_8)
-        val payload = "$body|${CRC32().apply { update(bodyBytes) }.value}".toByteArray(Charsets.UTF_8)
-        if (payload.size > MAX_RETIREMENT_TOMBSTONE_BYTES) throw IOException("Retirement identity exceeds wire bound")
+        val payload = CapturePolicy.retirementMarkerBytes(record.id.toLong(), record.createdAtMillis,
+            record.sampleRate, record.channelCount, record.sampleFormat.storageCode.toInt(), record.payloadBytes,
+            record.sampleFrames, record.payloadChecksum, record.headerGeneration,
+            Base64.getUrlEncoder().withoutPadding().encodeToString(identity.toByteArray(Charsets.UTF_8)))
+            ?: throw IOException("Retirement identity exceeds wire bound")
         val tempPath = temp.toPath()
         fun createTemp() = FileChannel.open(tempPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
         val tempChannel = try {
@@ -1853,29 +1844,18 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     private fun parseRetirementTombstone(raw: String): RetiredChunkIdentity? {
-        val parts = raw.trim().split('|')
-        val v3 = parts.firstOrNull() == "v3"
-        if (parts.size != if (v3) 12 else 6) return null
-        val id = parts[1].toUIntOrNull() ?: return null
-        val createdAtMillis = parts[2].toLongOrNull() ?: return null
-        val sampleRate = parts[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
-        val channelCount = parts[4].toIntOrNull()?.takeIf { it in 1..MAX_CHANNEL_COUNT } ?: return null
-        val sampleFormat = retirementSampleFormatFromWire(parts[0], parts[5]) ?: return null
-        if (v3) {
-            val body = raw.trim().substringBeforeLast('|').toByteArray(Charsets.UTF_8)
-            if (parts[11].toLongOrNull() != CRC32().apply { update(body) }.value) return null
-            val payloadBytes = parts[6].toLongOrNull()?.takeIf { it in 0L..CHUNK_PAYLOAD_BYTES.toLong() } ?: return null
-            val frames = parts[7].toLongOrNull()?.takeIf { it >= 0L } ?: return null
-            val frameBytes = channelCount * sampleFormat.bytesPerSample
-            if (payloadBytes % frameBytes != 0L || frames != payloadBytes / frameBytes) return null
-            val checksum = parts[8].toIntOrNull() ?: return null
-            val generation = parts[9].toLongOrNull()?.takeIf { it > 0L } ?: return null
-            val identity = runCatching { String(Base64.getUrlDecoder().decode(parts[10]), Charsets.UTF_8) }
-                .getOrNull()?.takeIf { sameFileObjectAcrossRename(it, it) } ?: return null
-            return RetiredChunkIdentity(id, createdAtMillis, sampleRate, channelCount, sampleFormat,
-                payloadBytes, frames, checksum, generation, identity)
-        }
-        return RetiredChunkIdentity(id, createdAtMillis, sampleRate, channelCount, sampleFormat)
+        val text = raw.trim()
+        val fields = CapturePolicy.readRetirementMarker(text) ?: return null
+        val format = PcmSampleFormat.fromStorageCode(fields[4].toInt()) ?: return null
+        val id = fields[0].toUInt()
+        val rate = fields[2].toInt()
+        val channels = fields[3].toInt()
+        if (fields.size == 5) return RetiredChunkIdentity(id, fields[1], rate, channels, format)
+        val encoded = text.substring((fields[9] ushr 32).toInt(), fields[9].toInt())
+        val identity = runCatching { String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8) }
+            .getOrNull()?.takeIf { sameFileObjectAcrossRename(it, it) } ?: return null
+        return RetiredChunkIdentity(id, fields[1], rate, channels, format,
+            fields[5], fields[6], fields[7].toInt(), fields[8], identity)
     }
 
     private fun cleanupAbsentRetirementTombstonesLocked(
@@ -4202,12 +4182,6 @@ internal class PersistentAudioChunkStore internal constructor(
         }
 
     }
-}
-
-internal fun retirementSampleFormatFromWire(version: String, value: String): PcmSampleFormat? = when (version) {
-    "v1" -> PcmSampleFormat.entries.firstOrNull { it.name == value }
-    "v2", "v3" -> value.toIntOrNull()?.let(PcmSampleFormat::fromStorageCode)
-    else -> null
 }
 
 internal fun publishRetirementTombstoneAtomically(

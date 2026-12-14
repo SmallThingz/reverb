@@ -191,3 +191,119 @@ pub unsafe extern "system" fn transaction(env: Env, _: Object, callback: Object)
     }
     0
 }
+
+// Released rolling-buffer retirement markers. Only v3 has a path-identity
+// proof; Android still verifies the decoded identity against the actual file.
+const MARKER_MAX: usize = 256;
+
+fn sample_format(version: &[u16], value: &[u16]) -> Option<i64> {
+    use crate::utf16::{equal_ascii as is, number};
+    let code = if is(version, b"v1") {
+        if is(value, b"PCM_8") { 1 }
+        else if is(value, b"PCM_16") { 2 }
+        else if is(value, b"PCM_FLOAT") { 3 }
+        else { return None; }
+    } else if is(version, b"v2") || is(version, b"v3") {
+        number(value)?
+    } else { return None; };
+    (1..=3).contains(&code).then_some(code)
+}
+
+fn marker_fields(text: &[u16]) -> Option<([i64; 10], usize)> {
+    use crate::utf16::{equal_ascii, number};
+    let mut segments = text.split(|&c| c == b'|' as u16);
+    let version = segments.next()?;
+    let id = segments.next()?;
+    // Kotlin's unsigned parser permits a leading plus, but never a minus.
+    if id.first() == Some(&(b'-' as u16)) { return None; }
+    let id = i64::from(u32::try_from(number(id)?).ok()?);
+    let created = number(segments.next()?)?;
+    let rate = i32::try_from(number(segments.next()?)?).ok()?;
+    let channels = number(segments.next()?)?;
+    let format = sample_format(version, segments.next()?)?;
+    if rate <= 0 || !(1..=2).contains(&channels) { return None; }
+    let mut fields = [id, created, i64::from(rate), channels, format, 0, 0, 0, 0, 0];
+    if !equal_ascii(version, b"v3") {
+        return segments.next().is_none().then_some((fields, 5));
+    }
+
+    let bytes = number(segments.next()?)?;
+    let frames = number(segments.next()?)?;
+    let crc = i32::try_from(number(segments.next()?)?).ok()?;
+    let generation = number(segments.next()?)?;
+    let identity = segments.next()?;
+    let checksum = segments.next()?;
+    if segments.next().is_some() || generation <= 0 || !(0..=1_048_576).contains(&bytes) {
+        return None;
+    }
+    let frame = channels << (format - 1);
+    if bytes % frame != 0 || frames != bytes / frame { return None; }
+    let end = text.len() - checksum.len() - 1;
+    // Match UTF-8 written by Java's String encoder, including its '?' fallback
+    // for an isolated surrogate from a direct JVM input. Disk input is decoded
+    // by Android before it reaches this boundary.
+    let mut body = [0; MARKER_MAX * 3];
+    let mut cursor = 0;
+    for scalar in char::decode_utf16(text[..end].iter().copied()) {
+        let mut encoded = [0; 4];
+        let encoded = scalar.unwrap_or('?').encode_utf8(&mut encoded).as_bytes();
+        body[cursor..cursor + encoded.len()].copy_from_slice(encoded);
+        cursor += encoded.len();
+    }
+    if number(checksum)? != i64::from(chunk_crc(&body[..cursor])) { return None; }
+    let start = end - identity.len();
+    fields[5..].copy_from_slice(&[bytes, frames, i64::from(crc), generation,
+        ((start as i64) << 32) | end as i64]);
+    Some((fields, 10))
+}
+
+struct MarkerBytes([u8; MARKER_MAX], usize);
+
+impl core::fmt::Write for MarkerBytes {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.1.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.1 = end;
+        Ok(())
+    }
+}
+
+fn encode_marker(fields: [i64; 9], identity: &[u16]) -> Option<MarkerBytes> {
+    use core::fmt::Write;
+    let [id, created, rate, channels, format, bytes, frames, crc, generation] = fields;
+    let mut out = MarkerBytes([0; MARKER_MAX], 0);
+    write!(&mut out, "v3|{id}|{created}|{rate}|{channels}|{format}|{bytes}|{frames}|{crc}|{generation}|").ok()?;
+    for &c in identity {
+        let c = u8::try_from(c).ok()?; // Platform URL Base64 output is ASCII.
+        if !c.is_ascii() { return None; }
+        *out.0.get_mut(out.1)? = c;
+        out.1 += 1;
+    }
+    let checksum = chunk_crc(&out.0[..out.1]);
+    write!(&mut out, "|{checksum}").ok()?;
+    Some(out)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_readRetirementMarker"]
+pub unsafe extern "system" fn read_retirement_marker(env: Env, _: Object, input: Object) -> Object {
+    let Some((fields, len)) = crate::utf16::utf16_bounded(env, input, MARKER_MAX, marker_fields).flatten()
+        else { return core::ptr::null_mut(); };
+    let j = &**env;
+    let output = (j.new_long_array)(env, len as i32);
+    if !output.is_null() {
+        (j.set_long_region)(env, output, 0, len as i32, fields.as_ptr());
+    }
+    output
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retirementMarkerBytes"]
+pub unsafe extern "system" fn retirement_marker_bytes(
+    env: Env, _: Object, id: i64, created: i64, rate: i32, channels: i32, format: i32,
+    bytes: i64, frames: i64, crc: i32, generation: i64, encoded_identity: Object,
+) -> Object {
+    let fields = [id, created, i64::from(rate), i64::from(channels), i64::from(format), bytes,
+        frames, i64::from(crc), generation];
+    let Some(out) = crate::utf16::utf16_bounded(env, encoded_identity, MARKER_MAX, |v| encode_marker(fields, v)).flatten()
+        else { return core::ptr::null_mut(); };
+    super::copy_policy(env, &out.0[..out.1])
+}

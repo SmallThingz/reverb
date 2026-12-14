@@ -148,13 +148,38 @@ class PersistentAudioChunkStoreDurabilityTest {
     }
 
     @Test
-    fun retirementTombstoneSampleFormatWire_readsLegacyNamesAndV2ByteCodes() {
-        assertEquals(PcmSampleFormat.PCM_16, retirementSampleFormatFromWire("v1", "PCM_16"))
-        assertEquals(PcmSampleFormat.PCM_16, retirementSampleFormatFromWire("v2", "2"))
-        assertEquals(null, retirementSampleFormatFromWire("v2", "PCM_16"))
-        assertEquals(PcmSampleFormat.PCM_16, retirementSampleFormatFromWire("v3", "2"))
-        assertEquals(null, retirementSampleFormatFromWire("v4", "2"))
+    fun retirementTombstoneWirePreservesLegacyNamesAndNumericCodes() {
+        fun format(version: String, code: String) =
+            CapturePolicy.readRetirementMarker("$version|0|17|48000|2|$code")?.get(4)
+        assertEquals(2L, format("v1", "PCM_16"))
+        assertEquals(2L, format("v2", "2"))
+        assertEquals(2L, format("v2", "٢"))
+        assertEquals(null, format("v2", "PCM_16"))
+        assertEquals(null, format("v3", "2")) // v3 needs checksum and binding.
+        assertEquals(null, format("v4", "2"))
     }
+    @Test
+    fun retirementTombstoneV3PreservesReleasedCrcAndNonCanonicalIdentityEnvelope() {
+        val identity = java.util.Base64.getUrlEncoder().encodeToString(
+            "stat:1:2:3:4:0".toByteArray(Charsets.UTF_8),
+        )
+        val body = "v3|4294967295|-8|48000|2|3|64|8|-2147483648|17|$identity"
+        val checksum = CRC32().apply { update(body.toByteArray(Charsets.UTF_8)) }.value
+        val payload = "$body|$checksum"
+        val encoded = requireNotNull(CapturePolicy.retirementMarkerBytes(
+            4_294_967_295L, -8, 48_000, 2, 3, 64, 8, Int.MIN_VALUE, 17, identity,
+        ))
+        assertArrayEquals(payload.toByteArray(Charsets.UTF_8), encoded)
+        val fields = requireNotNull(CapturePolicy.readRetirementMarker(payload))
+        assertArrayEquals(longArrayOf(4_294_967_295L, -8, 48_000, 2, 3, 64, 8, Int.MIN_VALUE.toLong(), 17),
+            fields.copyOf(9))
+        assertEquals(identity, payload.substring((fields[9] ushr 32).toInt(), fields[9].toInt()))
+        assertEquals(null, CapturePolicy.readRetirementMarker(payload.replace("|64|", "|63|")))
+        assertEquals(null, CapturePolicy.retirementMarkerBytes(
+            0L, 0L, 48_000, 2, 1, 0L, 0L, 0, 1L, "x".repeat(256),
+        ))
+    }
+
     @Test
 
     fun finalizedAudio_survivesCloseAndReopenByteForByte() = withStoreRoot { root ->
