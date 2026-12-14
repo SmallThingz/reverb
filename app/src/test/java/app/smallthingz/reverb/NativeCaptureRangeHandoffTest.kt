@@ -113,9 +113,8 @@ class NativeCaptureRangeHandoffTest {
                 override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
             }
             var clears = 0
-            val lease = CaptureServiceUiOwner().visualizationLease(
-                null, lifecycle, child, { fail("no recorder") }, true,
-            ) { clears++ }
+            val lease = CaptureUiReceipt(null, lifecycle.lifecycle, child,
+                callback = { fail("no recorder") }, clearFrames = { clears++ }).also { it.install() }
             fun listeners() = read<List<*>?>(tree, "mOnWindowFocusListeners").orEmpty()
             assertTrue(lease in listeners())
             parent.removeView(child)

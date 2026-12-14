@@ -102,6 +102,25 @@ pub fn surface(facts: i32) -> i32 {
         | (i32::from(!display && registered) << 6)
 }
 
+/// Ordered foreground/visualization effects, cached once by the Android owner.
+/// Live index: resumed, focus, visual lane, unregister owed (low to high).
+/// Retire index: 8 plus the visual/owed pair; never reachable for live foreground.
+pub const fn lease_actions() -> i32 {
+    let mut table = 0;
+    let mut facts = 0;
+    while facts < 16 {
+        let action = match facts {
+            3 | 7 => 1,        // foreground true / register
+            9 => 3,            // retirement of an unregistered visual receipt: clear blobs
+            11 | 12..=14 => 2, // unregister, then clear blobs
+            _ => 0,            // foreground false / no change to visual registration
+        };
+        table |= action << (facts * 2);
+        facts += 1;
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

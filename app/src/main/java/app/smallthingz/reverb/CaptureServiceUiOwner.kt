@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.view.View
+import android.view.ViewTreeObserver
 import androidx.annotation.MainThread
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -168,126 +169,76 @@ internal class CaptureServiceUiOwner {
         view.postDelayed(initialBind, CAPTURE_INITIAL_BIND_FALLBACK_MILLIS)
         return Closeable { closeBinding() }
     }
+}
 
-    /** Close any previous lease before reusing [uiForegroundOwner] with the same service. */
-    fun foregroundLease(
-        recorderService: ReverbService?,
-        lifecycleOwner: LifecycleOwner,
-        view: View,
-        uiForegroundOwner: Any,
-    ): Closeable {
-        var closed = false
-        var resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        var windowFocused = view.hasWindowFocus()
+internal fun CaptureServiceUiOwner.foregroundLease(
+    recorderService: ReverbService?, lifecycleOwner: LifecycleOwner, view: View, uiForegroundOwner: Any,
+): Closeable = CaptureUiReceipt(recorderService, lifecycleOwner.lifecycle, view, owner = uiForegroundOwner)
+    .also { it.install() }
 
-        fun updateUiForeground() {
-            if (closed) return
-            recorderService?.setAppUiForeground(uiForegroundOwner, resumed && windowFocused)
-        }
+/** Android-only observer identity and effect execution; Rust owns the action table. */
+@MainThread
+internal class CaptureUiReceipt(
+    private val service: ReverbService?, private val lifecycle: Lifecycle, private val view: View,
+    private val owner: Any? = null, private val callback: ReverbService.VisualizationCallback? = null,
+    private val clearFrames: (() -> Unit)? = null,
+) : Closeable, LifecycleEventObserver, ViewTreeObserver.OnWindowFocusChangeListener {
+    // The binding-only path does not load this word; observer effects and frames only read it.
+    private companion object { val actions = LibraryRouter.route(0x484f0004, 0) }
 
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    resumed = true
-                    updateUiForeground()
-                }
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    resumed = false
-                    updateUiForeground()
-                }
-                else -> Unit
-            }
-        }
-        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            windowFocused = hasFocus
-            updateUiForeground()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        updateUiForeground()
+    private var closed = false
+    private var facts = (if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) 1 else 0) or
+        (if (view.hasWindowFocus()) 2 else 0) or (if (callback != null) 4 else 0)
+    private val tree = if (callback != null) view.viewTreeObserver else null
 
-        return Closeable {
-            if (closed) return@Closeable
-            closed = true
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            if (view.viewTreeObserver.isAlive) {
-                view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-            }
-            recorderService?.setAppUiForeground(uiForegroundOwner, false)
+    fun install() {
+        lifecycle.addObserver(this)
+        if (closed) return
+        (tree ?: view.viewTreeObserver).addOnWindowFocusChangeListener(this)
+        apply(facts)
+    }
+
+    override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
+        when (event) {
+            Lifecycle.Event.ON_RESUME -> observe(1, true)
+            Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> observe(1, false)
+            else -> Unit
         }
     }
 
-    /** Close any previous lease before reusing [visualizationCallback] with the same service. */
-    fun visualizationLease(
-        recorderService: ReverbService?,
-        lifecycleOwner: LifecycleOwner,
-        view: View,
-        visualizationCallback: ReverbService.VisualizationCallback,
-        visualizerVisible: Boolean,
-        clearFrames: () -> Unit,
-    ): Closeable = VisualizationLease(recorderService, lifecycleOwner.lifecycle, view,
-        visualizationCallback, visualizerVisible, clearFrames)
+    override fun onWindowFocusChanged(hasFocus: Boolean) = observe(2, hasFocus)
 
-    /** One observer per mount; no captured mutable reference boxes or frame callbacks. */
-    private class VisualizationLease(
-        private val recorder: ReverbService?,
-        private val lifecycle: Lifecycle,
-        private val view: View,
-        private val callback: ReverbService.VisualizationCallback,
-        private val visible: Boolean,
-        private val clearFrames: () -> Unit,
-    ) : Closeable, LifecycleEventObserver, android.view.ViewTreeObserver.OnWindowFocusChangeListener {
-        private var closed = false
-        private var registered = false
-        private var resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        private var focused = view.hasWindowFocus()
-        private val focusTree = view.viewTreeObserver
+    private fun observe(mask: Int, active: Boolean) {
+        if (closed) return
+        val old = facts
+        facts = if (active) old or mask else old and mask.inv()
+        // Visual catch-up is silent until installation completes. Foreground false still
+        // publishes on duplicate observations because a new recovered-header cache may exist.
+        if (callback == null || old != facts) apply(facts)
+    }
 
-        init {
-            lifecycle.addObserver(this)
-            focusTree.addOnWindowFocusChangeListener(this)
-            update()
-        }
-
-        override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
-            val active = event == Lifecycle.Event.ON_RESUME
-            if (!active && event != Lifecycle.Event.ON_PAUSE && event != Lifecycle.Event.ON_STOP) return
-            if (active == resumed) return
-            resumed = active
-            update()
-        }
-
-        override fun onWindowFocusChanged(hasFocus: Boolean) {
-            if (hasFocus == focused) return
-            focused = hasFocus
-            update()
-        }
-
-        private fun update() {
-            if (closed) return
-            val plan = LibraryRouter.route(0x484f0001, (if (visible) 4 else 0) or
-                (if (recorder != null) 1024 else 0) or (if (resumed) 2048 else 0) or
-                (if (focused) 4096 else 0) or (if (registered) 8192 else 0))
-            if (plan and 32 != 0) {
-                recorder?.setVisualizationCallback(callback)
-                registered = true
-            } else if (plan and 64 != 0) {
-                recorder?.clearVisualizationCallback(callback)
-                registered = false
-                clearFrames()
+    private fun apply(index: Int) {
+        when (val effect = actions ushr (index * 2) and 3) {
+            0, 1 -> if (callback == null) service?.setAppUiForeground(checkNotNull(owner), effect == 1)
+                else if (effect == 1 && service != null) {
+                    service.setVisualizationCallback(callback)
+                    facts = facts or 8 // A refused registration still owes its exact clear.
+                }
+            2 -> {
+                service?.clearVisualizationCallback(checkNotNull(callback))
+                facts = facts and 7
+                clearFrames?.invoke()
             }
+            3 -> clearFrames?.invoke()
         }
+    }
 
-        override fun close() {
-            if (closed) return
-            closed = true
-            lifecycle.removeObserver(this)
-            // A detached View may already return a different tree. A floating
-            // observer merged during attachment is instead retired on the live tree.
-            val tree = if (focusTree.isAlive) focusTree else view.viewTreeObserver
-            if (tree.isAlive) tree.removeOnWindowFocusChangeListener(this)
-            if (registered) recorder?.clearVisualizationCallback(callback)
-            clearFrames()
-        }
+    override fun close() {
+        if (closed) return
+        closed = true
+        lifecycle.removeObserver(this)
+        val registeredTree = tree?.takeIf { it.isAlive } ?: view.viewTreeObserver
+        if (registeredTree.isAlive) registeredTree.removeOnWindowFocusChangeListener(this)
+        apply(8 or (facts ushr 2))
     }
 }

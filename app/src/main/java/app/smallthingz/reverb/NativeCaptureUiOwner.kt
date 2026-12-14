@@ -86,8 +86,8 @@ internal class NativeCaptureUiOwner(
     private val serviceUiOwner = CaptureServiceUiOwner()
     private val uiForegroundOwner = Any()
     private var binding: Closeable? = null
-    private var foreground: Closeable? = null
-    private var visualization: Closeable? = null
+    private var foreground: CaptureUiReceipt? = null
+    private var visualization: CaptureUiReceipt? = null
     private var captureCommandOwner = CaptureCommandUiOwner<ReverbService.UiCaptureCommandResult>()
     private var service: ReverbService? = null
     private var serviceStateHydrated = false
@@ -203,7 +203,6 @@ internal class NativeCaptureUiOwner(
                     publish()
                 }
             })
-        replaceLeases()
         refreshPresentationVisibility()
         scope.launch {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -334,42 +333,54 @@ internal class NativeCaptureUiOwner(
     }
 
     private fun replaceService(next: ReverbService?) {
-        if (service === next) return
-        foreground?.close(); foreground = null
-        closeVisualizationLease()
+        val previous = service
+        if (previous === next || !closeLeases() || service !== previous) return
         captureCommandOwner.retire()
         captureCommandOwner = CaptureCommandUiOwner()
         pendingStatePoll = null
         service = next
         if (attached && screenAlive.get()) {
-            replaceLeases()
-            clock.update(connected = next != null)
+            if (next != null) {
+                val fresh = CaptureUiReceipt(next, lifecycleOwner.lifecycle, view, owner = uiForegroundOwner)
+                foreground = fresh
+                fresh.install()
+                if (foreground !== fresh) return
+                reconcileVisualizationLease()
+            }
+            if (service === next) clock.update(connected = next != null)
         }
     }
-    private fun replaceLeases() {
-        foreground?.close()
-        foreground = serviceUiOwner.foregroundLease(service, lifecycleOwner, view, uiForegroundOwner)
-        reconcileVisualizationLease()
-    }
+
     private fun reconcileVisualizationLease() {
-        val recorder = service
+        val recorder = service ?: return
+        if (foreground == null) return
         val plan = LibraryRouter.route(0x484f0001, (if (visualizerVisible) 4 else 0) or
             (if (screenAlive.get()) 128 else 0) or (if (attached) 256 else 0) or
-            (if (homeBlobMounted) 512 else 0) or (if (recorder != null) 1024 else 0))
-        if (plan and 16 == 0 || recorder == null) {
-            closeVisualizationLease()
-        } else if (visualization == null) {
-            visualization = serviceUiOwner.visualizationLease(recorder, lifecycleOwner, view,
-                visualizationCallback, visualizerVisible = true) {
-                oneShotBlobController.clear(); loopingBlobController.clear()
-            }
+            (if (homeBlobMounted) 512 else 0) or 1024)
+        if (plan and 16 == 0) closeVisualizationLease()
+        else if (visualization == null) {
+            val fresh = CaptureUiReceipt(recorder, lifecycleOwner.lifecycle, view,
+                callback = visualizationCallback, clearFrames = { oneShotBlobController.clear(); loopingBlobController.clear() })
+            visualization = fresh
+            fresh.install()
         }
     }
-    private fun closeVisualizationLease() {
-        val lease = visualization
-        visualization = null
-        lease?.close()
+
+    private fun closeLeases(): Boolean {
+        val retired = foreground
+        retired?.close()
+        if (foreground !== retired) return false
+        foreground = null
+        closeVisualizationLease()
+        return foreground == null
     }
+
+    private fun closeVisualizationLease() {
+        val retired = visualization
+        visualization = null
+        retired?.close()
+    }
+
     private val visualizationCallback = ReverbService.VisualizationCallback { frame ->
         when (frame.bufferSlot) {
             BufferSlot.ONE_SHOT -> {
@@ -725,8 +736,7 @@ internal class NativeCaptureUiOwner(
         // binding.close delivers stopped, which detaches receiver UI and releases draft snapshots.
         try { binding?.close() } finally {
             binding = null
-            foreground?.close(); foreground = null
-            closeVisualizationLease()
+            closeLeases()
             if (!attached) {
                 detachActiveSaveUi()
                 closeCaptureSnapshotsBestEffort(rangeSnapshot, pendingExportSnapshot)
