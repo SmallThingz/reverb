@@ -9,10 +9,9 @@ internal fun runRangeDurationAction(
     commit: (Float) -> Unit,
     end: () -> Unit,
 ): Boolean {
-    if (!ready || !requestedSeconds.isFinite() || !maximumSeconds.isFinite() || maximumSeconds <= 0.0) return false
-    val maximum = maximumSeconds
-    val minimum = minOf(0.05, maximum)
-    val seconds = requestedSeconds.coerceIn(minimum, maximum).toFloat()
+    if (!ready) return false
+    val seconds = CapturePolicy.durationRequest(requestedSeconds, maximumSeconds)
+    if (seconds.isNaN()) return false
     begin()
     try {
         commit(seconds)
@@ -29,28 +28,9 @@ internal fun boundRangeDurationActionValues(
     maximumSeconds: Double,
     snapshotDurationSeconds: Double? = null,
 ): RangeEditValues {
-    fun duration(start: Float, end: Float): Double = if (snapshotDurationSeconds != null) {
-        rangeSelectionDurationExactSeconds(start, end, snapshotDurationSeconds)
-    } else rangeSelectionDurationExactSeconds(start, end)
-    if (!maximumSeconds.isFinite() || maximumSeconds <= 0.0 ||
-        duration(values.startSeconds, values.endSeconds) <= maximumSeconds
-    ) return values
-    return when (target) {
-        RangeEditTarget.END -> {
-            val exactStart = snapshotDurationSeconds?.let {
-                rangeSnapshotStartSeconds(it, values.startSeconds, values.endSeconds)
-            } ?: values.startSeconds.toDouble()
-            var end = (exactStart + maximumSeconds).toFloat()
-            if (duration(values.startSeconds, end) > maximumSeconds) end = java.lang.Math.nextDown(end)
-            RangeEditValues(values.startSeconds, end.coerceAtLeast(values.startSeconds))
-        }
-        RangeEditTarget.START -> {
-            val exactEnd = snapshotDurationSeconds?.let {
-                rangeSnapshotEndSeconds(it, values.startSeconds, values.endSeconds)
-            } ?: values.endSeconds.toDouble()
-            var start = (exactEnd - maximumSeconds).toFloat()
-            if (duration(start, values.endSeconds) > maximumSeconds) start = java.lang.Math.nextUp(start)
-            RangeEditValues(start.coerceAtMost(values.endSeconds), values.endSeconds)
-        }
-    }
+    val end = target == RangeEditTarget.END
+    val edge = CapturePolicy.durationBoundary(snapshotDurationSeconds != null, snapshotDurationSeconds ?: 0.0,
+        values.startSeconds, values.endSeconds, maximumSeconds, end)
+    if (edge.isNaN()) return values
+    return if (end) RangeEditValues(values.startSeconds, edge) else RangeEditValues(edge, values.endSeconds)
 }

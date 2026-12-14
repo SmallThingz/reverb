@@ -202,22 +202,14 @@ internal fun adjustRangeEditTarget(
 ): RangeEditUpdate = rangeHandles(MOVE_HANDLE, target, durationSeconds, values.startSeconds,
     values.endSeconds, requestedSeconds, minRangeSeconds).update()
 
-internal fun rangeSelectionDurationExactSeconds(
-    startSeconds: Float,
-    endSeconds: Float,
-): Double {
-    if (!startSeconds.isFinite() || !endSeconds.isFinite()) return 0.0
-    return (endSeconds.toDouble() - startSeconds.toDouble()).coerceAtLeast(0.0)
-}
+internal fun rangeSelectionDurationExactSeconds(startSeconds: Float, endSeconds: Float): Double =
+    CapturePolicy.selectionDuration(false, 0.0, startSeconds, endSeconds)
 
 internal fun rangeSelectionDurationExactSeconds(
     startSeconds: Float,
     endSeconds: Float,
     availableSeconds: Double,
-): Double {
-    return rangeSnapshotEndSeconds(availableSeconds, startSeconds, endSeconds) -
-        rangeSnapshotStartSeconds(availableSeconds, startSeconds, endSeconds)
-}
+): Double = CapturePolicy.selectionDuration(true, availableSeconds, startSeconds, endSeconds)
 
 internal fun rangeExportSelectionWithinLimit(
     selectedDurationSeconds: Double,
@@ -232,18 +224,7 @@ internal fun rangeSelectionDurationReachableLimitSeconds(
     values: RangeEditValues,
     target: RangeEditTarget,
     timelineDurationSeconds: Float,
-): Double {
-    val duration = timelineDurationSeconds.takeIf { it.isFinite() }
-        ?.coerceAtLeast(0f)?.toDouble() ?: 0.0
-    val start = values.startSeconds.takeIf { it.isFinite() }
-        ?.toDouble()?.coerceIn(0.0, duration) ?: 0.0
-    val end = values.endSeconds.takeIf { it.isFinite() }
-        ?.toDouble()?.coerceIn(start, duration) ?: start
-    return when (target) {
-        RangeEditTarget.START -> end
-        RangeEditTarget.END -> (duration - start).coerceAtLeast(0.0)
-    }
-}
+): Double = rangeSelectionDurationWheelLimitSeconds(values, target, timelineDurationSeconds, Double.MAX_VALUE)
 
 internal fun rangeSelectionDurationWheelLimitSeconds(
     values: RangeEditValues,
@@ -251,24 +232,10 @@ internal fun rangeSelectionDurationWheelLimitSeconds(
     timelineDurationSeconds: Float,
     exportLimitSeconds: Double,
     snapshotDurationSeconds: Double? = null,
-): Double {
-    val exportLimit = exportLimitSeconds.takeIf { it.isFinite() }
-        ?.coerceAtLeast(0.0) ?: 0.0
-    val reachable = if (snapshotDurationSeconds != null) {
-        if (!snapshotDurationSeconds.isFinite() || snapshotDurationSeconds <= 0.0 ||
-            !values.startSeconds.isFinite() || !values.endSeconds.isFinite()
-        ) 0.0 else when (target) {
-            RangeEditTarget.START -> rangeSnapshotEndSeconds(snapshotDurationSeconds, values.startSeconds, values.endSeconds)
-            RangeEditTarget.END -> (snapshotDurationSeconds -
-                rangeSnapshotStartSeconds(snapshotDurationSeconds, values.startSeconds, values.endSeconds))
-                .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
-        }
-    } else rangeSelectionDurationReachableLimitSeconds(values, target, timelineDurationSeconds)
-    return minOf(
-        exportLimit,
-        reachable,
-    )
-}
+): Double = CapturePolicy.durationWheelLimit(
+    snapshotDurationSeconds != null, snapshotDurationSeconds ?: timelineDurationSeconds.toDouble(),
+    values.startSeconds, values.endSeconds, exportLimitSeconds, target == RangeEditTarget.END,
+)
 
 internal fun resizeRangeSelectionDuration(
     values: RangeEditValues,

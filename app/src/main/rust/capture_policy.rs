@@ -119,6 +119,17 @@ fn latest(a: f64, b: f64) -> f64 {
     if a.is_nan() || a > b || (a == b && a.is_sign_positive()) { a } else { b }
 }
 
+// A rendered terminal coordinate denotes the exact snapshot endpoint. Interior
+// floats, including its immediate predecessor, must never gain a frame.
+fn snapshot_edges(duration: f64, first: f32, second: f32) -> Option<(f64, f64)> {
+    if !duration.is_finite() || duration <= 0.0 || !first.is_finite() || !second.is_finite() {
+        return None;
+    }
+    let resolve = |v: f32| if v == duration as f32 { duration } else { f64::from(v).clamp(0.0, duration) };
+    let start = resolve(first);
+    Some((start, latest(start, resolve(second))))
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_exportEdge"]
 pub extern "system" fn export_edge(
     _: Env, _: Object, mode: i32, duration: f64, first: f32, second: f32, limit: f64, end: u8,
@@ -128,16 +139,10 @@ pub extern "system" fn export_edge(
         if v < low { low } else if v > duration { duration } else { v }
     };
     let (left, right) = match mode {
-        0 => {
-            if !duration.is_finite() || duration <= 0.0 || !first.is_finite() || !second.is_finite() {
-                return 0.0;
-            }
-            // Only the actual rendered terminal coordinate denotes the exact
-            // snapshot endpoint. Adjacent interior floats are never promoted.
-            let resolve = |v| if v == duration as f32 { duration } else { clamp(v, 0.0) };
-            let start = resolve(first);
-            (start, latest(start, resolve(second)))
-        }
+        0 => match snapshot_edges(duration, first, second) {
+            Some(edges) => edges,
+            None => return 0.0,
+        },
         1 => {
             let start = clamp(first, 0.0);
             (start, clamp(second, start))
@@ -151,6 +156,71 @@ pub extern "system" fn export_edge(
         _ => return f64::NAN,
     };
     if end != 0 { right } else { latest(left, right - limit) }
+}
+
+fn selection(snapshot: u8, available: f64, first: f32, second: f32) -> (f64, f64) {
+    if snapshot != 0 {
+        snapshot_edges(available, first, second).unwrap_or_default()
+    } else if first.is_finite() && second.is_finite() && second >= first {
+        (f64::from(first), f64::from(second))
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_selectionDuration"]
+pub extern "system" fn selection_duration(
+    _: Env, _: Object, snapshot: u8, available: f64, first: f32, second: f32,
+) -> f64 {
+    let (start, stop) = selection(snapshot, available, first, second);
+    stop - start
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationWheelLimit"]
+pub extern "system" fn duration_wheel_limit(
+    _: Env, _: Object, snapshot: u8, available: f64, first: f32, second: f32, limit: f64, end: u8,
+) -> f64 {
+    let nonnegative = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+    let duration = nonnegative(available);
+    let reach = |(start, stop)| if end != 0 { nonnegative(duration - start) } else { stop };
+    let reachable = if snapshot != 0 {
+        snapshot_edges(duration, first, second).map_or(0.0, reach)
+    } else {
+        let start = if first.is_finite() { f64::from(first).clamp(0.0, duration) } else { 0.0 };
+        let stop = if second.is_finite() { f64::from(second).clamp(start, duration) } else { start };
+        reach((start, stop))
+    };
+    // Kotlin minOf retains negative zero even when only the second operand is -0.
+    -latest(-nonnegative(limit), -reachable)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationRequest"]
+pub extern "system" fn duration_request(_: Env, _: Object, requested: f64, limit: f64) -> f32 {
+    if !requested.is_finite() || !limit.is_finite() || limit <= 0.0 { return f32::NAN; }
+    requested.clamp(0.05_f64.min(limit), limit) as f32
+}
+
+// NaN means keep the original pair. Correct only the pinned handle and only
+// after re-resolving the rounded candidate on the same snapshot as export.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationBoundary"]
+pub extern "system" fn duration_boundary(
+    _: Env, _: Object, snapshot: u8, available: f64, first: f32, second: f32, limit: f64, end: u8,
+) -> f32 {
+    if !limit.is_finite() || limit <= 0.0 { return f32::NAN; }
+    let edges = |a, b| selection(snapshot, available, a, b);
+    let (start, stop) = edges(first, second);
+    if stop - start <= limit { return f32::NAN; }
+    if end != 0 {
+        let mut v = (start + limit) as f32;
+        let (a, b) = edges(first, v);
+        if b - a > limit { v = v.next_down(); }
+        if v < first { first } else { v }
+    } else {
+        let mut v = (stop - limit) as f32;
+        let (a, b) = edges(v, second);
+        if b - a > limit { v = v.next_up(); }
+        if v > second { second } else { v }
+    }
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationSeconds"]

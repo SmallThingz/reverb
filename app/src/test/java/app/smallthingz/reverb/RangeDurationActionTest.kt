@@ -66,6 +66,25 @@ class RangeDurationActionTest {
         }
     }
 
+    @Test fun twoExtraFramesSharingTheRenderedCapStillCorrectOnlyTheMovingBoundary() {
+        val cap = 536_870_905L / 48_000.0
+        val available = 536_870_907L / 48_000.0
+        val full = RangeEditValues(0f, available.toFloat())
+        assertEquals(cap.toFloat(), full.endSeconds, 0f)
+        val start = boundRangeDurationActionValues(full, RangeEditTarget.START, cap, available)
+        val end = boundRangeDurationActionValues(full, RangeEditTarget.END, cap, available)
+        assertEquals(RangeEditValues(Math.nextUp((available - cap).toFloat()), full.endSeconds), start)
+        assertEquals(RangeEditValues(0f, Math.nextDown(full.endSeconds)), end)
+        for (values in listOf(start, end)) {
+            assertTrue(rangeSelectionDurationExactSeconds(values.startSeconds, values.endSeconds, available) <= cap)
+        }
+        for (target in RangeEditTarget.entries) {
+            assertSame(full, boundRangeDurationActionValues(full, target, cap, cap))
+            assertSame(full, boundRangeDurationActionValues(full, target, cap, Double.NaN))
+            assertEquals(0.0, rangeSelectionDurationWheelLimitSeconds(full, target, full.endSeconds, cap, Double.NaN), 0.0)
+        }
+    }
+
     @Test fun failedCommitStillReleasesItsPinnedEdit() {
         val expected = IllegalStateException("commit failed")
         var editing = false

@@ -15,6 +15,12 @@ internal object CapturePolicy {
     external fun exportSize(flac: Boolean, sampleFormat: Int): Long
     external fun exportFrames(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int, sampleFormat: Int): Long
     external fun exportEdge(mode: Int, available: Double, first: Float, second: Float, limit: Double, end: Boolean): Double
+    external fun selectionDuration(snapshot: Boolean, available: Double, start: Float, stop: Float): Double
+    external fun durationWheelLimit(snapshot: Boolean, available: Double, start: Float, stop: Float,
+        maximum: Double, end: Boolean): Double
+    external fun durationRequest(requested: Double, maximum: Double): Float
+    external fun durationBoundary(snapshot: Boolean, available: Double, start: Float, stop: Float,
+        maximum: Double, end: Boolean): Float
     external fun durationSeconds(count: Int, first: Int, second: Int, third: Int): Int
     external fun convertRetention(toBytes: Boolean, amount: Long, rate: Int, channels: Int, width: Int): Long
     external fun retentionReadout(timeMode: Boolean, seconds: Int, bytes: Long, rate: Int, channels: Int, width: Int): Long
