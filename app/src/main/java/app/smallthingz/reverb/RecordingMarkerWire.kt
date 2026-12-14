@@ -12,6 +12,9 @@ internal object RecordingMarkerWire {
         armedElapsed: Long, packageUpdate: Long, boot: Int,
     ): Boolean
     external fun decode(bytes: ByteArray, hasBoot: Boolean, output: LongArray): Boolean
+    // RIP1 version:8, row bytes:8, owner count:16. A negative result rejects the header.
+    external fun pendingHeader(bytes: ByteArray, writeCount: Int, maximum: Int): Int
+    external fun pendingBlock(bytes: ByteArray, fields: LongArray, version: Int, rows: Int, write: Boolean): Boolean
     external fun selectProcessOwners(block: ByteArray, rows: Int, output: LongArray, previous: Int): Int
     // Capture result: -1 failed proof, 0 settled, 1 pending. Zero plan stops replay.
     const val PENDING = 1

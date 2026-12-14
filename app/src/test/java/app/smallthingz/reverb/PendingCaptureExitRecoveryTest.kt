@@ -34,11 +34,11 @@ class PendingCaptureExitRecoveryTest {
             readIncidentPayloadExact(input, "pending capture test", RecordingIncidentStore::readPendingSessionsPayload)
         }
 
-    private fun legacyBytes(pending: List<PendingRecordingSession>): ByteArray =
+    private fun legacyBytes(pending: List<PendingRecordingSession>, version: Int = 1): ByteArray =
         ByteArrayOutputStream().also { bytes ->
             DataOutputStream(bytes).use { output ->
                 output.writeInt(0x52495031)
-                output.writeByte(1)
+                output.writeByte(version)
                 output.writeShort(pending.size)
                 pending.forEach { session ->
                     with(session.marker) {
@@ -48,11 +48,38 @@ class PendingCaptureExitRecoveryTest {
                         output.writeLong(armedAtMillis)
                         output.writeLong(armedElapsedRealtimeMillis)
                         output.writeLong(packageLastUpdateTimeMillis)
+                        if (version >= 3) output.writeInt(bootCount)
                     }
                     output.writeLong(session.resumedAtMillis)
+                    if (version >= 2) output.writeLong(session.endedByMillis)
                 }
             }
         }.toByteArray()
+
+    @Test
+    fun allReleasedLayoutsKeepExactBlockBoundariesAndUnknownFields() {
+        for (version in 1..3) for (count in listOf(0, 1, 15, 16, 17, 31, 32, 33, MAX_PENDING_INCIDENT_SESSIONS)) {
+            val owners = List(count) { i ->
+                PendingRecordingSession(
+                    first.copy(armed = i % 3 != 0, pid = i + 1, bootCount = if (version >= 3) i else -1,
+                        packageLastUpdateTimeMillis = Long.MIN_VALUE + i),
+                    resumedAtMillis = Long.MIN_VALUE + i,
+                    endedByMillis = if (version >= 2) Long.MAX_VALUE - i else 0L,
+                )
+            }
+            val released = legacyBytes(owners, version)
+            assertEquals(owners, decode(released))
+            assertArrayEquals(legacyBytes(owners, 3), encode(decode(released)))
+            assertThrows(IOException::class.java) { decode(released + 0.toByte()) }
+            if (count == 17) {
+                for (length in released.indices) assertThrows(IOException::class.java) { decode(released.copyOf(length)) }
+                val invalid = released.copyOf()
+                val last = 7 + 16 * ((invalid.size - 7) / 17)
+                invalid.fill(0, last + 1, last + 5)
+                assertThrows(IOException::class.java) { decode(invalid) }
+            }
+        }
+    }
 
     @Test
     fun firstKnownDeadBoundary_survivesCodecReplayAndLaterPidReuse_withoutClockReset() {

@@ -225,3 +225,104 @@ extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_unexpectedApp
         _ => false,
     })
 }
+
+// RIP1 pending capture owners. The marker grew a boot count in v3; v1
+// has no known-dead boundary. Neither missing field can be inferred.
+const BLOCK: usize = 16;
+const PENDING_WORDS: usize = WORDS + 2;
+const MAX_ROW: usize = CURRENT + 16;
+const HEADER: usize = 7;
+
+fn pending_width(version: i32) -> Option<usize> {
+    match version {
+        1 => Some(LEGACY + 8),
+        2 => Some(LEGACY + 16),
+        3 => Some(MAX_ROW),
+        _ => None,
+    }
+}
+
+// Return version:8, bytes per record:8, unsigned count:16. A write always
+// emits the current schema; the caller retains exact EOF and fsync ownership.
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_pendingHeader(
+    env: Env, _: Object, bytes: Object, write_count: i32, max: i32,
+) -> i32 {
+    let jni = &**env;
+    if bytes.is_null() || (jni.get_array_length)(env, bytes) != HEADER as i32 { return -1; }
+    let mut header = *b"RIP1\x03\0\0";
+    if write_count == -1 {
+        (jni.get_byte_region)(env, bytes, 0, HEADER as i32, header.as_mut_ptr().cast());
+        if (jni.exception_check)(env) != 0 || &header[..4] != b"RIP1" { return -1; }
+    } else {
+        let Ok(count) = u16::try_from(write_count) else { return -3 };
+        header[5..].copy_from_slice(&count.to_be_bytes());
+    }
+    let version = i32::from(header[4]);
+    let Some(width) = pending_width(version) else { return -2 };
+    let count = i32::from(u16::from_be_bytes([header[5], header[6]]));
+    if count > max { return -3; }
+    if write_count != -1 {
+        (jni.set_byte_region)(env, bytes, 0, HEADER as i32, header.as_ptr().cast());
+        if (jni.exception_check)(env) != 0 { return -1; }
+    }
+    version << 24 | (width as i32) << 16 | count
+}
+
+fn pending_record(bytes: &mut [u8], words: &mut [i64], version: i32, write: bool) -> bool {
+    if write {
+        if words[8] < 0 { return false; }
+        bytes[..CURRENT].copy_from_slice(&encode(words[0] != 0, words[1] as i32, words[2],
+            words[3], words[4], words[5], words[6] as i32));
+        bytes[CURRENT..CURRENT + 8].copy_from_slice(&words[7].to_be_bytes());
+        bytes[CURRENT + 8..].copy_from_slice(&words[8].to_be_bytes());
+    } else {
+        let len = if version == 3 { CURRENT } else { LEGACY };
+        let mut marker = [0; CURRENT];
+        marker[..len].copy_from_slice(&bytes[..len]);
+        let Some(fields) = decode(&marker, version == 3) else { return false };
+        words[..WORDS].copy_from_slice(&fields);
+        for (dst, src) in words[WORDS..].iter_mut().zip(bytes[len..].chunks_exact(8)) {
+            let mut word = [0; 8];
+            word.copy_from_slice(src);
+            *dst = i64::from_be_bytes(word);
+        }
+        if version == 1 { words[8] = 0; }
+        if words[8] < 0 { return false; }
+    }
+    true
+}
+
+// No array pinning or heap allocation. Validate every row in the block
+// before publishing any output to the JVM, including the final short block.
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_pendingBlock(
+    env: Env, _: Object, wire: Object, fields: Object, version: i32, count: i32, encode: u8,
+) -> u8 {
+    let Some(width) = pending_width(version) else { return 0 };
+    let write = encode != 0;
+    if (write && version != 3) || !(1..=BLOCK as i32).contains(&count) ||
+        wire.is_null() || fields.is_null() { return 0; }
+    let jni = &**env;
+    let len = count * width as i32;
+    let n = count * PENDING_WORDS as i32;
+    if (jni.get_array_length)(env, wire) < len || (jni.get_array_length)(env, fields) < n { return 0; }
+    let mut bytes = [0u8; MAX_ROW * BLOCK];
+    let mut words = [0i64; PENDING_WORDS * BLOCK];
+    if write {
+        (jni.get_long_region)(env, fields, 0, n, words.as_mut_ptr());
+    } else {
+        (jni.get_byte_region)(env, wire, 0, len, bytes.as_mut_ptr().cast());
+    }
+    if (jni.exception_check)(env) != 0 { return 0; }
+    let rows = bytes[..len as usize].chunks_exact_mut(width);
+    for (row, values) in rows.zip(words.chunks_exact_mut(PENDING_WORDS)) {
+        if !pending_record(row, values, version, write) { return 0; }
+    }
+    if write {
+        (jni.set_byte_region)(env, wire, 0, len, bytes.as_ptr().cast());
+    } else {
+        (jni.set_long_region)(env, fields, 0, n, words.as_ptr());
+    }
+    u8::from((jni.exception_check)(env) == 0)
+}

@@ -963,8 +963,8 @@ internal object RecordingIncidentStore {
     private const val PROCESS_FILE_NAME = "app-process.bin"
     private const val PENDING_SESSION_FILE_NAME = "recording-incident-pending.bin"
     private const val HISTORY_FILE_NAME = "recording-incidents.bin"
-    private const val PENDING_MAGIC = 0x52495031 // RIP1
-    private const val PENDING_FORMAT_VERSION = 3
+    private const val PENDING_BLOCK = 16
+    private const val PENDING_FIELDS = 9
 
     private val mutableHistoryRevision = MutableStateFlow(0L)
     val historyRevision: StateFlow<Long> = mutableHistoryRevision.asStateFlow()
@@ -2133,7 +2133,11 @@ internal object RecordingIncidentStore {
         if (version != 2 && version != SESSION_FORMAT_VERSION) {
             throw IOException("Unsupported recording session version $version")
         }
-        return readSessionMarker(input, hasBootCount = version >= 3)
+        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
+        val fields = LongArray(RecordingMarkerWire.FIELDS)
+        input.readFully(bytes, 0, if (version >= 3) RecordingMarkerWire.CURRENT else RecordingMarkerWire.LEGACY)
+        if (!RecordingMarkerWire.decode(bytes, version >= 3, fields)) throw IOException("Invalid recording session marker")
+        return markerFrom(fields, 0)
     }
 
     private fun writeSession(file: AtomicFile, marker: ActiveRecordingSessionMarker) {
@@ -2143,7 +2147,11 @@ internal object RecordingIncidentStore {
     internal fun writeSessionPayload(output: DataOutputStream, marker: ActiveRecordingSessionMarker) {
         output.writeInt(SESSION_MAGIC)
         output.writeByte(SESSION_FORMAT_VERSION)
-        writeSessionMarker(output, marker)
+        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
+        if (!RecordingMarkerWire.encode(bytes, marker.armed, marker.pid, marker.processStartElapsedRealtimeMillis,
+                marker.armedAtMillis, marker.armedElapsedRealtimeMillis, marker.packageLastUpdateTimeMillis, marker.bootCount)
+        ) throw IOException("Unable to encode recording session marker")
+        output.write(bytes)
     }
 
     // Captured only after exact EOF and a barrier for the pinned queue in this directory.
@@ -2183,8 +2191,9 @@ internal object RecordingIncidentStore {
         var version = 0
         var confirmed: CaptureQueueRevision? = null
         val owners = readAtomic(file, "pending recording incidents", block = { input ->
-            version = readPendingVersion(input)
-            readPendingRecords(input, version)
+            val layout = readPendingLayout(input)
+            version = layout ushr 24
+            readPendingRecords(input, layout)
         }, afterDecode = { decoded, identity ->
             // v3 may be a visible rename from a migration whose parent sync failed. Its
             // missing boot count survives v1 conversion, including across process restart.
@@ -2225,25 +2234,40 @@ internal object RecordingIncidentStore {
     }
 
     internal fun readPendingSessionsPayload(input: DataInputStream): List<PendingRecordingSession> =
-        readPendingRecords(input, readPendingVersion(input))
+        readPendingRecords(input, readPendingLayout(input))
 
-    private fun readPendingVersion(input: DataInputStream): Int {
-        if (input.readInt() != PENDING_MAGIC) throw IOException("Invalid pending recording incidents magic")
-        val version = input.readUnsignedByte()
-        if (version !in 1..PENDING_FORMAT_VERSION) {
-            throw IOException("Unsupported pending recording incidents version $version")
-        }
-        return version
+    private fun readPendingLayout(input: DataInputStream) = pendingLayout(ByteArray(7).also { input.readFully(it) })
+
+    private fun pendingLayout(header: ByteArray, writeCount: Int = -1): Int {
+        val layout = RecordingMarkerWire.pendingHeader(header, writeCount, MAX_PENDING_INCIDENT_SESSIONS)
+        if (layout < 0) throw IOException(when (layout) {
+            -2 -> "Unsupported pending recording incidents version ${header[4].toInt() and 255}"
+            -3 -> {
+                val count = ((header[5].toInt() and 255) shl 8) or (header[6].toInt() and 255)
+                "Pending recording incident count $count exceeds $MAX_PENDING_INCIDENT_SESSIONS"
+            }
+            else -> "Invalid pending recording incidents magic"
+        })
+        return layout
     }
 
-    private fun readPendingRecords(input: DataInputStream, version: Int): List<PendingRecordingSession> {
-        val wire = MarkerScratch()
-        return readBoundedRecords(input, MAX_PENDING_INCIDENT_SESSIONS, "Pending recording incident") { records ->
-            val marker = readSessionMarker(records, hasBootCount = version >= 3, wire = wire)
-            val resumedAtMillis = records.readLong()
-            val endedByMillis = if (version == 1) 0L else records.readLong()
-            if (endedByMillis < 0L) throw IOException("Invalid pending capture process-exit boundary")
-            PendingRecordingSession(marker, resumedAtMillis, endedByMillis)
+    private fun readPendingRecords(input: DataInputStream, layout: Int): List<PendingRecordingSession> {
+        val count = layout and 0xffff
+        val width = layout ushr 16 and 255
+        val bytes = ByteArray(minOf(count, PENDING_BLOCK) * width)
+        val fields = LongArray(minOf(count, PENDING_BLOCK) * PENDING_FIELDS)
+        return buildList(count) {
+            while (size < count) {
+                val rows = minOf(count - size, PENDING_BLOCK)
+                input.readFully(bytes, 0, rows * width)
+                if (!RecordingMarkerWire.pendingBlock(bytes, fields, layout ushr 24, rows, false)) {
+                    throw IOException("Invalid pending recording session")
+                }
+                repeat(rows) { row ->
+                    val i = row * PENDING_FIELDS
+                    add(PendingRecordingSession(markerFrom(fields, i), fields[i + 7], fields[i + 8]))
+                }
+            }
         }
     }
 
@@ -2264,14 +2288,35 @@ internal object RecordingIncidentStore {
         sessions: List<PendingRecordingSession>,
     ) {
         validatePendingSessions(sessions)
-        output.writeInt(PENDING_MAGIC)
-        output.writeByte(PENDING_FORMAT_VERSION)
-        output.writeShort(sessions.size)
-        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
-        sessions.forEach { session ->
-            writeSessionMarker(output, session.marker, bytes)
-            output.writeLong(session.resumedAtMillis)
-            output.writeLong(session.endedByMillis)
+        val header = ByteArray(7)
+        val layout = pendingLayout(header, sessions.size)
+        output.write(header)
+        val width = layout ushr 16 and 255
+        val bytes = ByteArray(minOf(sessions.size, PENDING_BLOCK) * width)
+        val fields = LongArray(minOf(sessions.size, PENDING_BLOCK) * PENDING_FIELDS)
+        val owners = sessions.iterator()
+        var remaining = sessions.size
+        while (remaining > 0) {
+            val rows = minOf(remaining, PENDING_BLOCK)
+            repeat(rows) { row ->
+                val session = owners.next()
+                val i = row * PENDING_FIELDS
+                val marker = session.marker
+                fields[i] = if (marker.armed) 1 else 0
+                fields[i + 1] = marker.pid.toLong()
+                fields[i + 2] = marker.processStartElapsedRealtimeMillis
+                fields[i + 3] = marker.armedAtMillis
+                fields[i + 4] = marker.armedElapsedRealtimeMillis
+                fields[i + 5] = marker.packageLastUpdateTimeMillis
+                fields[i + 6] = marker.bootCount.toLong()
+                fields[i + 7] = session.resumedAtMillis
+                fields[i + 8] = session.endedByMillis
+            }
+            if (!RecordingMarkerWire.pendingBlock(bytes, fields, layout ushr 24, rows, true)) {
+                throw IOException("Unable to encode pending recording session")
+            }
+            output.write(bytes, 0, rows * width)
+            remaining -= rows
         }
     }
 
@@ -2284,34 +2329,11 @@ internal object RecordingIncidentStore {
         if (sessions.any { it.endedByMillis < 0L }) throw IOException("Invalid pending capture process-exit boundary")
     }
 
-    private class MarkerScratch {
-        val bytes = ByteArray(RecordingMarkerWire.CURRENT)
-        val fields = LongArray(RecordingMarkerWire.FIELDS)
-    }
-
-    private fun readSessionMarker(input: DataInputStream, hasBootCount: Boolean, wire: MarkerScratch = MarkerScratch()): ActiveRecordingSessionMarker {
-        input.readFully(wire.bytes, 0, if (hasBootCount) RecordingMarkerWire.CURRENT else RecordingMarkerWire.LEGACY)
-        val fields = wire.fields
-        if (!RecordingMarkerWire.decode(wire.bytes, hasBootCount, fields)) {
-            throw IOException("Invalid recording session marker")
-        }
-        return ActiveRecordingSessionMarker(
-            armed = fields[0] != 0L, pid = fields[1].toInt(), processStartElapsedRealtimeMillis = fields[2],
-            armedAtMillis = fields[3], armedElapsedRealtimeMillis = fields[4], packageLastUpdateTimeMillis = fields[5],
-            bootCount = fields[6].toInt(),
-        )
-    }
-
-    private fun writeSessionMarker(
-        output: DataOutputStream,
-        marker: ActiveRecordingSessionMarker,
-        bytes: ByteArray = ByteArray(RecordingMarkerWire.CURRENT),
-    ) {
-        if (!RecordingMarkerWire.encode(bytes, marker.armed, marker.pid, marker.processStartElapsedRealtimeMillis,
-                marker.armedAtMillis, marker.armedElapsedRealtimeMillis, marker.packageLastUpdateTimeMillis, marker.bootCount)
-        ) throw IOException("Unable to encode recording session marker")
-        output.write(bytes)
-    }
+    private fun markerFrom(fields: LongArray, i: Int) = ActiveRecordingSessionMarker(
+        armed = fields[i] != 0L, pid = fields[i + 1].toInt(), processStartElapsedRealtimeMillis = fields[i + 2],
+        armedAtMillis = fields[i + 3], armedElapsedRealtimeMillis = fields[i + 4], packageLastUpdateTimeMillis = fields[i + 5],
+        bootCount = fields[i + 6].toInt(),
+    )
 
     private fun readHistory(file: AtomicFile): List<RecordingIncident> {
         historyPublication.confirmPending(file.baseFile, ::publishHistory)
@@ -2353,21 +2375,6 @@ internal object RecordingIncidentStore {
         }
         validateRecordingIncidentHistorySize(incidents)
         return incidents
-    }
-
-    private inline fun <T> readBoundedRecords(
-        input: DataInputStream,
-        maximum: Int,
-        label: String,
-        readRecord: (DataInputStream) -> T,
-    ): List<T> {
-        val count = input.readUnsignedShort()
-        if (count > maximum) throw IOException("$label count $count exceeds $maximum")
-        return buildList(count) {
-            repeat(count) {
-                add(readRecord(input))
-            }
-        }
     }
 
     private fun writeHistory(file: AtomicFile, incidents: List<RecordingIncident>, onPublicationStarted: () -> Unit = {}) {
