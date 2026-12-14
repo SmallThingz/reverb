@@ -206,7 +206,7 @@ internal class CaptureIoCoordinator(
         }
     }
 
-    private fun readOnce(current: Input) {
+    private tailrec fun readOnce(current: Input, remaining: Int = MAX_INLINE_READS) {
         val ring = current.storage.ring
         if (input !== current) return
         val lease = try { synchronized(current.lifecycleLock) {
@@ -249,12 +249,17 @@ internal class CaptureIoCoordinator(
         val delay = if (grants != 0) {
             if (grants and CapturePcmRing.POST_WRITER != 0 && !dispatchClaimedWriter()) return
             if (grants and CapturePcmRing.POST_READER == 0 || input !== current) return
-            (grants ushr 13).toLong() // zero for PCM; native retry delay for empty reads
+            ((grants and CapturePcmRing.INLINE_READER.inv()) ushr 13).toLong() // zero for PCM; native retry delay for empty reads
         } else {
             if (input !== current) return
             wakeWriter()
             ring.claimReadRetryMillis()
         }
+        // The private reader has no other production messages. Only a
+        // positive ACK with a full-read FIFO margin and no occupied control
+        // ticket can reuse this callback. Keep the live admission checks,
+        // and yield for delayed retries or after each bounded burst.
+        if (grants and CapturePcmRing.INLINE_READER != 0 && remaining > 1) return readOnce(current, remaining - 1)
         if (delay >= 0 && !current.handler.postDelayed(current.read, delay)) {
             ring.inputFailed()
             current.failure = IOException("Native input reschedule rejected")
@@ -407,6 +412,7 @@ internal class CaptureIoCoordinator(
     }
 
     companion object {
+        private const val MAX_INLINE_READS = 4
         private val rejectionWorker = Executors.newSingleThreadExecutor { work ->
             Thread(work, "reverb-capture-rejection").apply { isDaemon = true }
         }

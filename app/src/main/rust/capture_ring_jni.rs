@@ -149,7 +149,10 @@ unsafe extern "system" fn pump(
     }
     let wake = commands.request_writer();
     let retry = wake != 0 && owner.state.claim_after_audio();
-    plan | (i64::from(wake == 2) << 11) | (i64::from(retry) << 12)
+    // Transfer uses at most 48 bits shifted by 13. Keep the high bit
+    // separate from the move, reserved only for this positive ACK.
+    let inline = retry && commands.idle_for_empty_read() && owner.state.inline_read_headroom();
+    plan | (i64::from(wake == 2) << 11) | (i64::from(retry) << 12) | (i64::from(inline) << 62)
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePcmBudget_nativeTotal"]

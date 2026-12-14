@@ -70,6 +70,8 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         private const val SCATTER = 1024
         const val POST_WRITER = 2048
         const val POST_READER = 4096
+        private const val INLINE_ACK_BIT = 1L shl 62
+        const val INLINE_READER = 1 shl 30
 
         init { System.loadLibrary("reverb_file_move") }
     }
@@ -203,7 +205,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
             source.get(writerScratch, 0, count)
         } else {
             // Rust transfer_plan: whole page 0..3 or up to two byte ranges.
-            val move = result ushr 13
+            val move = (result and INLINE_ACK_BIT.inv()) ushr 13
             val page = pages[move.toInt() and 3]
             if (move < 4L) {
                 source.get(page, 0, count)
@@ -216,7 +218,7 @@ internal class CapturePcmRing(val budget: CapturePcmBudget) {
         }
         lease.publish(count, endedAtNanos, captureStartedAtNanos, endedAtMillis)
         events[(plan and SLOT_MASK) - 1] = lease
-        return plan
+        return if (result and INLINE_ACK_BIT != 0L) plan or INLINE_READER else plan
     }
 
     @Synchronized fun reserveCommandFence(mode: Int): Fence? {

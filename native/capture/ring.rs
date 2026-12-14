@@ -203,6 +203,14 @@ impl Ring {
         self.queued + self.reading.is_some() as usize + self.writing.is_some() as usize
     }
 
+    // Called only after a positive ACK owns the next read token. One
+    // queued packet and no writer own at most max_read bytes and one slot.
+    // The admitted budget reserves at least two max_read regions and slots.
+    #[allow(dead_code)]
+    pub fn inline_read_headroom(&self) -> bool {
+        self.queued == 1 && self.writing.is_none()
+    }
+
     fn drained(&self) -> bool {
         self.packets() == 0 && !self.releasing
     }
@@ -690,5 +698,27 @@ impl Ring {
         reply[10] = self.schedulable() as i64;
         reply[11] = self.drained() as i64;
         reply[12] = (self.queued > 0) as i64;
+    }
+}
+
+#[cfg(test)]
+mod test_inline_read {
+    use super::*;
+
+    #[test]
+    fn inline_only_from_one_ready_packet_without_active_writer() {
+        let mut ring = Ring::new(1, 2, 8, 16, 2).unwrap();
+        assert!(!ring.inline_read_headroom());
+        let first = ring.step(RESERVE, 8, 2)[0];
+        ring.step(ACK, first, 8);
+        assert!(ring.inline_read_headroom());
+        let second = ring.step(RESERVE, 8, 2)[0];
+        assert!(second > 0);
+        ring.step(ACK, second, 8);
+        assert!(!ring.inline_read_headroom());
+        assert_eq!(ring.step(TAKE, i64::MAX, 0)[0], first);
+        assert!(!ring.inline_read_headroom());
+        assert_eq!(ring.step(SETTLE_PACKET, first, 1)[0], 2);
+        assert!(ring.inline_read_headroom());
     }
 }
