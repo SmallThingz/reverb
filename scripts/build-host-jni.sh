@@ -6,8 +6,17 @@ cd "$(dirname "$0")/.."
 out=${1:?supply an output directory}
 mkdir -p "$out"
 export RUSTUP_AUTO_INSTALL=0
+# The debug parity oracle needs the complete JNI dependency graph, with checked
+# arithmetic and unwinding disabled at the native boundary.
+case ${2:-release} in
+    release) profile=release; set -- --release ;;
+    debug) profile=debug; set -- -Zbuild-std=core
+        export CARGO_PROFILE_DEV_PANIC=abort CARGO_PROFILE_DEV_OPT_LEVEL=0
+        export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true CARGO_PROFILE_DEV_OVERFLOW_CHECKS=true ;;
+    *) echo "Unknown JNI build profile: $2" >&2; exit 2 ;;
+esac
 rustup run nightly-2025-09-18 cargo build --manifest-path app/src/main/rust/Cargo.toml \
-    --target-dir "$out/cargo" --frozen --release
+    --target-dir "$out/cargo" --frozen "$@"
 src=app/src/main/cpp
 set --
 while IFS= read -r symbol; do
@@ -17,6 +26,6 @@ done <"$src/jni_rust_symbols"
     -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
     -include "$src/jni_layout.h" \
     "$src/ndk_abi_checks.c" \
-    "$out/cargo/release/libreverb_shuttle.a" \
+    "$out/cargo/$profile/libreverb_shuttle.a" \
     -Wl,--no-undefined -Wl,--version-script="$src/jni_exports.map" \
     "$@" -lm -o "$out/libreverb_file_move.so"
