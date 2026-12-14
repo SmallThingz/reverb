@@ -1598,18 +1598,16 @@ internal class PersistentAudioChunkStore internal constructor(
                 (headerGeneration == null || headerGeneration == record.headerGeneration)
     }
 
-    // Keep validated wire rows instead of a second graph of boxed fields.
-    private class LoadedIndex(private val blocks: Array<ByteArray>) {
-        val generation = readLongLE(blocks.first(), 8)
-        val nextChunkId = readIntLE(blocks.first(), 16).toUInt()
+    // Only validated reconciliation facts; the opened RVCH owns actual payload geometry.
+    private class LoadedIndex(private val packed: ByteArray) {
+        val generation = readLongLE(packed, 0)
+        val nextChunkId = readIntLE(packed, 8).toUInt()
 
         inline fun forEachRow(visit: (ByteArray, Int, UInt) -> Unit) {
-            for ((i, block) in blocks.withIndex()) {
-                var offset = if (i == 0) INDEX_HEADER_BYTES else 0
-                while (offset + INDEX_RECORD_BYTES <= block.size) {
-                    visit(block, offset, readIntLE(block, offset).toUInt())
-                    offset += INDEX_RECORD_BYTES
-                }
+            var offset = 12
+            while (offset < packed.size) {
+                visit(packed, offset, readIntLE(packed, offset).toUInt())
+                offset += 20
             }
         }
     }
@@ -2501,10 +2499,9 @@ internal class PersistentAudioChunkStore internal constructor(
         index.forEachRow { bytes, offset, id ->
             val record = scanned[id] ?: return@forEachRow
             if (
-                record.id != id || record.createdAtMillis != readLongLE(bytes, offset + 8) ||
-                record.sampleRate != readIntLE(bytes, offset + 32) ||
-                record.channelCount != readIntLE(bytes, offset + 36) ||
-                sampleFormatCode(record.sampleFormat) != readIntLE(bytes, offset + 40)
+                record.id != id || record.createdAtMillis != readLongLE(bytes, offset + 4) ||
+                record.sampleRate != readIntLE(bytes, offset + 12) ||
+                (record.channelCount or (sampleFormatCode(record.sampleFormat) shl 8)) != readIntLE(bytes, offset + 16)
             ) {
                 restoreWithoutIndexLocked(scanned)
                 return
@@ -3925,45 +3922,10 @@ internal class PersistentAudioChunkStore internal constructor(
         ) {
             return null
         }
-        // Derive allocation only from the observed file size. Read every byte
-        // before classifying malformed input so I/O failures still propagate.
-        val size = fileLength.toInt()
-        val body = size - INDEX_HEADER_BYTES - INDEX_CRC_BYTES
-        val count = maxOf(1, (body + INDEX_BLOCK_BODY - 1) / INDEX_BLOCK_BODY)
-        val blocks = try {
+        return try {
             FileInputStream(file).use { input ->
-                fun read(block: ByteArray, length: Int = block.size) {
-                    var offset = 0
-                    while (offset < length) {
-                        val n = input.read(block, offset, length - offset)
-                        if (n <= 0) throw IOException("Unexpected EOF reading ${file.name}")
-                        offset += n
-                    }
-                }
-
-                val firstLength = INDEX_HEADER_BYTES + minOf(body, INDEX_BLOCK_BODY) +
-                    if (count == 1) INDEX_CRC_BYTES else 0
-                val first = ByteArray(firstLength)
-                read(first)
-                if (supersedeGeneration != null && readLongLE(first, 8) <= supersedeGeneration) {
-                    // Slot A has already validated. Older or tied slot B cannot win,
-                    // even if its body is valid. Still consume its full observed
-                    // size so an I/O/truncation failure is never mistaken for a
-                    // harmless corrupt slot. Reuse the first block as scratch.
-                    var remaining = size - firstLength
-                    while (remaining > 0) {
-                        val part = minOf(remaining, first.size)
-                        read(first, part)
-                        remaining -= part
-                    }
-                    return null
-                }
-                Array(count) { i ->
-                    if (i == 0) first else {
-                        val trailer = if (i == count - 1) INDEX_CRC_BYTES else 0
-                        ByteArray(minOf(body - i * INDEX_BLOCK_BODY, INDEX_BLOCK_BODY) + trailer).also { read(it) }
-                    }
-                }
+                CaptureWriter.readIndex(ChunkIndexInput(input, file.name), fileLength.toInt(), supersedeGeneration ?: -1L)
+                    ?.let(::LoadedIndex)
             }
         } catch (error: FileNotFoundException) {
             if (storagePathState(file) == StoragePathState.MISSING) return null
@@ -3973,35 +3935,6 @@ internal class PersistentAudioChunkStore internal constructor(
         } catch (error: SecurityException) {
             throw IOException("Unable to read chunk index: ${file.absolutePath}", error)
         }
-        val index = LoadedIndex(blocks)
-        val checksum = CRC32()
-        var previous = -1L
-        var span = 0L
-        for ((i, block) in blocks.withIndex()) {
-            val last = i == blocks.lastIndex
-            val step = CaptureWriter.indexSpan(block, size, previous, if (last) index.nextChunkId.toLong() else -1L)
-            if (step == -2L) throw IOException("Unable to access chunk index")
-            if (step < 0L) return null
-            span += step
-            if (!last) previous = readIntLE(block, block.size - INDEX_RECORD_BYTES).toUInt().toLong()
-            checksum.update(block, 0, if (last) block.size - INDEX_CRC_BYTES else block.size)
-        }
-        val tail = blocks.last()
-        if (readIntLE(tail, tail.size - INDEX_CRC_BYTES) != checksum.value.toInt()) return null
-
-        // Strictly forward steps cannot repeat a row until at least one full
-        // lap. Preserve the old uniqueness rule even for sparse multi-lap IDs.
-        if (span >= 0x1_0000_0000L) {
-            val ids = IntArray(body / INDEX_RECORD_BYTES)
-            var row = 0
-            index.forEachRow { _, _, id -> ids[row++] = id.toInt() }
-            when (CaptureWriter.orderRecovered(ids, -1L)) {
-                CaptureWriter.DUPLICATE_ID -> return null
-                ids.size -> Unit
-                else -> throw IOException("Unable to check chunk index IDs")
-            }
-        }
-        return index
     }
 
     private fun retentionBufferFor(bytes: Long): ByteArray {
@@ -4105,8 +4038,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val INDEX_HEADER_BYTES = 24
         private const val INDEX_RECORD_BYTES = 48
         private const val INDEX_CRC_BYTES = 4
-        private const val INDEX_BLOCK_BODY =
-            (INDEX_WRITE_BLOCK_BYTES - INDEX_HEADER_BYTES - INDEX_CRC_BYTES) / INDEX_RECORD_BYTES * INDEX_RECORD_BYTES
         private const val MAX_INDEX_BYTES = 64L * 1024L * 1024L
 
         private fun sampleFormatCode(format: PcmSampleFormat): Int = format.storageCode.toInt()

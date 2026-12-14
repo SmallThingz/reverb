@@ -141,6 +141,7 @@ mod provider_identity;
 mod utf16;
 mod quick_tiles;
 mod capture_writer_jni;
+mod index_stream;
 mod save_manifest;
 mod pcm_reference;
 mod recording_name;

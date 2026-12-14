@@ -339,9 +339,9 @@ pub(crate) fn reverb_writer_recover(
 
 const INDEX_MAGIC: u32 = 0x52564958;
 const INDEX_VERSION: u32 = 2;
-const INDEX_HEADER: usize = 24;
-const INDEX_ROW: usize = 48;
-const INDEX_CRC: usize = 4;
+pub(crate) const INDEX_HEADER: usize = 24;
+pub(crate) const INDEX_ROW: usize = 48;
+pub(crate) const INDEX_CRC: usize = 4;
 
 // RVIX v2 orders IDs on the u32 ring. Gaps are legal but a step of
 // half the ring or more is ambiguous, including the final next-ID step.
@@ -350,7 +350,7 @@ fn forward(from: u32, to: u32) -> Option<i64> {
     (1..0x8000_0000).contains(&step).then_some(i64::from(step))
 }
 
-fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64> {
+pub(crate) fn index_span(block: &[u8], length: i32, previous: i64, next: i64) -> Option<i64> {
     let mut rows = block;
     let mut prior = u32::try_from(previous).ok();
     if prior.is_none() {
