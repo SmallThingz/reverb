@@ -1323,7 +1323,9 @@ internal object RecordingIncidentStore {
         // Exit evidence may replace a provisional row (or restore an evicted one) after arm.
         for (marker in resume.targets.pendingMarkers) {
             val session = incidentWithoutExitEvidence(marker, marker.armedAtMillis)
-            existing.indices.filterTo(indices) { recordingIncidentsShareCaptureSession(existing[it], session) }
+            for (index in existing.indices) {
+                if (recordingIncidentsShareCaptureSession(existing[index], session)) indices.add(index)
+            }
         }
         val updated = completeRecordingIncidentDowntimes(existing, time, indices)
         if (updated !== existing) {
