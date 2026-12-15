@@ -83,6 +83,11 @@ internal object CaptureWriter {
     }
     external fun truncate(payload: Long, offset: Long, keep: Long, frame: Int, rate: Int, created: Long,
         effects: java.util.function.LongBinaryOperator): Boolean
+    enum class OpenStore {
+        DIRECTORIES, PRESERVED_STATE, PRESERVED_UNAVAILABLE, FORCE_PRESERVED, FORCE_CHUNKS, PRESERVED_COMPLETE,
+        RETRY_PRESERVATION, DISCARD_TEMP, RECOVER_PINS, LOADED, CHECKPOINT,
+    }
+    external fun openStore(source: ChunkStoreOpen): Boolean
     external fun reconcile(projection: ByteArray?, chunks: ChunkRecovery): Boolean
     const val DUPLICATE_ID = -2
     /** With next = -1, order the full ring or report a repeated row ID. */
@@ -111,9 +116,16 @@ internal object CaptureWriter {
 
 /** Invocation-local projection of the store under its existing monitor. */
 internal interface ChunkRecovery {
-    fun evidence(buffer: ByteArray, start: Int, length: Int)
+    fun evidence(ids: IntArray, buffer: ByteArray, count: Int)
     fun partition(indexed: Boolean): IntArray
     fun preserve(ids: IntArray, count: Int, gaps: Int)
     fun retired(buffer: ByteArray): Int
     fun publish(ids: IntArray, generation: Long, next: Int)
+}
+
+/** Cold store effects are synchronous under the store monitor. */
+internal interface ChunkStoreOpen {
+    fun phase(operation: Int, slot: Int): Int
+    fun slot(slot: Int, supersede: Long): ByteArray?
+    fun inventory(): ChunkRecovery
 }

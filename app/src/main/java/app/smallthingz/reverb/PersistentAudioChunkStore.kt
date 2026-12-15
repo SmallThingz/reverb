@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import app.smallthingz.reverb.CaptureWriter.Boundary
 import app.smallthingz.reverb.CaptureWriter.Effect
 import app.smallthingz.reverb.CaptureWriter.Partial
+import app.smallthingz.reverb.CaptureWriter.OpenStore
 import app.smallthingz.reverb.CaptureWriter.Publish
 import app.smallthingz.reverb.CaptureWriter.Preservation
 import app.smallthingz.reverb.CaptureWriter.Preserve
@@ -1580,56 +1581,58 @@ internal class PersistentAudioChunkStore internal constructor(
         }
         DurablePcmPins.registerStore(rootDirectory, this)
 
-        ensureDirectoryEntryNoFollow(rootDirectory)
-        if (!initialDirectoryBarriersStarted) {
-            // Existing entries may survive a previous owner's failed creation barrier.
-            rootParentDirectoryDurabilityPending = true
-            rootDirectoryDurabilityPending = true
-            initialDirectoryBarriersStarted = true
-        }
-        if (ensureDirectoryEntryNoFollow(chunksDirectory)) rootDirectoryDurabilityPending = true
-        retryRootDirectoryDurabilityLocked()
-        if (!preservedDirectoryRecoveryComplete) {
-            // A previous owner may have reported a failed close after a preservation rename.
-            // Finish both surviving namespace barriers before recovery can retire any marker.
-            when (storageDirectoryState(quarantineDirectory)) {
-                StoragePathState.MISSING -> Unit
-                StoragePathState.UNAVAILABLE -> throw IOException("Unable to inspect preserved audio directory")
-                StoragePathState.PRESENT -> {
-                    forceDirectoryDurable(quarantineDirectory)
-                    forceDirectoryDurable(chunksDirectory)
+        if (!CaptureWriter.openStore(StoreOpenIo())) throw IOException("Unable to reconcile recovered audio chunks")
+    }
+
+    private inner class StoreOpenIo : ChunkStoreOpen {
+        override fun phase(operation: Int, slot: Int): Int {
+            when (OpenStore.entries[operation]) {
+                OpenStore.DIRECTORIES -> {
+                    ensureDirectoryEntryNoFollow(rootDirectory)
+                    if (!initialDirectoryBarriersStarted) {
+                        rootParentDirectoryDurabilityPending = true
+                        rootDirectoryDurabilityPending = true
+                        initialDirectoryBarriersStarted = true
+                    }
+                    if (ensureDirectoryEntryNoFollow(chunksDirectory)) rootDirectoryDurabilityPending = true
+                    retryRootDirectoryDurabilityLocked()
                 }
+                OpenStore.PRESERVED_STATE -> {
+                    if (preservedDirectoryRecoveryComplete) return 3
+                    return when (storageDirectoryState(quarantineDirectory)) {
+                        StoragePathState.PRESENT -> 0
+                        StoragePathState.MISSING -> 1
+                        StoragePathState.UNAVAILABLE -> 2
+                    }
+                }
+                OpenStore.PRESERVED_UNAVAILABLE -> throw IOException("Unable to inspect preserved audio directory")
+                OpenStore.FORCE_PRESERVED -> forceDirectoryDurable(quarantineDirectory)
+                OpenStore.FORCE_CHUNKS -> forceDirectoryDurable(chunksDirectory)
+                OpenStore.PRESERVED_COMPLETE -> preservedDirectoryRecoveryComplete = true
+                OpenStore.RETRY_PRESERVATION -> retryRecoveryPreservationCommitLocked()
+                OpenStore.DISCARD_TEMP -> runCatching { File(rootDirectory, index(slot).name + ".tmp").delete() }
+                OpenStore.RECOVER_PINS -> recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
+                OpenStore.LOADED -> {
+                    lastWriteAtMillis = chunks.peekLast()?.let { newest ->
+                        safeAdd(newest.createdAtMillis, (newest.durationSeconds * 1000.0).toLong())
+                    } ?: 0L
+                    loaded = true
+                }
+                OpenStore.CHECKPOINT -> writeIndexLocked()
             }
-            preservedDirectoryRecoveryComplete = true
-        }
-        retryRecoveryPreservationCommitLocked()
-
-        // Never delete an older buffer format automatically. Even if this version cannot
-        // decode it, those bytes may be the only surviving copy after a downgrade/upgrade.
-        // A future explicit migration can consume it; user data must not be cleanup collateral.
-        runCatching { File(rootDirectory, indexA.name + ".tmp").delete() }
-        runCatching { File(rootDirectory, indexB.name + ".tmp").delete() }
-
-        val firstIndex = readIndex(indexA)
-        val restoredIndex = readIndex(indexB, firstIndex?.let { readLongLE(it, 0) }) ?: firstIndex
-        recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
-        val retirementTombstones = readRetirementTombstonesLocked()
-        // Cleanup can consume the marker before index reconciliation.
-        val explainedMissingIds = retirementTombstones.keys.toMutableSet()
-        val scanned = scanChunkFilesLocked(retirementTombstones, explainedMissingIds)
-
-        if (!CaptureWriter.reconcile(restoredIndex, StartupChunks(restoredIndex, scanned, explainedMissingIds))) {
-            throw IOException("Unable to reconcile recovered audio chunks")
+            return 1
         }
 
-        lastWriteAtMillis = chunks.peekLast()?.let { newest ->
-            safeAdd(newest.createdAtMillis, (newest.durationSeconds * 1000.0).toLong())
-        } ?: 0L
-        // Recovery has produced a complete in-memory timeline at this point. Mark it
-        // loaded before checkpointing so a checkpoint failure cannot make a later call
-        // reconstruct the same files into an already-populated deque.
-        loaded = true
-        writeIndexLocked()
+        private fun index(slot: Int) = if (slot == 0) indexA else indexB
+
+        override fun slot(slot: Int, supersede: Long) = readIndex(index(slot), supersede.takeIf { it > 0L })
+
+        override fun inventory(): ChunkRecovery {
+            val tombstones = readRetirementTombstonesLocked()
+            // Mutating startup retirement can consume a marker before reconciliation.
+            val explained = tombstones.keys.toMutableSet()
+            return StartupChunks(scanChunkFilesLocked(tombstones, explained), explained)
+        }
     }
 
     private fun retirementTombstoneFile(id: UInt): File = File(retiredDirectory, id.toString())
@@ -2327,24 +2330,23 @@ internal class PersistentAudioChunkStore internal constructor(
     /** The map and ordered prefix are private to this load. Even a late
      * preservation failure must not expose a partial live deque on retry. */
     private inner class StartupChunks(
-        private val projection: ByteArray?,
         private val scanned: MutableMap<UInt, ChunkRecord>,
         private val explained: Set<UInt>,
     ) : ChunkRecovery {
-        private var offset = 12
         private var ordered: ArrayList<ChunkRecord>? = null
         private var retiring: Iterator<UInt>? = null
 
-        override fun evidence(buffer: ByteArray, start: Int, length: Int) {
-            val index = checkNotNull(projection)
-            for (at in start until start + length step 21) {
-                val id = readIntLE(index, offset).toUInt()
-                offset += 20
+        override fun evidence(ids: IntArray, buffer: ByteArray, count: Int) {
+            repeat(count) { i ->
+                val at = i * 21
+                val id = ids[i].toUInt()
                 val r = scanned[id]
                 if (r == null) {
                     buffer[at] = if (id in explained) 1 else 0
-                    continue
+                    return@repeat
                 }
+                val candidates = ordered ?: ArrayList<ChunkRecord>(minOf(scanned.size, ids.size)).also { ordered = it }
+                candidates += r
                 buffer[at] = 2
                 writeIntLE(buffer, at + 1, r.id.toInt())
                 writeIntLE(buffer, at + 5, r.createdAtMillis.toInt())
@@ -2356,10 +2358,10 @@ internal class PersistentAudioChunkStore internal constructor(
 
         override fun partition(indexed: Boolean): IntArray {
             if (indexed) {
-                val index = checkNotNull(projection)
-                val live = ArrayList<ChunkRecord>(minOf(scanned.size, (index.size - 12) / 20))
-                for (at in 12 until index.size step 20) scanned.remove(readIntLE(index, at).toUInt())?.let(live::add)
-                ordered = live
+                val live = ordered ?: ArrayList<ChunkRecord>(0).also { ordered = it }
+                live.removeIf { scanned.remove(it.id) == null }
+            } else {
+                ordered = null
             }
             val ids = IntArray(scanned.size)
             var i = 0

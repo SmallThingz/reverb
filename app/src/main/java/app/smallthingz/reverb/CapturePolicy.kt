@@ -176,6 +176,10 @@ internal object CapturePolicy {
         LEGACY_PRESENT, LEGACY_ACTIVE, RESULTS_BLOCKED, DELETE_LEGACY,
     }
     external fun saveNoticePass(mode: Int, loaded: Boolean, effect: java.util.function.IntPredicate)
+    external fun quickTileHistory(count: Int, editing: Boolean, facts: Long): Int
+    external fun quickTileSlots(occupied: Int, previous: Int): Int
+    external fun quickTileComponents(occupied: Int, defaultState: Int, enabled: Int, disabled: Int,
+        effect: java.util.function.IntBinaryOperator)
     external fun quickTileRows(raw: String, history: Boolean): IntArray?
     external fun quickTileSeconds(amount: Int, unit: Int): Int
     // 0 invalid, 1 admitted, 2 shortened. Unknown final duration is -1.

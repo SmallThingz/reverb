@@ -15,6 +15,9 @@ import kotlinx.coroutines.launch
 
 internal const val QUICK_SAVE_TILE_COUNT = 8
 internal const val QUICK_TILE_ROW = 5 // slot, revision offset (0 = USED), state or buffer, amount, unit
+internal fun quickTileOccupancy(options: List<QuickSaveTileOption>): Int =
+    options.fold(0) { mask, option -> mask or (1 shl option.slot) }
+
 internal fun validQuickTileId(id: String) = id.length == 32 && id.all { it in '0'..'9' || it in 'a'..'f' }
 
 internal enum class QuickSaveUnit(val seconds: Int, val symbol: String, val labelRes: Int) {
@@ -240,8 +243,8 @@ internal object QuickSaveTileOptions {
     fun create(context: Context, buffer: ReverbService.BufferSlot,
              amount: Int, unit: QuickSaveUnit): QuickSaveTileOption = synchronized(lock) {
         val current = read(context)
-        val slot = (0 until QUICK_SAVE_TILE_COUNT).firstOrNull { id -> current.none { it.slot == id } }
-            ?: throw IOException(context.getString(R.string.tile_limit))
+        val slot = CapturePolicy.quickTileSlots(quickTileOccupancy(current), 0) and 0xff
+        if (slot == QUICK_SAVE_TILE_COUNT) throw IOException(context.getString(R.string.tile_limit))
         val next = QuickSaveTileOption(slot, UUID.randomUUID().toString().replace("-", ""), buffer, amount, unit)
         persist(context, current, current + next)
         next
@@ -273,13 +276,15 @@ internal object QuickSaveTileOptions {
     }
 
     private fun synchronizeComponents(context: Context, options: List<QuickSaveTileOption>) {
-        for (slot in 0 until QUICK_SAVE_TILE_COUNT) {
-            val component = ComponentName(context, quickSaveTileClass(slot))
-            val enabled = options.any { it.slot == slot }
-            val desired = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            val observed = context.packageManager.getComponentEnabledSetting(component)
-            if (observed != desired && !(observed == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && !enabled)) {
-                context.packageManager.setComponentEnabledSetting(component, desired, PackageManager.DONT_KILL_APP)
+        lateinit var component: ComponentName
+        CapturePolicy.quickTileComponents(quickTileOccupancy(options), PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.COMPONENT_ENABLED_STATE_DISABLED) { slot, state ->
+            if (state == -1) {
+                component = ComponentName(context, quickSaveTileClass(slot))
+                context.packageManager.getComponentEnabledSetting(component)
+            } else {
+                context.packageManager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
+                0
             }
         }
     }

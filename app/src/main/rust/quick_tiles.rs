@@ -139,3 +139,173 @@ pub unsafe extern "system" fn rows(env: Env, _: Object, raw: Object, history: u8
     }
     result
 }
+
+// Inputs carry exact equality observations, never a lossy fingerprint.
+// Matching history wins; continuity may retain only installation identity.
+const fn history_choice(editing: bool, facts: u8) -> i32 {
+    if facts & 1 != 0 {
+        0 // durable evidence
+    } else if !editing && facts & 2 != 0 {
+        1 // continuity, unknown state
+    } else if editing && facts & 4 != 0 {
+        2 // existing slot without durable proof; keep its prior identity
+    } else if editing && facts & 8 == 0 {
+        4 // never-used slot, provably not yet added
+    } else {
+        3 // legacy/reused or stale, never claim absence
+    }
+}
+
+fn history_plan(count: i32, editing: bool, facts: u64) -> i32 {
+    if !(0..=SLOTS as i32).contains(&count) {
+        return -1;
+    }
+    let mut result = 0;
+    for i in 0..count {
+        result |= history_choice(editing, ((facts >> (i * 4)) & 15) as u8) << (i * 3);
+    }
+    result
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_quickTileHistory"]
+extern "system" fn history(_: Env, _: Object, count: i32, editing: u8, facts: i64) -> i32 {
+    history_plan(count, editing != 0, facts as u64)
+}
+
+fn slots(occupied: u8, previous: u8) -> i32 {
+    // Removed slots may be reused, but replacement invalidates the old
+    // SystemUI observer. A definition edit alone retains its generation.
+    ((!occupied).trailing_zeros() as i32) | (i32::from(occupied ^ previous) << 8)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_quickTileSlots"]
+extern "system" fn slots_jni(_: Env, _: Object, occupied: i32, previous: i32) -> i32 {
+    slots(occupied as u8, previous as u8)
+}
+
+fn components(
+    occupied: u8, default: i32, enabled: i32, disabled: i32,
+    mut effect: impl FnMut(i32, i32) -> Option<i32>,
+) -> Option<()> {
+    for slot in 0..SLOTS as i32 {
+        let present = occupied & (1 << slot) != 0;
+        let desired = if present { enabled } else { disabled };
+        let observed = effect(slot, -1)?;
+        if observed != desired && (present || observed != default) {
+            effect(slot, desired)?;
+        }
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_quickTileComponents"]
+unsafe extern "system" fn components_jni(
+    env: Env, _: Object, occupied: i32, default: i32, enabled: i32, disabled: i32, owner: Object,
+) {
+    use crate::jni::Value;
+    if owner.is_null() {
+        return;
+    }
+    let j = &**env;
+    let class = (j.get_object_class)(env, owner);
+    if class.is_null() {
+        return;
+    }
+    let apply = (j.get_method_id)(env, class, c"applyAsInt".as_ptr(), c"(II)I".as_ptr());
+    (j.delete_local_ref)(env, class);
+    if !apply.is_null() {
+        let _ = components(occupied as u8, default, enabled, disabled, |slot, state| {
+            let result = (j.call_int_a)(env, owner, apply, [Value { int: slot }, Value { int: state }].as_ptr());
+            ((j.exception_check)(env) == 0).then_some(result)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_plan_preserves_lifetimes_and_never_infers_legacy_absence() {
+        for editing in [false, true] {
+            for offset in 0..16 {
+                let mut packed = 0u64;
+                let mut expected = [0i32; SLOTS];
+                for i in 0..SLOTS {
+                    let facts = (offset + i) & 15;
+                    let matched = facts & 1 != 0;
+                    let continuity = facts & 2 != 0;
+                    let prior = facts & 4 != 0;
+                    let used = facts & 8 != 0;
+                    expected[i] = match (editing, matched, continuity, prior, used) {
+                        (_, true, _, _, _) => 0,
+                        (false, false, true, _, _) => 1,
+                        (false, false, false, _, _) => 3,
+                        (true, false, _, true, _) => 2,
+                        (true, false, _, false, true) => 3,
+                        (true, false, _, false, false) => 4,
+                    };
+                    packed |= (facts as u64) << (4 * i);
+                }
+                for count in 0..=SLOTS {
+                    let plan = history_plan(count as i32, editing, packed);
+                    for i in 0..SLOTS {
+                        assert_eq!((plan >> (3 * i)) & 7, if i < count { expected[i] } else { 0 });
+                    }
+                }
+            }
+        }
+        assert_eq!(history_plan(-1, false, u64::MAX), -1);
+        assert_eq!(history_plan(9, true, u64::MAX), -1);
+    }
+
+    #[test]
+    fn only_removed_and_recreated_slots_advance_system_ui_generation() {
+        for old in u8::MIN..=u8::MAX {
+            for new in u8::MIN..=u8::MAX {
+                let plan = slots(new, old);
+                let free = (0..8).find(|i| new & (1 << i) == 0).unwrap_or(8);
+                assert_eq!(plan & 255, free);
+                for i in 0..8 {
+                    let membership_changed = (new & (1 << i) != 0) != (old & (1 << i) != 0);
+                    assert_eq!(plan & (1 << (8 + i)) != 0, membership_changed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pm_writes_only_required_states_and_stops_exactly_at_failure() {
+        let current = [0, 1, 2, 3, 4, 2, 1, 0];
+        let occupied = 0b_1010_1010;
+        let expected = [
+            (0,-1), (1,-1), (2,-1), (3,-1), (3,1), (4,-1), (4,2),
+            (5,-1), (5,1), (6,-1), (6,2), (7,-1), (7,1),
+        ];
+        for cut in 0..=expected.len() {
+            let mut seen = Vec::new();
+            let result = components(occupied, 0, 1, 2, |slot, state| {
+                seen.push((slot,state));
+                (seen.len() <= cut).then_some(current[slot as usize])
+            });
+            assert_eq!(result.is_some(), cut == expected.len());
+            assert_eq!(seen, expected[..expected.len().min(cut + 1)]);
+        }
+    }
+
+    #[test]
+    fn unchanged_version_one_legacy_tombstone_and_definitions_stay_valid() {
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let wire: Vec<_> = format!("1\n6|USED\n2|{a}|{b}|UNKNOWN").encode_utf16().collect();
+        let mut rows = [[0; WIDTH]; SLOTS];
+        assert_eq!(parse(&wire, true, &mut rows), Some(2));
+        assert_eq!(rows[0], [6, 0, 0, 0, 0]);
+        assert_eq!(rows[1][0], 2);
+        assert_eq!(rows[1][2], 2);
+        let definitions: Vec<_> = format!("1\n4|{a}|0|2|MINUTES\n0|{b}|1|12|SECONDS").encode_utf16().collect();
+        assert_eq!(parse(&definitions, false, &mut rows), Some(2));
+        assert_eq!(&rows[0][2..], &[1, 12, 0]);
+        assert_eq!(&rows[1][2..], &[0, 2, 1]);
+    }
+}

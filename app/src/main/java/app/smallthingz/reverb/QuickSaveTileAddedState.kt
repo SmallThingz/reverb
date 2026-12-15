@@ -60,33 +60,69 @@ internal fun encodeQuickSaveTileAddedStates(history: QuickSaveTileAddedHistory):
     }
 }.also { requireNotNull(CapturePolicy.quickTileRows(it, true)) }
 
+private enum class TileHistoryChoice { OBSERVED, CONTINUITY, PRIOR, NEW_UNKNOWN, NEW_ABSENT }
+private fun Boolean.evidence(bit: Int) = if (this) bit else 0
+
+// Feed exact equality facts only, never a fingerprint of the opaque identities.
+private fun projectQuickTileObservations(
+    options: List<QuickSaveTileOption>,
+    durable: Map<Int, QuickSaveTileAddedObservation>,
+    continuity: Map<Int, QuickSaveTileAddedObservation> = emptyMap(),
+    prior: Map<Int, QuickSaveTileOption>? = null,
+    usedSlots: Set<Int> = emptySet(),
+): Map<Int, QuickSaveTileAddedObservation> {
+    require(options.size <= QUICK_SAVE_TILE_COUNT)
+    val editing = prior != null
+    var facts = 0L
+    for (i in options.indices) {
+        val (slot, revision) = options[i]
+        val old = prior?.get(slot)
+        val expected = if (editing) old?.revision else revision
+        val flags = (expected != null && durable[slot]?.revision == expected).evidence(1) or
+            (continuity[slot]?.revision == revision).evidence(2) or (old != null).evidence(4) or
+            (slot in usedSlots).evidence(8)
+        facts = facts or (flags.toLong() shl (i * 4))
+    }
+    val plan = CapturePolicy.quickTileHistory(options.size, editing, facts)
+    return buildMap(options.size) {
+        for (i in options.indices) {
+            val (slot, revision) = options[i]
+            val choice = TileHistoryChoice.entries[(plan ushr (i * 3)) and 7]
+            val observation = when (choice) {
+                TileHistoryChoice.OBSERVED -> durable.getValue(slot).let { if (editing) it.copy(revision = revision) else it }
+                else -> {
+                    val lifetime = when (choice) {
+                        TileHistoryChoice.CONTINUITY -> continuity.getValue(slot).lifetimeId
+                        TileHistoryChoice.PRIOR -> checkNotNull(prior).getValue(slot).revision
+                        else -> revision
+                    }
+                    QuickSaveTileAddedObservation(revision, lifetime,
+                        if (choice == TileHistoryChoice.NEW_ABSENT) QuickSaveTileAddedState.NOT_ADDED else QuickSaveTileAddedState.UNKNOWN)
+                }
+            }
+            put(slot, observation)
+        }
+    }
+}
+
 /** Legacy definitions and mismatched metadata are unknown, never inferred absent. */
 internal fun reconcileQuickSaveTileAddedStates(
     options: List<QuickSaveTileOption>,
     observations: Map<Int, QuickSaveTileAddedObservation>,
     continuity: Map<Int, QuickSaveTileAddedObservation> = emptyMap(),
-): Map<Int, QuickSaveTileAddedObservation> = options.associate { option ->
-    option.slot to (observations[option.slot]?.takeIf { it.revision == option.revision }
-        // A matching durable definition revision proves this is still the same lifetime in
-        // this process. Reuse only its identity, never the pre-failure observed status.
-        ?: QuickSaveTileAddedObservation(option.revision,
-            continuity[option.slot]?.takeIf { it.revision == option.revision }?.lifetimeId ?: option.revision,
-            QuickSaveTileAddedState.UNKNOWN))
-}
+): Map<Int, QuickSaveTileAddedObservation> = projectQuickTileObservations(options, observations, continuity)
 
 internal fun quickSaveTileAddedStatesAfterEdit(
     previous: List<QuickSaveTileOption>,
     updated: List<QuickSaveTileOption>,
     history: QuickSaveTileAddedHistory,
 ): QuickSaveTileAddedHistory {
-    val current = reconcileQuickSaveTileAddedStates(previous, history.observations)
-    val usedSlots = history.usedSlots + previous.map { it.slot }
-    val observations = updated.associate { option ->
-        option.slot to (current[option.slot]?.copy(revision = option.revision)
-            ?: QuickSaveTileAddedObservation(option.revision, option.revision,
-                if (option.slot in usedSlots) QuickSaveTileAddedState.UNKNOWN else QuickSaveTileAddedState.NOT_ADDED))
-    }
-    return QuickSaveTileAddedHistory(observations, usedSlots + updated.map { it.slot })
+    val prior = previous.associateBy { it.slot }
+    val used = history.usedSlots + prior.keys
+    return QuickSaveTileAddedHistory(
+        projectQuickTileObservations(updated, history.observations, prior = prior, usedSlots = used),
+        used + updated.map { it.slot },
+    )
 }
 
 /** One TileService instance may observe edits, but must never rebind to a recycled slot. */
@@ -125,10 +161,11 @@ internal class QuickSaveTileObservationLifetimes {
 
     // All remaining operations run under the definition store's lock.
     fun definitionsCommitted(previous: List<QuickSaveTileOption>, updated: List<QuickSaveTileOption>) {
-        for (slot in 0 until QUICK_SAVE_TILE_COUNT) {
-            if (previous.any { it.slot == slot } != updated.any { it.slot == slot }) {
-                generations.incrementAndGet(slot)
-            }
+        var replaced = CapturePolicy.quickTileSlots(quickTileOccupancy(updated), quickTileOccupancy(previous)) ushr 8
+        while (replaced != 0) {
+            val slot = replaced.countTrailingZeroBits()
+            generations.incrementAndGet(slot)
+            replaced = replaced and (replaced - 1)
         }
     }
 

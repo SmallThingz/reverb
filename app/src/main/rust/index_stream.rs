@@ -275,3 +275,92 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_publishIndex
         Some(generation)
     })().unwrap_or(0)
 }
+
+#[repr(i32)]
+enum OpenStore {
+    Directories, PreservedState, PreservedUnavailable, ForcePreserved, ForceChunks, PreservedComplete,
+    RetryPreservation, DiscardTemp, RecoverPins, Loaded, Checkpoint,
+}
+
+unsafe fn open_store(env: Env, owner: Object) -> Option<()> {
+    use OpenStore::*;
+    let j = &**env;
+    if owner.is_null() { return None; }
+    let class = (j.get_object_class)(env, owner);
+    if class.is_null() { return None; }
+    let method = |name: &core::ffi::CStr, signature: &core::ffi::CStr| {
+        let m = (j.get_method_id)(env, class, name.as_ptr(), signature.as_ptr());
+        (!m.is_null()).then_some(m)
+    };
+    let phase = method(c"phase", c"(II)I")?;
+    let slot = method(c"slot", c"(IJ)[B")?;
+    let inventory = method(c"inventory", c"()Lapp/smallthingz/reverb/ChunkRecovery;")?;
+    let call = |step: OpenStore, slot| {
+        let n = (j.call_int_a)(env, owner, phase, [Value { int: step as i32 }, Value { int: slot }].as_ptr());
+        ((j.exception_check)(env) == 0).then_some(n)
+    };
+    let effect = |step| call(step, 0);
+    let read = |which, supersede| {
+        let args = [Value { int: which }, Value { long: supersede }];
+        let data = (j.call_object_method_a)(env, owner, slot, args.as_ptr());
+        ((j.exception_check)(env) == 0).then_some(data)
+    };
+
+    effect(Directories)?;
+    match effect(PreservedState)? {
+        0 => {
+            // A surviving preservation rename requires both namespace
+            // barriers before this open may retire any marker.
+            effect(ForcePreserved)?;
+            effect(ForceChunks)?;
+            effect(PreservedComplete)?;
+        }
+        1 => { effect(PreservedComplete)?; }
+        2 => { effect(PreservedUnavailable)?; return None; }
+        3 => {}
+        _ => return None,
+    }
+    effect(RetryPreservation)?;
+    // Only the explicitly unpublished staging entries may be discarded.
+    call(DiscardTemp, 0)?;
+    call(DiscardTemp, 1)?;
+    let a = read(0, -1)?;
+    let generation = if a.is_null() {
+        -1
+    } else {
+        if (j.get_array_length)(env, a) < HEADER as i32 { return None; }
+        let mut bytes = [0; 8];
+        (j.get_byte_region)(env, a, 0, 8, bytes.as_mut_ptr().cast());
+        if (j.exception_check)(env) != 0 { return None; }
+        i64::from_le_bytes(bytes)
+    };
+    // Older/tied B is still drained by the decoder; it cannot mask I/O errors.
+    let b = read(1, generation)?;
+    let selected = if b.is_null() { a } else {
+        if !a.is_null() { (j.delete_local_ref)(env, a); }
+        b
+    };
+
+    effect(RecoverPins)?;
+    if (j.push_local_frame)(env, 16) < 0 { return None; }
+    let settled = (|| {
+        let chunks = (j.call_object_method_a)(env, owner, inventory, ptr::null());
+        if (j.exception_check)(env) != 0 || chunks.is_null() { return None; }
+        timeline::reconcile(env, selected, chunks)
+    })();
+    // Drop the private map and potentially large orphan ID handoff before
+    // the next checkpoint borrows a new catalog block on this JNI frame.
+    (j.pop_local_frame)(env, ptr::null_mut());
+    settled?;
+    if !selected.is_null() { (j.delete_local_ref)(env, selected); }
+    // A failed checkpoint after this point must not reconstruct an already-
+    // published deque a second time. Loaded is independent of index commit.
+    effect(Loaded)?;
+    effect(Checkpoint)?;
+    Some(())
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_openStore(env: Env, _: Object, owner: Object) -> u8 {
+    u8::from(open_store(env, owner).is_some())
+}

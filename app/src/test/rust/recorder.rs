@@ -6,6 +6,8 @@ mod capture_policy;
 mod capture_writer;
 #[path = "../../main/rust/jni.rs"]
 mod jni;
+#[path = "../../main/rust/quick_tiles.rs"]
+mod quick_tiles;
 #[path = "../../main/rust/recorder.rs"]
 mod recorder;
 #[path = "../../main/rust/retention_scheduler.rs"]

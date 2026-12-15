@@ -87,9 +87,11 @@ class ChunkRecoveryPolicyTest {
         var gaps = -1
         private var row = 0
         private var position = 0
-        override fun evidence(buffer: ByteArray, start: Int, length: Int) {
-            for (at in start until start + length step 21) {
+        override fun evidence(ids: IntArray, buffer: ByteArray, count: Int) {
+            for (i in 0 until count) {
+                val at = i * 21
                 val index = row++
+                assertEquals(index - 262, ids[i])
                 buffer[at] = when (index) {
                     0, 127, 128, 259 -> 0
                     153 -> 1
