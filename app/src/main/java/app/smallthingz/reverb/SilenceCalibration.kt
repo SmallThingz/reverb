@@ -25,26 +25,66 @@ internal class SilenceCalibrationTimedOut : IOException()
 /** A modeled, already-localized sampling condition, not a caught platform exception. */
 internal class SilenceCalibrationUnavailable(message: String) : IOException(message)
 
-/** A review draft only. No preference writes or capture-intent changes belong to calibration. */
-internal fun silenceCalibrationResult(sample: SilenceSampleState): SilenceCalibrationResult {
-    require(sample.complete && !sample.cancelled && !sample.tooShort && sample.error == null && sample.progress == 1f)
-    require(sample.sampleRate in 7_000..192_000)
-    require(sample.peaks.size == SILENCE_GRAPH_BINS && sample.peaks.all { it.isFinite() })
-    // A loud interruption is not a useful quiet-room baseline. Do not turn speech or a handling
-    // bump into an aggressive cutoff; the user can retry without losing the current draft.
-    if (sample.peaks.any { it > -18f }) throw SilenceCalibrationTooLoud()
-    return SilenceCalibrationResult(
-        points = sampledSilenceCurve(sample.peaks, minOf(SILENCE_MAX_HZ, sample.sampleRate / 2)),
-        sampleRate = sample.sampleRate,
-        peaks = sample.peaks.toList(),
-    )
+private const val CALIBRATION = 0x53540100
+internal fun calibrationPlan(event: Int, facts: Int) = LibraryRouter.route(CALIBRATION or event, facts)
+
+private object CalibrationSamplePlan {
+    private val terminal = calibrationPlan(4, 0)
+    private val outcomes = calibrationPlan(5, 0)
+    fun isTerminal(status: Int) = terminal and (1 shl status) != 0
+    fun outcome(status: Int) = (outcomes ushr (status * 2)) and 3
 }
+
+private fun SilenceSampleState.status() = (if (complete) 1 else 0) or (if (cancelled) 2 else 0) or
+    (if (error != null) 4 else 0) or (if (tooShort) 8 else 0)
+private fun SilenceSampleState.isTerminal() = CalibrationSamplePlan.isTerminal(status())
+
+/** Own the validated primitive peaks until the live draft admits the one actual fit. */
+internal class CertifiedSilenceSample private constructor(
+    private val peaks: FloatArray,
+    private val sampleRate: Int,
+    private val maximumHz: Int,
+) {
+    fun fit(clearance: Float) = SilenceCalibrationResult(
+        points = fitSilenceCurve(peaks, maximumHz, clearance),
+        sampleRate = sampleRate,
+        peaks = peaks.toList(),
+    )
+
+    companion object {
+        fun certify(sample: SilenceSampleState): CertifiedSilenceSample {
+            require(sample.peaks.size == SILENCE_GRAPH_BINS)
+            val peaks = sample.peaks.toFloatArray()
+            val limits = LibraryRouter.calibrationSpectrum(peaks, sample.sampleRate,
+                sample.status() or (if (sample.progress == 1f) 16 else 0))
+            if (limits == -2) throw SilenceCalibrationTooLoud()
+            require(limits >= 0)
+            return CertifiedSilenceSample(peaks, sample.sampleRate, limits)
+        }
+    }
+}
+
+/** A review draft only. No preference writes or capture-intent changes belong to calibration. */
+internal fun silenceCalibrationResult(sample: SilenceSampleState): SilenceCalibrationResult =
+    CertifiedSilenceSample.certify(sample).fit(SILENCE_DEFAULT_CLEARANCE_DB)
 
 internal suspend fun calibrateSilence(
     createSampler: () -> SilenceSampler,
     onProgress: (SilenceSampleState) -> Unit,
     samplingTimeoutMillis: Long? = null,
-): SilenceCalibrationResult {
+): SilenceCalibrationResult = withSilenceSample(createSampler, onProgress, samplingTimeoutMillis, ::silenceCalibrationResult)
+
+internal suspend fun measureCalibration(
+    createSampler: () -> SilenceSampler,
+    onProgress: (SilenceSampleState) -> Unit,
+): CertifiedSilenceSample = withSilenceSample(createSampler, onProgress, null, CertifiedSilenceSample.Companion::certify)
+
+private suspend fun <T> withSilenceSample(
+    createSampler: () -> SilenceSampler,
+    onProgress: (SilenceSampleState) -> Unit,
+    samplingTimeoutMillis: Long?,
+    finish: (SilenceSampleState) -> T,
+): T {
     require(samplingTimeoutMillis == null || samplingTimeoutMillis > 0L)
     val sampler = createSampler()
     var primaryFailure: Throwable? = null
@@ -64,14 +104,14 @@ internal suspend fun calibrateSilence(
         }
         fun timeoutOrTerminal(): SilenceSampleState {
             val terminal = request.state.value
-            if (terminal.complete || terminal.cancelled || terminal.error != null) return terminal
+            if (terminal.isTerminal()) return terminal
             if (request.captureTimingUnavailable()) throw SilenceCalibrationUnavailable(SILENCE_SAMPLE_TIMING_UNAVAILABLE_MESSAGE)
             throw SilenceCalibrationTimedOut()
         }
         var result: SilenceSampleState
         while (true) {
             val snapshot = request.state.value
-            if (snapshot.complete || snapshot.cancelled || snapshot.error != null) {
+            if (snapshot.isTerminal()) {
                 onProgress(snapshot)
                 result = snapshot
                 break
@@ -87,7 +127,7 @@ internal suspend fun calibrateSilence(
             val event = withTimeoutOrNull(remaining) {
                 combine(request.state.onEach(onProgress), request.deadlineNanos) { sample, deadline -> sample to deadline }
                     .first { (sample, deadline) ->
-                        sample.complete || sample.cancelled || sample.error != null || deadline != observedDeadline
+                        sample.isTerminal() || deadline != observedDeadline
                     }
             }
             if (event == null) {
@@ -95,15 +135,17 @@ internal suspend fun calibrateSilence(
                 result = timeoutOrTerminal()
                 break
             }
-            if (event.first.complete || event.first.cancelled || event.first.error != null) {
+            if (event.first.isTerminal()) {
                 result = event.first
                 break
             }
         }
-        if (result.cancelled) throw CancellationException("Calibration cancelled")
-        if (result.tooShort) throw SilenceCalibrationTooShort()
-        result.error?.let { throw (result.errorCause ?: SilenceCalibrationUnavailable(it)) }
-        return silenceCalibrationResult(result)
+        return when (CalibrationSamplePlan.outcome(result.status())) {
+            1 -> throw CancellationException("Calibration cancelled")
+            2 -> throw SilenceCalibrationTooShort()
+            3 -> throw (result.errorCause ?: SilenceCalibrationUnavailable(checkNotNull(result.error)))
+            else -> finish(result)
+        }
     } catch (failure: Throwable) {
         primaryFailure = failure
         throw failure

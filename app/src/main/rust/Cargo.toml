@@ -42,6 +42,10 @@ path = "../../test/rust/silence.rs"
 name = "wav"
 path = "../../test/rust/wav.rs"
 
+[[test]]
+name = "playback_service"
+path = "../../test/rust/playback_service.rs"
+
 [profile.release]
 opt-level = "s"
 codegen-units = 1

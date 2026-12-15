@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod calibration;
 pub mod curve;
 pub mod focus;
 pub mod gesture;
@@ -13,6 +14,7 @@ pub mod library_rows;
 pub mod layout;
 pub mod onboarding;
 pub mod quick_tiles;
+pub mod recording_rename;
 mod range;
 pub mod retention;
 pub mod seek;

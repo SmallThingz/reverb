@@ -3,7 +3,6 @@ package app.smallthingz.reverb
 import android.content.Context
 import android.view.View
 import smallthingz.ui.runtime.getValue
-import smallthingz.ui.runtime.mutableLongStateOf
 import smallthingz.ui.runtime.mutableStateOf
 import smallthingz.ui.runtime.setValue
 import androidx.lifecycle.Lifecycle
@@ -24,24 +23,18 @@ internal class SettingsSilenceCalibration(
     private val onCalibrated: (SilenceGateConfig, SilenceCalibrationHistogram) -> Unit,
     private val onChanged: () -> Unit = {},
 ) {
-    var running by mutableStateOf(false)
-        private set
-    var holding by mutableStateOf(false)
-        private set
-    var elapsedMillis by mutableLongStateOf(0L)
-        private set
+    private var phase = 0
+    val running get() = phase and 1 != 0
+    val holding get() = phase and 2 != 0
     var progress by mutableStateOf<Float?>(null)
-        private set
-    var measured by mutableStateOf<SilenceCalibrationResult?>(null)
         private set
     var error by mutableStateOf<String?>(null)
         private set
     private var generation = 0L
     private var job: Job? = null
     private var activeRequest: SilenceSampleRequest? = null
-    private var disposed = false
 
-    private fun acceptsInput(): Boolean = !disposed && scope.isActive &&
+    private fun acceptsInput(): Boolean = phase and 4 == 0 && scope.isActive &&
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         view.isAttachedToWindow && view.hasWindowFocus()
 
@@ -50,20 +43,19 @@ internal class SettingsSilenceCalibration(
     fun beginTimed(config: SilenceGateConfig, input: SilenceCalibrationInput) = begin(config, input, held = false)
 
     private fun begin(config: SilenceGateConfig, input: SilenceCalibrationInput, held: Boolean) {
-        if (!acceptsInput() || !config.enabled || running) return
+        val plan = calibrationPlan(0, phase or (if (acceptsInput()) 8 else 0) or
+            (if (config.enabled) 16 else 0) or (if (held) 32 else 0))
+        if (plan and 8 == 0) return
         val owner = readOwner(config, input) ?: return
         val request = ++generation
-        running = true
-        holding = held
-        elapsedMillis = 0L
+        phase = (phase and 4) or (plan and 3)
         progress = null
         error = null
-        measured = null
         fun isCurrent(): Boolean = request == generation && acceptsInput() &&
             readOwner(config, input) == owner
         val startedJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val result = calibrateSilence(
+                val result = measureCalibration(
                     createSampler = {
                         if (!isCurrent()) throw CancellationException()
                         SilenceSampleOwner(context, expectedInput = input,
@@ -71,7 +63,6 @@ internal class SettingsSilenceCalibration(
                     },
                     onProgress = {
                         if (!isCurrent()) throw CancellationException()
-                        elapsedMillis = it.elapsedMillis
                         progress = if (holding) null else it.progress
                         onChanged()
                     },
@@ -79,11 +70,9 @@ internal class SettingsSilenceCalibration(
                 // Both this live admission read and the draft callback execute on Main without
                 // suspension. Undo, input changes and Back revoke ownership before recomposition.
                 if (isCurrent()) {
-                    val fitted = result.copy(points = sampledSilenceCurve(result.peaks,
-                        minOf(SILENCE_MAX_HZ, result.sampleRate / 2), config.clearanceDb))
-                    measured = fitted
+                    val fitted = result.fit(config.clearanceDb)
                     onCalibrated(config.copy(points = fitted.points),
-                        SilenceCalibrationHistogram(input, result.sampleRate, result.peaks.toList()))
+                        SilenceCalibrationHistogram(input, fitted.sampleRate, fitted.peaks))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -99,8 +88,7 @@ internal class SettingsSilenceCalibration(
                 if (request == generation) {
                     job = null
                     activeRequest = null
-                    running = false
-                    holding = false
+                    phase = calibrationPlan(2, phase)
                     progress = null
                     onChanged()
                 }
@@ -111,20 +99,19 @@ internal class SettingsSilenceCalibration(
         onChanged()
     }
 
-    /** A short press keeps its already-started sample and converts it to the ordinary timed run. */
-    fun completeTap() {
-        if (!holding || !running || !acceptsInput()) return
-        holding = false
-        activeRequest?.useTimedSample()
-        progress = activeRequest?.state?.value?.progress
-        onChanged()
-    }
+    /** A short press keeps its sample; release ends the same held request. */
+    fun completeTap() = release(timed = true)
+    fun finishHeld() = release(timed = false)
 
-    /** A held sample ends at release; the audio owner removes both handling edges. */
-    fun finishHeld() {
-        if (!holding || !running || !acceptsInput()) return
-        holding = false
-        activeRequest?.finishHold()
+    private fun release(timed: Boolean) {
+        if (phase and 3 != 3) return
+        val plan = calibrationPlan(1, phase or (if (acceptsInput()) 8 else 0))
+        if (plan and 8 == 0) return
+        phase = plan and 7
+        if (timed) {
+            activeRequest?.useTimedSample()
+            progress = activeRequest?.state?.value?.progress
+        } else activeRequest?.finishHold()
         onChanged()
     }
 
@@ -134,19 +121,14 @@ internal class SettingsSilenceCalibration(
         job?.cancel()
         job = null
         activeRequest = null
-        running = false
-        holding = false
-        elapsedMillis = 0L
+        phase = calibrationPlan(2, phase)
         progress = null
-        if (clearMeasurement) {
-            measured = null
-            error = null
-        }
+        if (clearMeasurement) error = null
         onChanged()
     }
 
     fun close() {
-        disposed = true
+        phase = calibrationPlan(3, phase)
         cancel(clearMeasurement = true)
     }
 }

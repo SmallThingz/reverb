@@ -13,6 +13,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
+private const val RENAME = 0x4c520100
+internal fun renamePlan(event: Int, facts: Int) = LibraryRouter.route(RENAME or event, facts)
+
 internal data class NativeRecordingRenameState(val name:String,val error:String?,val isRenaming:Boolean)
 internal data class NativeRecordingRenameCallbacks(
     val onDismiss:()->Unit,
@@ -43,10 +46,13 @@ internal class NativeRecordingRenameOwner(
     private var active=initialActive
     private var callbacks=initialCallbacks
     private val activeReceiver=AtomicReference<RenameResultReceiver?>(null)
-    private var closed=false
+    private var phase = 0
+    private val closed get() = phase and 2 != 0
     private var posted=false
     private val delivery=Runnable{posted=false;if(!closed)publish(state)}
-    var state=NativeRecordingRenameState(baseName(initialRecording.displayName),null,false)
+    var state = NativeRecordingRenameState(initialRecording.displayName.let {
+        it.substring(0, LibraryRouter.renameName(it, seed = true).toInt())
+    }, null, false)
         private set
 
     fun bind(recording:RecordingEntity,active:Boolean,callbacks:NativeRecordingRenameCallbacks) {
@@ -56,24 +62,37 @@ internal class NativeRecordingRenameOwner(
         this.recording=recording;this.active=active;this.callbacks=callbacks
         changed()
     }
-    private fun inputAllowed() = !closed && active &&
-        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && acceptsInput()
+    private fun inputAllowed(): Boolean {
+        val ready = !closed && active &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && acceptsInput()
+        return renamePlan(0, phase or (if (ready) 4 else 0)) and 8 != 0
+    }
+
     fun editName(value:String) {
-        if(!inputAllowed() || state.isRenaming)return
+        if (!inputAllowed()) return
         state=state.copy(name=value,error=null)
         changed()
     }
-    fun requestDismiss() {if(!closed&&!state.isRenaming)callbacks.onDismiss()}
+    fun requestDismiss() {
+        if (renamePlan(4, phase) and 8 != 0) callbacks.onDismiss()
+    }
+
     fun submit() {
-        if(!inputAllowed()||state.isRenaming)return
-        val trimmed=state.name.trim()
-        if(trimmed.isBlank()) {
-            state=state.copy(error=resources.getString(R.string.rename_recording_invalid));changed();return
+        if (!inputAllowed()) return
+        val name = state.name
+        val span = LibraryRouter.renameName(name, seed = false)
+        if (span < 0L) {
+            state = state.copy(error = resources.getString(if (span == -2L)
+                R.string.rename_recording_illegal_chars else R.string.rename_recording_invalid))
+            changed()
+            return
         }
-        if(hasIllegalRecordingNameCharacters(trimmed)) {
-            state=state.copy(error=resources.getString(R.string.rename_recording_illegal_chars));changed();return
-        }
-        state=state.copy(isRenaming=true);changed()
+        val trimmed = name.substring((span ushr 32).toInt(), span.toInt())
+        val acceptedPlan = renamePlan(1, phase)
+        if (acceptedPlan and 8 == 0) return
+        phase = acceptedPlan and 3
+        state = state.copy(isRenaming = true)
+        changed()
         // Source callbacks/recording are captured by this invocation. Only active visibility is live.
         val target=recording
         val acceptedCallbacks=callbacks
@@ -81,17 +100,17 @@ internal class NativeRecordingRenameOwner(
         val renameContext=appContext
         val receiverSlot=activeReceiver
         val accepted=RenameResultReceiver(
-            onRenamed={renamed->state=state.copy(isRenaming=false);changed();acceptedCallbacks.onRenamed(renamed)},
-            onRejected={state=state.copy(isRenaming=false,error=resources.getString(R.string.rename_recording_rejected));changed()},
+            onRenamed={renamed-> finishUi(); changed(); acceptedCallbacks.onRenamed(renamed)},
+            onRejected={finishUi(resources.getString(R.string.rename_recording_rejected)); changed()},
             onUncertain={failure->
-                state=state.copy(isRenaming=false)
+                finishUi()
                 routeRecordingRenameFailure(failure,
                     onDefinite={state=state.copy(error=actionableErrorMessage(renameContext,
                         resources.getString(R.string.rename_recording_failed),it))},
                     onReconcile=acceptedCallbacks.onStateUncertain)
                 changed()
             },
-            onHiddenTerminal={state=state.copy(isRenaming=false);changed();acceptedCallbacks.onDismiss()},
+            onHiddenTerminal={finishUi(); changed(); acceptedCallbacks.onDismiss()},
             isUiVisible={active&&lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)},
             onDetachedSuccess={renamed->AppFeedbackCenter.post(
                 "${renameContext.getString(R.string.rename_recording)}: ${renamed.displayName}",FeedbackTone.SUCCESS)},
@@ -120,17 +139,18 @@ internal class NativeRecordingRenameOwner(
             )
         }
     }
+    private fun finishUi(error: String? = state.error) {
+        phase = renamePlan(2, phase)
+        state = state.copy(isRenaming = false, error = error)
+    }
+
     private fun changed(){if(!closed&&!posted){posted=true;main.post(delivery)}}
     override fun close() {
         if(closed)return
-        closed=true
+        phase = renamePlan(3, phase)
         activeReceiver.getAndSet(null)?.detachUi()
         // Already entered NonCancellable work retains its captured target and terminal feedback.
         scope.cancel()
         main.removeCallbacks(delivery);posted=false
-    }
-    private fun baseName(displayName:String):String {
-        val base=displayName.substringBeforeLast('.',displayName)
-        return if(base.isEmpty())displayName else base
     }
 }

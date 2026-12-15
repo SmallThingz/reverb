@@ -18,6 +18,18 @@ internal object PlaybackWire {
     external fun scrub(duration: Int, matches: Boolean, owner: Boolean, pending: Boolean,
         prepared: Boolean, playing: Boolean, wants: Boolean): Int
     external fun route(state: Int, event: Int, matches: Boolean): Int
+    enum class ServiceEvent { DELIVERY, START, FINISH, DESTROY }
+    enum class ServiceEffect {
+        TAKE_START, START_REQUEST, HAS_TICKET, SUPERSEDED, STOP_DELIVERY, MATCH_CONTROL, CONTROL,
+        PAUSE_CONTROL, STOP_CONTROL, FOREGROUND, RESUME_INTENT, QUEUE_CURRENT, ACTIVE, PENDING_START,
+        CLEAR_RETAINED_PAUSE, REMOVE_IDLE, MATCH_RECORDING, QUEUE_POSITION, CLOSE_SESSION,
+        SELECT, OPEN_SESSION, PUBLISH, PROVIDER, DEADLINE, OPEN_SOURCE,
+        REVOKE_SCRUB, CANCEL_QUIET, RETIRE, CANCEL_OPEN, REMOVE_PROGRESS, DETACH_MEDIA,
+        RELEASE_PLAYER, CLOSE_SOURCE, ABANDON_FOCUS, RETAIN, SET_RETAINED_PAUSE, FINISHED,
+        DESTROYED, PUBLISH_TERMINAL, STOP_FOREGROUND, CANCEL_NOTICE, STOP_SERVICE,
+        RETAINED_PAUSE, MARK_DESTROYED, DETACH_SERVICE, CANCEL_SCOPE, UNREGISTER_NOISY, PAUSE_CURRENT,
+    }
+    external fun service(event: Int, option: Boolean, effects: java.util.function.IntUnaryOperator)
 }
 
 internal object PlaybackEffect {

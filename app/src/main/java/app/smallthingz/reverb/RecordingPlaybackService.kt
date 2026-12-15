@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.PlaybackWire.ServiceEvent as Event
+import app.smallthingz.reverb.PlaybackWire.ServiceEffect as Effect
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -143,28 +145,7 @@ class RecordingPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (destroyed) return START_NOT_STICKY
-        guarded {
-            val request = RecordingPlayback.takeStart(intent?.getLongExtra(EXTRA_REQUEST, -1L) ?: -1L)
-            if (request != null) {
-                // Android 15+ requires foreground ownership before the delayed prepared callback asks for focus.
-                start(request.recording, request.positionMillis, promote = true)
-            } else if (intent?.hasExtra(EXTRA_REQUEST) == true) {
-                // A newer foreground start can supersede this token before Android delivers it.
-                // Honor the foreground-start deadline even if a paused owner already exists.
-                when (ownership.superseded(RecordingPlayback.hasPendingStart())) {
-                    PlaybackEffect.STOP -> stopSelfResult(startId)
-                    PlaybackEffect.START -> ensureForeground()
-                    PlaybackEffect.PAUSE -> { ensureForeground(); pauseCurrent() }
-                }
-            } else if (intent?.getStringExtra(EXTRA_INSTANCE) == instanceToken &&
-                ownership.current(intent.getLongExtra(EXTRA_GENERATION, -1L))) {
-                when (intent.action) {
-                    ACTION_PAUSE -> pauseFromControls()
-                    ACTION_STOP -> stopFromControls()
-                    ACTION_PLAY -> { ensureForeground(); ownership.resume(); queueExternalTransport() }
-                }
-            } else if (!ownership.active && !RecordingPlayback.hasPendingStart()) stopSelfResult(startId)
-        }
+        guarded { PlaybackFrame(intent = intent, startId = startId).run(Event.DELIVERY) }
         return START_NOT_STICKY
     }
 
@@ -179,26 +160,10 @@ class RecordingPlaybackService : Service() {
     }
 
     private fun start(next: RecordingEntity, requestedPosition: Int?, promote: Boolean = false) {
-        retainedPause = false
-        main.removeCallbacks(idleRelease)
-        if (recording?.let { samePlaybackRecording(it, next) } == true && ownership.active) {
-            if (promote) ensureForeground()
-            ownership.resume()
-            queueExternalTransport(requestedPosition?.toLong() ?: Long.MAX_VALUE)
-            return
-        }
-        releaseTransport()
-        closeSession()
-        recording = next
-        ownership.select(requestedPosition ?: 0, next.durationMillis)
-        val token = ownership.replace()
-        openSession(token)
-        clockIdentity = "$instanceToken:$token"
-        ownership.discontinuity()
-        // Establish the exact token before rendering controls, still before opening any source.
-        if (promote) ensureForeground()
-        publish()
-        if (next.storageType != RecordingStorageType.FILE) armProviderOpenDeadline(token)
+        PlaybackFrame(next = next, requestedPosition = requestedPosition, option = promote).run(Event.START)
+    }
+
+    private fun openSelectedTransport(next: RecordingEntity, token: Long) {
         opening = scope.launch {
             try {
                 openPlaybackSource(next, token)
@@ -600,44 +565,142 @@ class RecordingPlaybackService : Service() {
         }
     }
 
-    private fun releaseTransport() {
-        RecordingPlayback.retireServiceScrub(this)
-        scrubAdmission = null
-        quietStart?.cancel()
-        quietStart = null
-        ownership.cancelStarts()
-        main.removeCallbacks(idleRelease)
-        ownership.retire()
-        clearProviderOpenDeadline()
-        opening?.cancel()
-        opening = null
-        main.removeCallbacks(progress)
-        val ownedPlayer = player
-        player = null
-        val ownedSource = source
-        source = null
-        ownership.detached()
-        cleanup { ownedPlayer?.release() }
-        cleanup { ownedSource?.close() }
-        abandonFocus()
-    }
-    private fun finishPlayback(retainPosition: Boolean = false) {
-        val retained = if (retainPosition) RecordingPlaybackState(recording, false, false,
-            position, duration, ownership.generation) else null
-        retainedPause = retainPosition
-        releaseTransport()
-        recording = null
-        ownership.finished()
-        if (!destroyed) cleanup {
-            publish()
-            if (retained != null) RecordingPlayback.publish(this, retained)
+    private fun finishPlayback(retainPosition: Boolean = false): Unit = PlaybackFrame(option = retainPosition).run(Event.FINISH)
+
+    /** The service owns the Android objects, each invocation owns its exact detached or selected inputs. */
+    private inner class PlaybackFrame(
+        private val intent: Intent? = null,
+        private val startId: Int = 0,
+        private val next: RecordingEntity? = null,
+        private val requestedPosition: Int? = null,
+        private val option: Boolean = false,
+    ) : java.util.function.IntUnaryOperator {
+        private var request: RecordingPlayback.Start? = null
+        private var token = 0L
+        private var retiredPlayer: MediaPlayer? = null
+        private var retiredSource: InlinePlayerMediaSource? = null
+        private var retained: RecordingPlaybackState? = null
+
+        fun run(event: Event) = PlaybackWire.service(event.ordinal, option, this)
+
+        override fun applyAsInt(op: Int): Int {
+            fun Boolean.bit() = if (this) 1 else 0
+            when (Effect.entries[op]) {
+                Effect.TAKE_START -> {
+                    request = RecordingPlayback.takeStart(intent?.getLongExtra(EXTRA_REQUEST, -1L) ?: -1L)
+                    return (request != null).bit()
+                }
+                Effect.START_REQUEST -> checkNotNull(request).let { start(it.recording, it.positionMillis, promote = true) }
+                Effect.HAS_TICKET -> return (intent?.hasExtra(EXTRA_REQUEST) == true).bit()
+                Effect.SUPERSEDED -> return ownership.superseded(RecordingPlayback.hasPendingStart()).toInt()
+                Effect.STOP_DELIVERY -> stopSelfResult(startId)
+                Effect.MATCH_CONTROL -> return (intent?.getStringExtra(EXTRA_INSTANCE) == instanceToken &&
+                    ownership.current(intent.getLongExtra(EXTRA_GENERATION, -1L))).bit()
+                Effect.CONTROL -> return when (checkNotNull(intent).action) {
+                    ACTION_PAUSE -> 1
+                    ACTION_STOP -> 2
+                    ACTION_PLAY -> 3
+                    else -> 0
+                }
+                Effect.PAUSE_CONTROL -> pauseFromControls()
+                Effect.PAUSE_CURRENT -> pauseCurrent()
+                Effect.STOP_CONTROL -> stopFromControls()
+                Effect.FOREGROUND -> ensureForeground()
+                Effect.RESUME_INTENT -> ownership.resume()
+                Effect.QUEUE_CURRENT -> queueExternalTransport()
+                Effect.ACTIVE -> return ownership.active.bit()
+                Effect.PENDING_START -> return RecordingPlayback.hasPendingStart().bit()
+
+                Effect.CLEAR_RETAINED_PAUSE -> retainedPause = false
+                Effect.REMOVE_IDLE -> main.removeCallbacks(idleRelease)
+                Effect.MATCH_RECORDING -> return (recording?.let { samePlaybackRecording(it, checkNotNull(next)) } == true &&
+                    ownership.active).bit()
+                Effect.QUEUE_POSITION -> queueExternalTransport(requestedPosition?.toLong() ?: Long.MAX_VALUE)
+                Effect.CLOSE_SESSION -> closeSession()
+                Effect.SELECT -> {
+                    val selected = checkNotNull(next)
+                    recording = selected
+                    ownership.select(requestedPosition ?: 0, selected.durationMillis)
+                    token = ownership.replace()
+                }
+                Effect.OPEN_SESSION -> {
+                    openSession(token)
+                    clockIdentity = "$instanceToken:$token"
+                    ownership.discontinuity()
+                }
+                Effect.PUBLISH -> publish()
+                Effect.PROVIDER -> return (checkNotNull(next).storageType != RecordingStorageType.FILE).bit()
+                Effect.DEADLINE -> armProviderOpenDeadline(token)
+                Effect.OPEN_SOURCE -> openSelectedTransport(checkNotNull(next), token)
+
+                Effect.REVOKE_SCRUB -> {
+                    RecordingPlayback.retireServiceScrub(this@RecordingPlaybackService)
+                    scrubAdmission = null
+                }
+                Effect.CANCEL_QUIET -> {
+                    quietStart?.cancel()
+                    quietStart = null
+                    ownership.cancelStarts()
+                }
+                Effect.RETIRE -> ownership.retire()
+                Effect.CANCEL_OPEN -> {
+                    clearProviderOpenDeadline()
+                    opening?.cancel()
+                    opening = null
+                }
+                Effect.REMOVE_PROGRESS -> main.removeCallbacks(progress)
+                Effect.DETACH_MEDIA -> {
+                    retiredPlayer = player
+                    player = null
+                    retiredSource = source
+                    source = null
+                    ownership.detached()
+                }
+                Effect.RELEASE_PLAYER -> {
+                    val owned = retiredPlayer
+                    retiredPlayer = null
+                    cleanup { owned?.release() }
+                }
+                Effect.CLOSE_SOURCE -> {
+                    val owned = retiredSource
+                    retiredSource = null
+                    cleanup { owned?.close() }
+                }
+                Effect.ABANDON_FOCUS -> abandonFocus()
+
+                Effect.RETAIN -> retained = RecordingPlaybackState(recording, false, false,
+                    position, duration, ownership.generation)
+                Effect.SET_RETAINED_PAUSE -> retainedPause = option
+                Effect.FINISHED -> {
+                    recording = null
+                    ownership.finished()
+                }
+                Effect.DESTROYED -> return destroyed.bit()
+                Effect.PUBLISH_TERMINAL -> cleanup {
+                    publish()
+                    retained?.let { RecordingPlayback.publish(this@RecordingPlaybackService, it) }
+                }
+                Effect.STOP_FOREGROUND -> {
+                    cleanup { ServiceCompat.stopForeground(this@RecordingPlaybackService, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                    foreground = false
+                }
+                Effect.CANCEL_NOTICE -> cleanup {
+                    getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+                }
+                Effect.STOP_SERVICE -> stopSelf()
+                Effect.RETAINED_PAUSE -> return retainedPause.bit()
+                Effect.MARK_DESTROYED -> destroyed = true
+                Effect.DETACH_SERVICE -> RecordingPlayback.detach(this@RecordingPlaybackService)
+                Effect.CANCEL_SCOPE -> scope.cancel()
+                Effect.UNREGISTER_NOISY -> if (noisyRegistered) {
+                    noisyRegistered = false
+                    cleanup { unregisterReceiver(noisy) }
+                }
+            }
+            return 0
         }
-        closeSession()
-        cleanup { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-        foreground = false
-        cleanup { getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID) }
-        if (!RecordingPlayback.hasPendingStart()) stopSelf()
     }
+
     private fun fail(error: Throwable) {
         finishPlayback()
         reportPlaybackFailure(applicationContext, error)
@@ -655,11 +718,7 @@ class RecordingPlaybackService : Service() {
     }
     override fun onDestroy() {
         if (destroyed) return
-        if (retainedPause) releaseTransport() else finishPlayback()
-        destroyed = true
-        RecordingPlayback.detach(this)
-        scope.cancel()
-        if (noisyRegistered) { noisyRegistered = false; cleanup { unregisterReceiver(noisy) } }
+        PlaybackFrame().run(Event.DESTROY)
         super.onDestroy()
     }
 

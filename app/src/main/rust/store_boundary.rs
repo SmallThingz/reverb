@@ -843,3 +843,123 @@ unsafe extern "system" fn reopen_active_jni(
     let Some(io) = Effects::new(env, owner) else { return -1 };
     reopen_active(actual, aligned, durable, checksum, |stage, arg| io.send(stage as i64, arg)).unwrap_or(-1)
 }
+
+#[repr(i64)]
+enum CreateChunk {
+    Pin, Live, LiveCollision, Source, DiskCollision, UnknownSource, Marker, PendingMarker,
+    UnknownMarker, DeleteMarker, MarkerFailure, ForceChunks, Timestamp, Predecessor,
+    Prepare, Reserve, Open, HeaderPin, Header, Next, Publish,
+}
+
+fn create_chunk(
+    id: u32, predecessor: i64,
+    call: impl Fn(CreateChunk, i64) -> Option<i64>,
+    encode: impl Fn(i64, bool, i64) -> Option<()>,
+) -> Option<()> {
+    use CreateChunk::*;
+    let effect = |step| call(step, 0);
+    let fail = |step| { effect(step)?; None };
+    effect(Pin)?;
+    if effect(Live)? != 0 { return fail(LiveCollision); }
+    match effect(Source)? {
+        0 => return fail(DiskCollision),
+        1 => {}
+        _ => return fail(UnknownSource),
+    }
+    let remove = match effect(Marker)? {
+        0 => {
+            // Persist known numeric absence before retiring its old marker.
+            effect(ForceChunks)?;
+            true
+        }
+        1 => effect(PendingMarker)? != 0,
+        _ => return fail(UnknownMarker),
+    };
+    if remove && effect(DeleteMarker)? == 0 {
+        return fail(MarkerFailure);
+    }
+
+    let timestamp = effect(Timestamp)?;
+    let continues = u32::try_from(predecessor).is_ok_and(|p| p.wrapping_add(1) == id)
+        && call(Predecessor, predecessor)? != 0;
+    let geometry = call(Prepare, i64::from(continues))?;
+    effect(Reserve)?;
+    effect(Open)?;
+    effect(HeaderPin)?;
+    encode(timestamp, continues, geometry)?;
+    effect(Header)?;
+    effect(ForceChunks)?;
+    let next = effect(Next)? as u32;
+    call(Publish, i64::from(next.wrapping_add(1)))?;
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_createChunk"]
+unsafe extern "system" fn create_chunk_jni(
+    env: Env, _: Object, bytes: Object, id: i32, predecessor: i64, owner: Object,
+) -> u8 {
+    use crate::capture_writer::encode_chunk_header;
+    let Some(io) = Effects::new(env, owner) else { return 0 };
+    u8::from(create_chunk(id as u32, predecessor, |step, arg| io.send(step as i64, arg), |timestamp, continues, geometry| {
+        let rate = (geometry >> 32) as i32;
+        let channels = (geometry as i32) & 0xffff;
+        let format = ((geometry as i32) >> 16) & 0xffff;
+        let slot = encode_chunk_slot(1, 1, 0, 0, 0);
+        let header = encode_chunk_header(id, timestamp, rate, channels, format, continues, &slot);
+        write_chunk_bytes(env, bytes, &header).then_some(())
+    }).is_some())
+}
+
+#[repr(i64)]
+enum SealChunk {
+    Guard, Prepare, SlotPin, SlotWrite, EncodeFailed, Close, Clear, DropEmpty, Poison, Continue,
+}
+
+fn seal_chunk(
+    payload: i64, continuing: bool,
+    call: impl Fn(SealChunk, i64) -> Option<i64>,
+    encode: impl Fn(i32) -> Option<i32>,
+) -> Option<()> {
+    use SealChunk::*;
+    let effect = |step| call(step, 0);
+    effect(Guard)?;
+    if payload <= 0 {
+        effect(Close)?;
+        effect(DropEmpty)?;
+        return Some(());
+    }
+    let checksum = effect(Prepare)? as i32;
+    let ok = if effect(SlotPin)? == 0 {
+        false
+    } else {
+        let slot = encode(checksum)?;
+        if slot < 0 {
+            effect(EncodeFailed)?;
+            false
+        } else {
+            call(SlotWrite, i64::from(slot))? != 0
+        }
+    };
+    effect(Close)?;
+    effect(Clear)?;
+    if !ok {
+        effect(Poison)?;
+        return None;
+    }
+    // A distinct terminal close error is returned to the owner; the sealed
+    // chunk itself did persist and can authorize a contiguous next capture.
+    if continuing { effect(Continue)?; }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_sealChunk"]
+unsafe extern "system" fn seal_chunk_jni(
+    env: Env, _: Object, bytes: Object, previous: i64, payload: i64, frames: i64,
+    continuing: u8, owner: Object,
+) -> u8 {
+    let Some(io) = Effects::new(env, owner) else { return 0 };
+    u8::from(seal_chunk(payload, continuing != 0, |step, arg| io.send(step as i64, arg), |checksum| {
+        let slot = advance(env, core::ptr::null_mut(), bytes, previous, 2, checksum, payload, frames);
+        (((**env).exception_check)(env) == 0).then_some(slot)
+    }).is_some())
+}

@@ -50,13 +50,17 @@
       ]
     },
     "src/main/java/app/smallthingz/reverb/FilesScreen.kt": {
-      "compiled_sha256": "6e18663ad85f9d07f0f8c62f6d595635adb5c8dae300262a88e13e1874d75ec1",
+      "compiled_sha256": "87d76f2411c2d1490f03e812efb00362c43302f467a23cd06a3f90caebc6ba20",
       "inverse": [
         [161, 286, "internal fun isLibraryDismissEdge(x: Float, width: Float): Boolean {\n    if (!x.isFinite() || !width.isFinite() || width <= 0f) return false\n    val edgeWidth = width * 0.13f\n    return x <= edgeWidth || x >= width - edgeWidth\n}\n"],
         [930, 930, "\ninternal fun shouldHandoffPendingDeletionsToBackground(\n    hasPending: Boolean,\n    committedInBackground: Boolean,\n    foregroundCommitInFlight: Boolean,\n): Boolean = hasPending && !committedInBackground && !foregroundCommitInFlight\n"],
-        [4689, 4940, ""],
-        [4967, 5016, "    if (successfullyDeleted.isEmpty()) return recordings\n    val deletedById = successfullyDeleted.associateBy { it.id }\n"],
-        [6124, 6124, "\ninternal fun libraryEmptyStateVisible(\n    hasLoaded: Boolean,\n    listEmpty: Boolean,\n    isRefreshing: Boolean,\n): Boolean = hasLoaded && listEmpty && !isRefreshing\n"]
+        [2226, 2433, "        if (isVisibleCallback?.invoke() != true) {\n            onHiddenTerminal?.invoke()\n            return false\n"],
+        [2443, 2443, "        deliver()\n        return true\n"],
+        [3356, 3793, "                result.fold(\n                    onSuccess = { renamed ->\n                        if (renamed != null) {\n                            deliverVisibleTerminalOrFallback(\n                                deliverVisible = { uiCallbacks.renamed(renamed) },\n                                fallback = { onDetachedSuccess(renamed) },\n                            )\n                        } else {\n                            deliverVisibleTerminalOrFallback(\n                                deliverVisible = uiCallbacks::rejected,\n                                fallback = { onDetachedFailure(null) },\n                            )\n"],
+        [3842, 3979, "                    onFailure = { failure ->\n                        deliverVisibleTerminalOrFallback(\n                            deliverVisible = { uiCallbacks.uncertain(failure) },\n                            fallback = { onDetachedFailure(failure) },\n                        )\n"],
+        [4396, 4647, ""],
+        [4674, 4723, "    if (successfullyDeleted.isEmpty()) return recordings\n    val deletedById = successfullyDeleted.associateBy { it.id }\n"],
+        [5831, 5831, "\ninternal fun libraryEmptyStateVisible(\n    hasLoaded: Boolean,\n    listEmpty: Boolean,\n    isRefreshing: Boolean,\n): Boolean = hasLoaded && listEmpty && !isRefreshing\n"]
       ]
     },
     "src/main/java/app/smallthingz/reverb/IncidentsBackMotion.kt": {
@@ -281,6 +285,29 @@
       "compiled_sha256": "0f9b35f0ea57c9efbc9bb884f0a74469944ec2a56caea6b772ec6bba3c82968a",
       "inverse": [
         [836, 1201, ""]
+      ]
+    },
+    "src/main/java/app/smallthingz/reverb/SettingsSilenceCalibration.kt": {
+      "compiled_sha256": "36f02bc1723756d70b9938a26670d375ed2e59d89f5faa287a7946ab7ce17039",
+      "inverse": [
+        [127, 127, "import smallthingz.ui.runtime.mutableLongStateOf\n"],
+        [980, 1088, "    var running by mutableStateOf(false)\n        private set\n    var holding by mutableStateOf(false)\n        private set\n    var elapsedMillis by mutableLongStateOf(0L)\n        private set\n"],
+        [1137, 1137, "        private set\n    var measured by mutableStateOf<SilenceCalibrationResult?>(null)\n"],
+        [1349, 1349, "    private var disposed = false\n"],
+        [1350, 1430, "    private fun acceptsInput(): Boolean = !disposed && scope.isActive &&\n"],
+        [1885, 2072, "        if (!acceptsInput() || !config.enabled || running) return\n"],
+        [2162, 2208, "        running = true\n        holding = held\n        elapsedMillis = 0L\n"],
+        [2253, 2253, "        measured = null\n"],
+        [2472, 2521, "                val result = calibrateSilence(\n"],
+        [2930, 2930, "                        elapsedMillis = it.elapsedMillis\n"],
+        [3307, 3371, "                    val fitted = result.copy(points = sampledSilenceCurve(result.peaks,\n                        minOf(SILENCE_MAX_HZ, result.sampleRate / 2), config.clearanceDb))\n                    measured = fitted\n"],
+        [3441, 3534, "                        SilenceCalibrationHistogram(input, result.sampleRate, result.peaks.toList()))\n"],
+        [4475, 4529, "                    running = false\n                    holding = false\n"],
+        [4830, 5001, "    /** A short press keeps its already-started sample and converts it to the ordinary timed run. */\n    fun completeTap() {\n        if (!holding || !running || !acceptsInput()) return\n        holding = false\n        activeRequest?.useTimedSample()\n        progress = activeRequest?.state?.value?.progress\n        onChanged()\n    }\n"],
+        [5002, 5392, "    /** A held sample ends at release; the audio owner removes both handling edges. */\n    fun finishHeld() {\n        if (!holding || !running || !acceptsInput()) return\n        holding = false\n        activeRequest?.finishHold()\n"],
+        [5594, 5636, "        running = false\n        holding = false\n        elapsedMillis = 0L\n"],
+        [5660, 5703, "        if (clearMeasurement) {\n            measured = null\n            error = null\n        }\n"],
+        [5748, 5790, "        disposed = true\n"]
       ]
     }
   }

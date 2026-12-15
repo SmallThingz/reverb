@@ -19,6 +19,7 @@ internal object LibraryRouter {
 
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun calibrationSpectrum(peaks: FloatArray, rate: Int, facts: Int): Int
     external fun focusCandidates(rectangles: FloatArray, count: Int, mode: Int): Int
     external fun route(gesture: Int, flags: Int): Int
     external fun firstRunPages(previous: Int, current: Int): Int
@@ -37,6 +38,7 @@ internal object LibraryRouter {
     const val REVEAL_SUPPRESSED = 2
     const val REVEAL_RETIRE = 3
     const val REVEAL_ACCEPT = 4
+    external fun renameName(text: String, seed: Boolean): Long
     external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
 
     external fun waveformValid(data: String): Boolean

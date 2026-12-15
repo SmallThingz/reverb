@@ -391,3 +391,189 @@ extern "system" fn scrub(
         _ => 0,
     }
 }
+
+// The OS adapters retain the exact Intent, MediaPlayer, pinned source and
+// session. This cold-path producer chooses the next operation after each
+// synchronous effect; it never drives the progress tick or holds JNI state.
+#[repr(i32)]
+#[cfg_attr(test, derive(Clone, Copy, Debug, Eq, PartialEq))]
+enum ServiceEffect {
+    TakeStart, StartRequest, HasTicket, Superseded, StopDelivery, MatchControl, Control,
+    PauseControl, StopControl, Foreground, ResumeIntent, QueueCurrent, Active, PendingStart,
+    ClearRetainedPause, RemoveIdle, MatchRecording, QueuePosition, CloseSession,
+    Select, OpenSession, Publish, Provider, Deadline, OpenSource,
+    RevokeScrub, CancelQuiet, Retire, CancelOpen, RemoveProgress, DetachMedia,
+    ReleasePlayer, CloseSource, AbandonFocus, Retain, SetRetainedPause, Finished,
+    Destroyed, PublishTerminal, StopForeground, CancelNotice, StopService,
+    RetainedPause, MarkDestroyed, DetachService, CancelScope, UnregisterNoisy, PauseCurrent,
+}
+
+fn service(event: i32, option: bool, effect: impl Fn(ServiceEffect) -> Option<i32>) -> Option<()> {
+    use ServiceEffect::*;
+    macro_rules! perform {
+        ($($op:ident),+) => {
+            $(effect($op)?;)+
+        };
+    }
+    let release = || {
+        // Invalidate tickets and detach both objects before calling platform
+        // release/close, which can synchronously reenter player callbacks.
+        perform!(RevokeScrub, CancelQuiet, RemoveIdle, Retire, CancelOpen, RemoveProgress,
+                 DetachMedia, ReleasePlayer, CloseSource, AbandonFocus);
+        Some(())
+    };
+    let finish = |retain: bool| {
+        if retain { perform!(Retain); }
+        perform!(SetRetainedPause);
+        release()?;
+        perform!(Finished);
+        if effect(Destroyed)? == 0 { perform!(PublishTerminal); }
+        perform!(CloseSession, StopForeground, CancelNotice);
+        if effect(PendingStart)? == 0 { perform!(StopService); }
+        Some(())
+    };
+    match event {
+        0 => {
+            // A stale PendingIntent cannot take focus or act on a newer transport.
+            if effect(TakeStart)? != 0 {
+                perform!(StartRequest);
+            } else if effect(HasTicket)? != 0 {
+                match i64::from(effect(Superseded)?) {
+                    STOP => { perform!(StopDelivery); }
+                    START => { perform!(Foreground); }
+                    PAUSE => { perform!(Foreground, PauseCurrent); }
+                    _ => {}
+                }
+            } else if effect(MatchControl)? != 0 {
+                match effect(Control)? {
+                    1 => { perform!(PauseControl); }
+                    2 => { perform!(StopControl); }
+                    3 => { perform!(Foreground, ResumeIntent, QueueCurrent); }
+                    _ => {}
+                }
+            } else if effect(Active)? == 0 && effect(PendingStart)? == 0 {
+                perform!(StopDelivery);
+            }
+        }
+        1 => {
+            perform!(ClearRetainedPause, RemoveIdle);
+            if effect(MatchRecording)? != 0 {
+                if option { perform!(Foreground); }
+                perform!(ResumeIntent, QueuePosition);
+            } else {
+                release()?;
+                perform!(CloseSession, Select, OpenSession);
+                // API 35+ may grant focus only to the promoted transport.
+                if option { perform!(Foreground); }
+                perform!(Publish);
+                if effect(Provider)? != 0 { perform!(Deadline); }
+                perform!(OpenSource);
+            }
+        }
+        2 => finish(option)?,
+        3 => {
+            if effect(RetainedPause)? != 0 { release()?; }
+            else { finish(false)?; }
+            perform!(MarkDestroyed, DetachService, CancelScope, UnregisterNoisy);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_PlaybackWire_service"]
+unsafe extern "system" fn service_jni(env: Env, _: Object, event: i32, option: u8, callback: Object) {
+    use crate::jni::Value;
+    if callback.is_null() { return; }
+    let j = &**env;
+    let class = (j.get_object_class)(env, callback);
+    if class.is_null() { return; }
+    let apply = (j.get_method_id)(env, class, c"applyAsInt".as_ptr(), c"(I)I".as_ptr());
+    (j.delete_local_ref)(env, class);
+    if !apply.is_null() {
+        let _ = service(event, option != 0, |step| {
+            let result = (j.call_int_a)(env, callback, apply, &Value { int: step as i32 });
+            ((j.exception_check)(env) == 0).then_some(result)
+        });
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use ServiceEffect::*;
+    use std::cell::RefCell;
+
+    fn trace(event: i32, option: bool, facts: &[(ServiceEffect, i32)], expected: &[ServiceEffect]) {
+        for cut in 0..=expected.len() {
+            let seen = RefCell::new(Vec::new());
+            let finished = service(event, option, |op| {
+                let mut seen = seen.borrow_mut();
+                seen.push(op);
+                (seen.len() <= cut).then(|| facts.iter().find(|(kind, _)| *kind == op).map_or(0, |(_, value)| *value))
+            });
+            assert_eq!(finished.is_some(), cut == expected.len());
+            assert_eq!(seen.into_inner(), expected[..expected.len().min(cut + 1)]);
+        }
+    }
+
+    #[test]
+    fn started_ticket_is_exclusive_and_never_retargets_replacement() {
+        trace(0, false, &[(TakeStart, 1)], &[TakeStart, StartRequest]);
+        trace(0, false, &[(HasTicket, 1), (Superseded, STOP as i32)], &[TakeStart, HasTicket, Superseded, StopDelivery]);
+        trace(0, false, &[(HasTicket, 1), (Superseded, START as i32)], &[TakeStart, HasTicket, Superseded, Foreground]);
+        // This deadline-only path must not call PauseControl, which cancels a later owner's ticket.
+        trace(0, false, &[(HasTicket, 1), (Superseded, PAUSE as i32)],
+            &[TakeStart, HasTicket, Superseded, Foreground, PauseCurrent]);
+        trace(0, false, &[(MatchControl, 1), (Control, 1)], &[TakeStart, HasTicket, MatchControl, Control, PauseControl]);
+        trace(0, false, &[(MatchControl, 1), (Control, 2)], &[TakeStart, HasTicket, MatchControl, Control, StopControl]);
+        trace(0, false, &[(MatchControl, 1), (Control, 3)],
+            &[TakeStart, HasTicket, MatchControl, Control, Foreground, ResumeIntent, QueueCurrent]);
+        trace(0, false, &[(MatchControl, 1)], &[TakeStart, HasTicket, MatchControl, Control]);
+        trace(0, false, &[(Active, 1)], &[TakeStart, HasTicket, MatchControl, Active]);
+        trace(0, false, &[(PendingStart, 1)], &[TakeStart, HasTicket, MatchControl, Active, PendingStart]);
+        trace(0, false, &[], &[TakeStart, HasTicket, MatchControl, Active, PendingStart, StopDelivery]);
+    }
+
+    const RELEASE: &[ServiceEffect] = &[
+        RevokeScrub, CancelQuiet, RemoveIdle, Retire, CancelOpen, RemoveProgress, DetachMedia,
+        ReleasePlayer, CloseSource, AbandonFocus,
+    ];
+
+    #[test]
+    fn replacement_promotes_before_open_and_teardown_retires_exact_handles() {
+        trace(1, true, &[(MatchRecording, 1)],
+            &[ClearRetainedPause, RemoveIdle, MatchRecording, Foreground, ResumeIntent, QueuePosition]);
+        trace(1, false, &[(MatchRecording, 1)],
+            &[ClearRetainedPause, RemoveIdle, MatchRecording, ResumeIntent, QueuePosition]);
+        let mut start = vec![ClearRetainedPause, RemoveIdle, MatchRecording];
+        start.extend(RELEASE);
+        start.extend([CloseSession, Select, OpenSession]);
+        let mut file = start.clone();
+        file.extend([Publish, Provider, OpenSource]);
+        trace(1, false, &[], &file);
+        start.extend([Foreground, Publish, Provider, Deadline, OpenSource]);
+        trace(1, true, &[(Provider, 1)], &start);
+
+        let mut retained = vec![Retain, SetRetainedPause];
+        retained.extend(RELEASE);
+        retained.extend([Finished, Destroyed, PublishTerminal, CloseSession, StopForeground, CancelNotice, PendingStart]);
+        trace(2, true, &[(PendingStart, 1)], &retained);
+        retained.push(StopService);
+        trace(2, true, &[], &retained);
+        let mut destroyed = vec![SetRetainedPause];
+        destroyed.extend(RELEASE);
+        destroyed.extend([Finished, Destroyed, CloseSession, StopForeground, CancelNotice, PendingStart, StopService]);
+        trace(2, false, &[(Destroyed, 1)], &destroyed);
+        let tail = [MarkDestroyed, DetachService, CancelScope, UnregisterNoisy];
+        let mut idle = vec![RetainedPause];
+        idle.extend(RELEASE);
+        idle.extend(tail);
+        trace(3, false, &[(RetainedPause, 1)], &idle);
+        let mut fresh = vec![RetainedPause, SetRetainedPause];
+        fresh.extend(RELEASE);
+        fresh.extend([Finished, Destroyed, PublishTerminal, CloseSession, StopForeground, CancelNotice, PendingStart, StopService]);
+        fresh.extend(tail);
+        trace(3, false, &[], &fresh);
+    }
+}

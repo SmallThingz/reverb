@@ -68,12 +68,11 @@ internal class RenameUiCallbackGate(
 
     private inline fun deliverVisible(deliver: () -> Unit): Boolean {
         if (!attached) return false
-        if (isVisibleCallback?.invoke() != true) {
-            onHiddenTerminal?.invoke()
-            return false
+        return when (renamePlan(5, if (isVisibleCallback?.invoke() == true) 3 else 1)) {
+            1 -> { deliver(); true }
+            2 -> { onHiddenTerminal?.invoke(); false }
+            else -> false
         }
-        deliver()
-        return true
     }
 }
 
@@ -102,25 +101,18 @@ internal class RenameResultReceiver(
         if (!terminalDelivered.compareAndSet(false, true)) return
         deliverTerminalResult(
             deliver = {
-                result.fold(
-                    onSuccess = { renamed ->
-                        if (renamed != null) {
-                            deliverVisibleTerminalOrFallback(
-                                deliverVisible = { uiCallbacks.renamed(renamed) },
-                                fallback = { onDetachedSuccess(renamed) },
-                            )
-                        } else {
-                            deliverVisibleTerminalOrFallback(
-                                deliverVisible = uiCallbacks::rejected,
-                                fallback = { onDetachedFailure(null) },
-                            )
+                val renamed = result.getOrNull()
+                val failure = result.exceptionOrNull()
+                deliverVisibleTerminalOrFallback(
+                    deliverVisible = {
+                        when {
+                            failure != null -> uiCallbacks.uncertain(failure)
+                            renamed != null -> uiCallbacks.renamed(renamed)
+                            else -> uiCallbacks.rejected()
                         }
                     },
-                    onFailure = { failure ->
-                        deliverVisibleTerminalOrFallback(
-                            deliverVisible = { uiCallbacks.uncertain(failure) },
-                            fallback = { onDetachedFailure(failure) },
-                        )
+                    fallback = {
+                        if (renamed != null) onDetachedSuccess(renamed) else onDetachedFailure(failure)
                     },
                 )
             },

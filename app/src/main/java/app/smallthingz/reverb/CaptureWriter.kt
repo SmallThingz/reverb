@@ -50,6 +50,16 @@ internal object CaptureWriter {
     external fun partial(start: Long, requested: Int, frame: Int, effects: java.util.function.LongBinaryOperator): Int
     external fun advanceSlot(bytes: ByteArray, previous: Long, state: Int, checksum: Int, payload: Long, frames: Long): Int
 
+    enum class CreateChunk {
+        PIN, LIVE, LIVE_COLLISION, SOURCE, DISK_COLLISION, UNKNOWN_SOURCE, MARKER, PENDING_MARKER,
+        UNKNOWN_MARKER, DELETE_MARKER, MARKER_FAILURE, FORCE_CHUNKS, TIMESTAMP, PREDECESSOR,
+        PREPARE, RESERVE, OPEN, HEADER_PIN, HEADER, NEXT, PUBLISH,
+    }
+    external fun createChunk(bytes: ByteArray, id: Int, predecessor: Long, io: java.util.function.LongBinaryOperator): Boolean
+    enum class SealChunk { GUARD, PREPARE, SLOT_PIN, SLOT_WRITE, ENCODE_FAILED, CLOSE, CLEAR, DROP_EMPTY, POISON, CONTINUE }
+    external fun sealChunk(bytes: ByteArray, previous: Long, payload: Long, frames: Long,
+        continuing: Boolean, io: java.util.function.LongBinaryOperator): Boolean
+
     enum class Retirement {
         PINNED, DEFER, RECOVER, PENDING_MARKER, FORCE_MARKER, CLEAR_BARRIER,
         EXISTING_CLAIM, FORCE_CHUNKS, SOURCE_STATE, REGULAR, PROOF, PRESERVE_SOURCE,

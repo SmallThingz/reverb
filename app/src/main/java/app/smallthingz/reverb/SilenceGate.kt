@@ -486,7 +486,12 @@ internal fun sampledSilenceCurve(peaks: List<Float>, maxHz: Int,
     require(clearanceDb.isFinite() && clearanceDb in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB)
     require(peaks.size == SILENCE_GRAPH_BINS && peaks.all { it.isFinite() })
     require(maxHz in SILENCE_MIN_HZ..SILENCE_MAX_HZ)
-    val db = SilenceSpectrum.calibrateNative(peaks.toFloatArray(), silenceCurveFrequencies.toIntArray(),
-        maxHz, clearanceDb)
+    return fitSilenceCurve(peaks.toFloatArray(), maxHz, clearanceDb)
+}
+
+/** Only the admitted measurement and the validated public fit path call this primitive. */
+internal fun fitSilenceCurve(peaks: FloatArray, maxHz: Int, clearanceDb: Float): List<SilencePoint> {
+    require(clearanceDb.isFinite() && clearanceDb in SILENCE_MIN_CLEARANCE_DB..SILENCE_MAX_CLEARANCE_DB)
+    val db = SilenceSpectrum.calibrateNative(peaks, silenceCurveFrequencies.toIntArray(), maxHz, clearanceDb)
     return silenceCurveFrequencies.mapIndexed { index, hz -> SilencePoint(hz, db[index]) }
 }

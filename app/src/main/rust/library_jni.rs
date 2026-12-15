@@ -9,6 +9,19 @@ macro_rules! route {
 }
 
 #[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_calibrationSpectrum(
+    env: Env, _: Object, peaks: Object, rate: i32, facts: i32,
+) -> i32 {
+    use reverb_ui::calibration::{spectrum, BINS};
+    let table = &**env;
+    if peaks.is_null() || (table.get_array_length)(env, peaks) != BINS as i32 { return -1; }
+    let mut measured = [0.0; BINS];
+    (table.get_float_region)(env, peaks, 0, BINS as i32, measured.as_mut_ptr());
+    if (table.exception_check)(env) != 0 { return -1; }
+    spectrum(rate, facts, &measured)
+}
+
+#[no_mangle]
 unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_focusCandidates(
     env: Env, _: Object, rectangles: Object, count: i32, mode: i32,
 ) -> i32 {
@@ -50,6 +63,27 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_placement(count: i32, keyed: u8
     reverb_library_placement(count, i32::from(keyed), index));
 route!(Java_app_smallthingz_reverb_LibraryRouter_save(keyed: u8, index: i32, offset: i32, actual_index: i32, actual_offset: i32) -> i64,
     reverb_library_save(i32::from(keyed), index, offset, actual_index, actual_offset));
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_renameName(
+    env: Env, _: Object, text: Object, seed: u8,
+) -> i64 {
+    use reverb_ui::recording_rename::Name;
+    let table = &**env;
+    if text.is_null() { return -1; }
+    let size = (table.get_string_length)(env, text);
+    let mut scan = Name::default();
+    let mut chunk = [0u16; 64];
+    let mut at = 0;
+    while at < size {
+        let count = (size - at).min(chunk.len() as i32);
+        (table.get_string_region)(env, text, at, count, chunk.as_mut_ptr());
+        if (table.exception_check)(env) != 0 { return -1; }
+        scan.feed(&chunk[..count as usize], seed != 0);
+        at += count;
+    }
+    scan.result(seed != 0)
+}
+
 route!(Java_app_smallthingz_reverb_LibraryRouter_reveal(begin: u8, hits: u8, current: u8, suppressed: u8) -> i32,
     reverb_library_reveal(begin, hits, current, suppressed));
 route!(Java_app_smallthingz_reverb_LibraryRouter_incident(event: i32, facts: i32, value: i64) -> i64,

@@ -8,6 +8,8 @@ import app.smallthingz.reverb.CaptureWriter.Publish
 import app.smallthingz.reverb.CaptureWriter.Preservation
 import app.smallthingz.reverb.CaptureWriter.Preserve
 import app.smallthingz.reverb.CaptureWriter.Cold
+import app.smallthingz.reverb.CaptureWriter.CreateChunk
+import app.smallthingz.reverb.CaptureWriter.SealChunk
 import app.smallthingz.reverb.CaptureWriter.Recovery
 import app.smallthingz.reverb.CaptureWriter.Reopen
 import app.smallthingz.reverb.CaptureWriter.Retirement
@@ -331,7 +333,7 @@ internal class PersistentAudioChunkStore internal constructor(
     // Slot writes are serialized by this store; the descriptor consumes the array synchronously.
     private val chunkSlotBytes = ByteArray(CHUNK_SLOT_BYTES)
     private val chunkHeaderScratch = ChunkHeaderScratch()
-    private var activePayloadCrc = CRC32()
+    private val activePayloadCrc = CRC32()
     private val writerMode: Int get() = retentionMode.storageCode.toInt() or
         (if (overwriteOldest) CaptureWriter.LOOPING else 0)
     private var writerGrant = 0L
@@ -534,11 +536,15 @@ internal class PersistentAudioChunkStore internal constructor(
         record.payloadBytes += count.toLong()
         val writtenFrames = count.toLong() / frameBytes.toLong()
         record.sampleFrames += writtenFrames
-        record.payloadChecksum = activePayloadCrc.value.toInt()
         retainedPayloadBytes = safeAdd(retainedPayloadBytes, count.toLong())
         addRetainedDurationLocked(writtenFrames.toDouble() / record.sampleRate.toDouble())
         lastWriteAtMillis = System.currentTimeMillis()
     }
+
+    // The descriptor owner holds the one live CRC. Materialize it only when
+    // capturing an exact lease/index/retirement snapshot, not on each packet.
+    private fun payloadChecksumLocked(record: ChunkRecord): Int =
+        if (record === activeRecord) activePayloadCrc.value.toInt() else record.payloadChecksum
 
     private fun recoverPartialAppendAfterFailureLocked(
         record: ChunkRecord,
@@ -738,7 +744,7 @@ internal class PersistentAudioChunkStore internal constructor(
                 val right = Double.fromBits(tile[p + 1])
                 segments += Segment(
                     record, 0L, record.sampleFrames, record.payloadOffsetBytes, record.payloadBytes,
-                    record.payloadChecksum, left, right, timelineStartFrame = tile[p],
+                    payloadChecksumLocked(record), left, right, timelineStartFrame = tile[p],
                 )
                 left = right
             }
@@ -818,7 +824,7 @@ internal class PersistentAudioChunkStore internal constructor(
                     record, tile[p], frames,
                     source?.payloadOffsetBytes ?: record.payloadOffsetBytes,
                     source?.payloadBytesAtAcquire ?: record.payloadBytes,
-                    source?.payloadChecksumAtAcquire ?: record.payloadChecksum,
+                    source?.payloadChecksumAtAcquire ?: payloadChecksumLocked(record),
                     Double.fromBits(tile[p + 2]), Double.fromBits(tile[p + 3]),
                     timelineStartFrame = tile[p + 4],
                     continuesPreviousChunkAtAcquire = source?.continuesPreviousChunkAtAcquire ?: record.continuesPreviousChunk,
@@ -844,7 +850,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
     private fun snapshotFullSegment(record: ChunkRecord) = Segment(
         record, 0L, record.sampleFrames, record.payloadOffsetBytes, record.payloadBytes,
-        record.payloadChecksum, 0.0, 0.0,
+        payloadChecksumLocked(record), 0.0, 0.0,
     )
 
     private fun acquireRangeLeaseLocked(
@@ -1651,7 +1657,7 @@ internal class PersistentAudioChunkStore internal constructor(
             ?: throw IOException("Unable to bind retirement to its chunk object")
         val payload = CapturePolicy.retirementMarkerBytes(record.id.toLong(), record.createdAtMillis,
             record.sampleRate, record.channelCount, record.sampleFormat.storageCode.toInt(), record.payloadBytes,
-            record.sampleFrames, record.payloadChecksum, record.headerGeneration,
+            record.sampleFrames, payloadChecksumLocked(record), record.headerGeneration,
             Base64.getUrlEncoder().withoutPadding().encodeToString(identity.toByteArray(Charsets.UTF_8)))
             ?: throw IOException("Retirement identity exceeds wire bound")
         val tempPath = temp.toPath()
@@ -2454,93 +2460,89 @@ internal class PersistentAudioChunkStore internal constructor(
         pendingCaptureContinuationId = null
         if (writerGrant == 0L) return null
 
-        val id = nextChunkId
-        val file = File(chunksDirectory, id.toString())
-        // A missing numeric path with durable references must never be reused for new PCM.
-        requireUnpinnedMutationLocked(file)
-        val liveCollision = id in liveChunkIds || retiredById.containsKey(id)
-        if (liveCollision) {
-            throw IOException("Chunk id collision with live data: $id")
-        }
-        when (storagePathState(file)) {
-            StoragePathState.PRESENT -> throw IOException(
-                "Unexpected chunk id collision on disk: ${file.absolutePath}",
-            )
-            StoragePathState.UNAVAILABLE -> throw IOException(
-                "Unable to prove chunk id is unused: ${file.absolutePath}",
-            )
-            StoragePathState.MISSING -> Unit
-        }
-        val staleRetirement = retirementTombstoneFile(id)
-        when (storagePathState(staleRetirement)) {
-            StoragePathState.MISSING -> {
-                if (id in retirementTombstoneRemovalDurabilityPending &&
-                    !deleteRetirementTombstoneLocked(id)
-                ) {
-                    throw IOException("Unable to durably clear stale retirement marker for chunk id $id")
+        return ActiveCreationIo(nextChunkId, startedAtMillis).run(predecessor)
+    }
+
+    private inner class ActiveCreationIo(private val id: UInt, private val startedAtMillis: Long?) :
+        java.util.function.LongBinaryOperator {
+        private val file = File(chunksDirectory, id.toString())
+        private var createdAt = 0L
+        private lateinit var record: ChunkRecord
+        private var access: RandomAccessFile? = null
+        private var staging = false
+        private var created = false
+
+        fun run(predecessor: UInt?): ChunkRecord {
+            try {
+                if (!CaptureWriter.createChunk(chunkHeaderScratch.bytes, id.toInt(), predecessor?.toLong() ?: -1L, this)) {
+                    throw IOException("Unable to encode chunk header")
                 }
-            }
-            StoragePathState.UNAVAILABLE -> throw IOException(
-                "Unable to inspect retirement marker for chunk id $id",
-            )
-            StoragePathState.PRESENT -> {
-                // A prior delete may have removed the chunk in memory but not reached stable
-                // storage. Force the positively observed chunk absence before removing its tombstone.
-                forceDirectoryDurable(chunksDirectory)
-                if (!deleteRetirementTombstoneLocked(id)) {
-                    throw IOException("Unable to durably clear stale retirement marker for chunk id $id")
+            } catch (error: Exception) {
+                if (staging) {
+                    closePreservingPrimaryFailure(error) { access?.close() }
+                    if (created && !deleteChunkFileDurablyLocked(file)) {
+                        error.addSuppressed(IOException("Unable to durably clean failed chunk creation: ${file.absolutePath}"))
+                    }
                 }
+                throw error
             }
+            return record
         }
 
-        val record = ChunkRecord(
-            id = id,
-            file = file,
-            state = ChunkState.ACTIVE,
-            createdAtMillis = startedAtMillis ?: System.currentTimeMillis(),
-            continuesPreviousChunk = predecessor != null && predecessor + 1u == id &&
-                chunks.peekLast()?.let { previous ->
-                    previous.id == predecessor && previous.sampleRate == configuredSampleRate &&
-                        previous.channelCount == configuredChannelCount && previous.sampleFormat == configuredSampleFormat
-                } == true,
-            payloadBytes = 0L,
-            sampleFrames = 0L,
-            sampleRate = configuredSampleRate,
-            channelCount = configuredChannelCount,
-            sampleFormat = configuredSampleFormat,
-            payloadChecksum = 0,
-            headerGeneration = 0L,
-            payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
-        )
-        var openedAccess: RandomAccessFile? = null
-        var createdFile = false
-        val access = try {
-            if (!file.createNewFile()) {
-                throw IOException("Unable to create chunk file: ${file.absolutePath}")
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (CreateChunk.entries[op.toInt()]) {
+                CreateChunk.PIN, CreateChunk.HEADER_PIN -> requireUnpinnedMutationLocked(file)
+                CreateChunk.LIVE -> return if (id in liveChunkIds || retiredById.containsKey(id)) 1L else 0L
+                CreateChunk.LIVE_COLLISION -> throw IOException("Chunk id collision with live data: $id")
+                CreateChunk.SOURCE -> return storagePathState(file).ordinal.toLong()
+                CreateChunk.DISK_COLLISION -> throw IOException("Unexpected chunk id collision on disk: ${file.absolutePath}")
+                CreateChunk.UNKNOWN_SOURCE -> throw IOException("Unable to prove chunk id is unused: ${file.absolutePath}")
+                CreateChunk.MARKER -> return storagePathState(retirementTombstoneFile(id)).ordinal.toLong()
+                CreateChunk.PENDING_MARKER -> return if (id in retirementTombstoneRemovalDurabilityPending) 1L else 0L
+                CreateChunk.UNKNOWN_MARKER -> throw IOException("Unable to inspect retirement marker for chunk id $id")
+                CreateChunk.DELETE_MARKER -> return if (deleteRetirementTombstoneLocked(id)) 1L else 0L
+                CreateChunk.MARKER_FAILURE -> throw IOException("Unable to durably clear stale retirement marker for chunk id $id")
+                CreateChunk.FORCE_CHUNKS -> forceDirectoryDurable(chunksDirectory)
+                CreateChunk.TIMESTAMP -> {
+                    createdAt = startedAtMillis ?: System.currentTimeMillis()
+                    return createdAt
+                }
+                CreateChunk.PREDECESSOR -> return if (chunks.peekLast()?.let {
+                    it.id == arg.toUInt() && it.sampleRate == configuredSampleRate &&
+                        it.channelCount == configuredChannelCount && it.sampleFormat == configuredSampleFormat
+                } == true) 1L else 0L
+                CreateChunk.PREPARE -> {
+                    record = ChunkRecord(
+                        id = id, file = file, state = ChunkState.ACTIVE, createdAtMillis = createdAt,
+                        continuesPreviousChunk = arg != 0L, payloadBytes = 0L, sampleFrames = 0L,
+                        sampleRate = configuredSampleRate, channelCount = configuredChannelCount,
+                        sampleFormat = configuredSampleFormat, payloadChecksum = 0, headerGeneration = 0L,
+                        payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
+                    )
+                    return (record.sampleRate.toLong() shl 32) or
+                        (sampleFormatCode(record.sampleFormat).toLong() shl 16) or record.channelCount.toLong()
+                }
+                CreateChunk.RESERVE -> {
+                    staging = true
+                    if (!file.createNewFile()) throw IOException("Unable to create chunk file: ${file.absolutePath}")
+                    created = true
+                }
+                CreateChunk.OPEN -> access = RandomAccessFile(file, "rw")
+                CreateChunk.HEADER -> forceInitialChunkHeader(record, requireNotNull(access))
+                CreateChunk.NEXT -> return nextChunkId.toLong()
+                CreateChunk.PUBLISH -> {
+                    staging = false
+                    nextChunkId = arg.toUInt()
+                    addChunkLastLocked(record)
+                    activeRecord = record
+                    activePayloadCrc.reset()
+                    activeDurablePayloadBytes = 0L
+                    activeAppendBoundaryFailure = null
+                    activeAccess = requireNotNull(access)
+                }
             }
-            createdFile = true
-            openedAccess = RandomAccessFile(file, "rw")
-            writeInitialChunkHeader(record, access = requireNotNull(openedAccess))
-            forceDirectoryDurable(chunksDirectory)
-            requireNotNull(openedAccess)
-        } catch (error: Exception) {
-            closePreservingPrimaryFailure(error) { openedAccess?.close() }
-            if (createdFile && !deleteChunkFileDurablyLocked(file)) {
-                error.addSuppressed(
-                    IOException("Unable to durably clean failed chunk creation: ${file.absolutePath}"),
-                )
-            }
-            throw error
+            return 1
         }
-
-        nextChunkId += 1u
-        addChunkLastLocked(record)
-        activeRecord = record
-        activePayloadCrc = CRC32()
-        activeDurablePayloadBytes = 0L
-        activeAppendBoundaryFailure = null
-        activeAccess = access
-        return record
     }
 
     internal class SaveSealFailure(
@@ -2575,46 +2577,67 @@ internal class PersistentAudioChunkStore internal constructor(
         terminalStorageFailure?.let { throw it }
         pendingCaptureContinuationId = null
         val record = activeRecord ?: return null
-        activeAppendBoundaryFailure?.let { failure ->
-            throw IOException("Cannot finalize active chunk with an uncertain append boundary", failure)
-        }
-        if (record.payloadBytes <= 0L) {
-            val closeFailure = closeActiveAccessLocked()
-            try {
-                removeChunkLocked(record)
-                clearActiveRecordStateLocked()
-                record.pendingDelete = true
-                tryDeleteRetiredRecordLocked(record)
-            } catch (error: Exception) {
-                closeFailure?.let { if (it !== error) error.addSuppressed(it) }
-                throw error
-            }
-            return closeFailure
+        val io = ActiveSealIo(record)
+        if (!CaptureWriter.sealChunk(chunkSlotBytes, record.headerGeneration, record.payloadBytes, record.sampleFrames,
+                continuingCapture, io)) throw IOException("Unable to seal active chunk")
+        return io.closeFailure
+    }
+
+    private inner class ActiveSealIo(private val record: ChunkRecord) : java.util.function.LongBinaryOperator {
+        var closeFailure: Exception? = null
+            private set
+        private var writeFailure: Exception? = null
+
+        private inline fun physical(action: () -> Unit): Long = try {
+            action()
+            1L
+        } catch (error: Exception) {
+            writeFailure = error
+            0L
         }
 
-        record.state = ChunkState.FINALIZED
-        record.payloadChecksum = activePayloadCrc.value.toInt()
-        try {
-            writeMutableChunkSlot(record, access = activeAccess)
-        } catch (error: Exception) {
-            // Once finalization has started, do not append to this file again. The on-disk
-            // header may be complete, partial, or merely unsynced depending on the failure.
-            closeActiveAccessLocked()?.let { closeError ->
-                if (closeError !== error) error.addSuppressed(closeError)
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (SealChunk.entries[op.toInt()]) {
+                SealChunk.GUARD -> activeAppendBoundaryFailure?.let { failure ->
+                    throw IOException("Cannot finalize active chunk with an uncertain append boundary", failure)
+                }
+                SealChunk.PREPARE -> {
+                    record.state = ChunkState.FINALIZED
+                    record.payloadChecksum = activePayloadCrc.value.toInt()
+                    return record.payloadChecksum.toLong()
+                }
+                SealChunk.SLOT_PIN -> return physical { requireUnpinnedMutationLocked(record.file) }
+                SealChunk.SLOT_WRITE -> return physical { writeEncodedChunkSlotLocked(record, activeAccess, arg.toInt()) }
+                SealChunk.ENCODE_FAILED -> writeFailure = IOException("Unable to encode chunk checkpoint")
+                SealChunk.CLOSE -> {
+                    closeFailure = closeActiveAccessLocked()
+                    closeFailure?.let { close -> writeFailure?.let { if (close !== it) it.addSuppressed(close) } }
+                }
+                SealChunk.CLEAR -> clearActiveRecordStateLocked()
+                SealChunk.DROP_EMPTY -> try {
+                    removeChunkLocked(record)
+                    clearActiveRecordStateLocked()
+                    record.pendingDelete = true
+                    tryDeleteRetiredRecordLocked(record)
+                } catch (error: Exception) {
+                    closeFailure?.let { if (it !== error) error.addSuppressed(it) }
+                    throw error
+                }
+                SealChunk.POISON -> {
+                    val error = checkNotNull(writeFailure)
+                    terminalStorageFailure = IOException("Persistent audio seal state is uncertain", error)
+                    throw error
+                }
+                SealChunk.CONTINUE -> pendingCaptureContinuationId = record.id
             }
-            clearActiveRecordStateLocked()
-            terminalStorageFailure = IOException("Persistent audio seal state is uncertain", error)
-            throw error
+            return 1L
         }
-        val closeFailure = closeActiveAccessLocked()
-        clearActiveRecordStateLocked()
-        if (continuingCapture) pendingCaptureContinuationId = record.id
-        return closeFailure
     }
 
     private fun clearActiveRecordStateLocked() {
+        // An uncertain, still-ACTIVE retirement also has a frozen source proof.
+        activeRecord?.let { if (it.state == ChunkState.ACTIVE) it.payloadChecksum = activePayloadCrc.value.toInt() }
         activeRecord = null
-        activePayloadCrc = CRC32()
         activeDurablePayloadBytes = 0L
         activeAppendBoundaryFailure = null
     }
@@ -3395,10 +3418,13 @@ internal class PersistentAudioChunkStore internal constructor(
                 record.channelCount, sampleFormatCode(record.sampleFormat), record.continuesPreviousChunk,
                 record.state.code.toInt(), record.payloadChecksum, record.payloadBytes, record.sampleFrames,
             )) throw IOException("Unable to encode chunk header")
-        record.headerGeneration = 1L
+        forceInitialChunkHeader(record, access)
+    }
 
+    private fun forceInitialChunkHeader(record: ChunkRecord, access: RandomAccessFile) {
+        record.headerGeneration = 1L
         access.seek(0L)
-        access.write(bytes)
+        access.write(chunkHeaderScratch.bytes)
         access.setLength(CHUNK_HEADER_BYTES.toLong())
         access.fd.sync()
         access.seek(CHUNK_HEADER_BYTES.toLong())
@@ -3413,6 +3439,11 @@ internal class PersistentAudioChunkStore internal constructor(
         val slot = CaptureWriter.advanceSlot(chunkSlotBytes, previous, record.state.code.toInt(),
             record.payloadChecksum, record.payloadBytes, record.sampleFrames)
         if (slot < 0) throw IOException("Unable to encode chunk checkpoint")
+        writeEncodedChunkSlotLocked(record, access, slot)
+    }
+
+    private fun writeEncodedChunkSlotLocked(record: ChunkRecord, access: RandomAccessFile?, slot: Int) {
+        val previous = record.headerGeneration
         record.headerGeneration = readLongLE(chunkSlotBytes, 0)
         fun write(file: RandomAccessFile) {
             file.seek(slot.toLong())
@@ -3537,7 +3568,7 @@ internal class PersistentAudioChunkStore internal constructor(
                 val codes = row.state.code.toInt() or (row.channelCount shl 8) or (sampleFormatCode(row.sampleFormat) shl 16)
                 packet.putInt(row.id.toInt()).putInt(codes)
                     .putLong(row.createdAtMillis).putLong(row.payloadBytes).putLong(row.sampleFrames)
-                    .putInt(row.sampleRate).putInt(row.payloadChecksum)
+                    .putInt(row.sampleRate).putInt(payloadChecksumLocked(row))
             }
         }.publish(chunks.size, indexGeneration, nextChunkId.toInt(), retentionReadBuffer)
         captureGapIndexPending = false
