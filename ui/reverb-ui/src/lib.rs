@@ -384,7 +384,7 @@ pub mod duration {
     const DAY: i32 = 86_400;
     const LAST_MINUTE: i32 = 999 * 60;
 
-    fn tile_floor(seconds: i32) -> i32 {
+    pub(crate) fn tile_floor(seconds: i32) -> i32 {
         match seconds.clamp(1, DAY) {
             n @ 1..=999 => n,
             n @ 1000..=LAST_MINUTE => (n / 60 * 60).max(999),

@@ -30,11 +30,16 @@ internal class TileCapacityLoad {
     }
 
     fun isCurrent(candidate: Request, liveRevision: Long?): Boolean =
-        request === candidate && candidate.revision == liveRevision
+        admit(candidate, liveRevision, 1) != 0
+
+    private fun admit(candidate: Request, liveRevision: Long?, maximum: Int): Int =
+        LibraryRouter.quickTileCapacity(request === candidate && liveRevision != null,
+            candidate.revision, liveRevision ?: 0L, maximum)
 
     fun finish(candidate: Request, liveRevision: Long?, capacities: TileCapacities): Boolean {
-        if (!isCurrent(candidate, liveRevision)) return false
-        wheelMaximum = quickTileRepresentableSeconds(capacities.maximumSeconds)
+        val admittedMaximum = admit(candidate, liveRevision, capacities.maximumSeconds)
+        if (admittedMaximum == 0) return false
+        wheelMaximum = admittedMaximum
         if (visible != capacities) visible = capacities
         readyRevision = candidate.revision
         return true
@@ -46,21 +51,41 @@ internal class TileCapacityLoad {
 
 /** Drafts and accepted mutations belong to the Settings screen, not a recycled lazy item. */
 internal class QuickSettingsTileEditorTarget {
-    internal var buffer = ReverbService.BufferSlot.LOOPING
-        private set
-    internal var seconds = DEFAULT_QUICK_SAVE_SECONDS
-    internal var busy = false
-    internal var editRevision = 0L
-    private var wheelOwnerInitialized = false
-    private var lastWheelParentRevision = 0L
-    private var lastWheelEditRevision = 0L
-    private var wheelRevision = 0L
+    // Native creation-frame wire. Only scalar projection and test setup use
+    // these accessors; edit admission and gesture generations live in Rust.
+    private val draft = longArrayOf(LOOPING or DEFAULT_QUICK_SAVE_SECONDS.toLong(), 0L, 0L, 0L, 0L)
+    internal val buffer get() = if (draft[0] and LOOPING == 0L)
+        ReverbService.BufferSlot.ONE_SHOT else ReverbService.BufferSlot.LOOPING
+    internal var seconds: Int
+        get() = draft[0].toInt()
+        set(value) { draft[0] = (draft[0] and SECONDS.inv()) or (value.toLong() and SECONDS) }
+    internal var busy: Boolean
+        get() = draft[0] and BUSY != 0L
+        set(value) { draft[0] = if (value) draft[0] or BUSY else draft[0] and BUSY.inv() }
+    internal var editRevision: Long
+        get() = draft[1]
+        set(value) { draft[1] = value }
 
-    internal fun selectBuffer(selected: ReverbService.BufferSlot): Boolean {
-        if (busy || buffer == selected) return false
-        buffer = selected
-        editRevision++
-        return true
+    internal fun selectBuffer(selected: ReverbService.BufferSlot): Boolean =
+        edit(0, value = selected.storageCode.toInt())
+
+    internal fun changeSeconds(seconds: Int, maximum: Int, parentRevision: Long): NotificationDurationCommit? =
+        if (edit(1, seconds, maximum, parentRevision)) NotificationDurationCommit(seconds, draft[4]) else null
+
+    internal fun wheelOwner(parentRevision: Long): Long {
+        // An unchanged native receipt needs no JNI on a view rebind.
+        if (draft[0] and WHEEL_RECEIPT == 0L || draft[2] != parentRevision || draft[3] != draft[1]) {
+            check(edit(2, parent = parentRevision))
+        }
+        return draft[4]
+    }
+
+    internal fun beginSave(ready: Boolean): Boolean = edit(3, facts = if (ready) 1 else 0)
+
+    private fun edit(op: Int, value: Int = 0, maximum: Int = 0, parent: Long = 0L, facts: Int = 0): Boolean {
+        val result = LibraryRouter.quickTileDraft(draft, op, value, maximum, parent, facts)
+        check(result >= 0)
+        return result != 0
     }
 
     /** Only values cross Activity recreation; each replacement gets new edit/gesture ownership. */
@@ -70,32 +95,22 @@ internal class QuickSettingsTileEditorTarget {
     )
 
     companion object {
+        private const val SECONDS = 0xffff_ffffL
+        private const val LOOPING = 1L shl 32
+        private const val BUSY = 1L shl 33
+        private const val WHEEL_RECEIPT = 1L shl 34
+
         internal fun restoreDraft(saved: List<Any>): QuickSettingsTileEditorTarget? = runCatching {
             require(saved.size == 4 && saved[0] == 1)
-            val buffer = requireNotNull(ReverbService.BufferSlot.fromStorageCode(saved[1] as Int))
+            val buffer = saved[1] as Int
             val seconds = saved[2] as Int
-            require(seconds in 1..86_400 && quickTileRepresentableSeconds(seconds) == seconds)
-            // Older versions saved edits of existing definitions here. Never restore one as a
-            // new tile or reintroduce an editing action after an update/recreation.
+            val target = QuickSettingsTileEditorTarget()
+            require(target.edit(4, seconds, buffer))
+            // Older versions stored an existing tile id here. Never restore
+            // an edit as a new tile.
             require(saved[3] == "")
-            QuickSettingsTileEditorTarget().also {
-                it.buffer = buffer
-                it.seconds = seconds
-            }
+            target
         }.getOrNull()
-    }
-
-    internal fun wheelOwner(parentRevision: Long): Long {
-        val currentEditRevision = editRevision
-        if (!wheelOwnerInitialized || lastWheelParentRevision != parentRevision ||
-            lastWheelEditRevision != currentEditRevision
-        ) {
-            wheelOwnerInitialized = true
-            lastWheelParentRevision = parentRevision
-            lastWheelEditRevision = currentEditRevision
-            wheelRevision++
-        }
-        return wheelRevision
     }
 }
 

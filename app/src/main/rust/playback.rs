@@ -577,3 +577,77 @@ mod service_tests {
         trace(3, false, &[], &fresh);
     }
 }
+
+// Low two bits are the worker-visible phase. Higher bits are exact Android
+// handle effects. There is no JNI call on attach, revoke, publication or PCM.
+const fn scrub_lease_table() -> [u8; 64] {
+    let mut table = [0; 64];
+    let mut i = 0;
+    while i < 32 {
+        let phase = (i & 3) as u8;
+        let active = phase & 1 != 0;
+        let matching = i & 4 != 0;
+        table[i] = match i / 8 {
+            0 if active && matching => phase | (1 << 2), // attach exact registration
+            0 => phase | (2 << 2), // retire/quiet incoming registration, not the owner
+            1 if matching => phase | (3 << 2), // detach without requesting quiet
+            2 if active => phase | 2, // matching playback acknowledged suspension
+            3 if active => (phase & !1) | (4 << 2), // revoke before retiring current registration
+            _ => phase,
+        };
+        i += 1;
+    }
+    table[33] = 1; // published full key has value identity
+    table[40 + 13] = 1; // prepared, live, same generation and intent revision
+    table[63] = 1; // service teardown does not own an independent retained cursor
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_PlaybackWire_scrubLeaseTable"]
+unsafe extern "system" fn scrub_lease_policy(env: Env, _: Object) -> Object {
+    let j = &**env;
+    let table = scrub_lease_table();
+    let out = (j.new_byte_array)(env, table.len() as i32);
+    if !out.is_null() {
+        (j.set_byte_region)(env, out, 0, table.len() as i32, table.as_ptr().cast());
+    }
+    out
+}
+
+#[cfg(test)]
+mod scrub_lease_tests {
+    use super::scrub_lease_table;
+
+    #[test]
+    fn every_lease_transition_preserves_revocation_and_handle_identity() {
+        let table = scrub_lease_table();
+        for phase in 0..4 {
+            for same in [false, true] {
+                let active = phase & 1 != 0;
+                let step = |event: usize| table[event * 8 + phase + if same { 4 } else { 0 }];
+                assert_eq!(step(0), phase as u8 + if active && same { 4 } else { 8 });
+                assert_eq!(step(1), phase as u8 + if same { 12 } else { 0 });
+                assert_eq!(step(2), if active { phase as u8 | 2 } else { phase as u8 });
+                assert_eq!(step(3), if active { (phase as u8 & !1) | 16 } else { phase as u8 });
+            }
+        }
+
+        // A revocation never permits a later acknowledgement or attachment.
+        let suspended = table[16 + 1] & 3;
+        let retired = table[24 + suspended as usize] & 3;
+        assert_eq!(retired, 2);
+        assert_eq!(table[4 + retired as usize] >> 2, 2);
+        assert_eq!(table[16 + retired as usize], retired);
+    }
+
+    #[test]
+    fn a_live_publication_cannot_adopt_retained_or_stale_authority() {
+        let table = scrub_lease_table();
+        assert_eq!(&table[32..34], &[0, 1]);
+        for facts in 0..16 {
+            let exact = facts & 7 == 5 && facts & 8 != 0;
+            assert_eq!(table[40 + facts], exact as u8);
+        }
+        assert_eq!(&table[62..64], &[0, 1]);
+    }
+}

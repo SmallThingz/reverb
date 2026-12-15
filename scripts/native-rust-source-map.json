@@ -143,14 +143,20 @@
       ]
     },
     "src/main/java/app/smallthingz/reverb/QuickSettingsTilesControls.kt": {
-      "compiled_sha256": "28a14808e9fe0b5e431d7f68c7e9ef9ad8205ddb26210ede3e7c8fa0e274ef2f",
+      "compiled_sha256": "db90af85a0797450396b47a9901f863f7d31770b9aef1b9957ad576f69f44afb",
       "inverse": [
         [31, 31, "\nimport smallthingz.ui.runtime.getValue\nimport smallthingz.ui.runtime.mutableIntStateOf\nimport smallthingz.ui.runtime.mutableLongStateOf\nimport smallthingz.ui.runtime.mutableStateOf\nimport smallthingz.ui.runtime.setValue\n"],
         [732, 946, "    private var readyRevision by mutableStateOf<Long?>(null)\n    var visible by mutableStateOf<TileCapacities?>(null)\n"],
-        [1404, 1540, "        visible = capacities\n"],
-        [1889, 1948, "    internal var buffer by mutableStateOf(ReverbService.BufferSlot.LOOPING)\n"],
-        [1968, 2087, "    internal var seconds by mutableIntStateOf(DEFAULT_QUICK_SAVE_SECONDS)\n    internal var busy by mutableStateOf(false)\n    internal var editRevision by mutableLongStateOf(0L)\n"],
-        [4887, 5131, "    private var pendingDraft by mutableStateOf(restored)\n    internal var target by mutableStateOf<QuickSettingsTileEditorTarget?>(null)\n    internal var deleting by mutableStateOf<QuickSettingsTileDeleteTarget?>(null)\n    internal var deletingBusy by mutableStateOf(false)\n    internal var pinning by mutableStateOf<Any?>(null)\n"]
+        [1178, 1458, "        request === candidate && candidate.revision == liveRevision\n"],
+        [1554, 1784, "        if (!isCurrent(candidate, liveRevision)) return false\n        visible = capacities\n"],
+        [2133, 2952, "    internal var buffer by mutableStateOf(ReverbService.BufferSlot.LOOPING)\n        private set\n    internal var seconds by mutableIntStateOf(DEFAULT_QUICK_SAVE_SECONDS)\n    internal var busy by mutableStateOf(false)\n    internal var editRevision by mutableLongStateOf(0L)\n    private var wheelOwnerInitialized = false\n    private var lastWheelParentRevision = 0L\n    private var lastWheelEditRevision = 0L\n    private var wheelRevision = 0L\n"],
+        [2953, 3980, "    internal fun selectBuffer(selected: ReverbService.BufferSlot): Boolean {\n        if (busy || buffer == selected) return false\n        buffer = selected\n        editRevision++\n        return true\n"],
+        [4301, 4492, ""],
+        [4646, 4687, "            val buffer = requireNotNull(ReverbService.BufferSlot.fromStorageCode(saved[1] as Int))\n"],
+        [4729, 4954, "            require(seconds in 1..86_400 && quickTileRepresentableSeconds(seconds) == seconds)\n            // Older versions saved edits of existing definitions here. Never restore one as a\n            // new tile or reintroduce an editing action after an update/recreation.\n"],
+        [4990, 5009, "            QuickSettingsTileEditorTarget().also {\n                it.buffer = buffer\n                it.seconds = seconds\n            }\n"],
+        [5031, 5031, "    }\n\n    internal fun wheelOwner(parentRevision: Long): Long {\n        val currentEditRevision = editRevision\n        if (!wheelOwnerInitialized || lastWheelParentRevision != parentRevision ||\n            lastWheelEditRevision != currentEditRevision\n        ) {\n            wheelOwnerInitialized = true\n            lastWheelParentRevision = parentRevision\n            lastWheelEditRevision = currentEditRevision\n            wheelRevision++\n        }\n        return wheelRevision\n"],
+        [5895, 6139, "    private var pendingDraft by mutableStateOf(restored)\n    internal var target by mutableStateOf<QuickSettingsTileEditorTarget?>(null)\n    internal var deleting by mutableStateOf<QuickSettingsTileDeleteTarget?>(null)\n    internal var deletingBusy by mutableStateOf(false)\n    internal var pinning by mutableStateOf<Any?>(null)\n"]
       ]
     },
     "src/main/java/app/smallthingz/reverb/RangeExportEditor.kt": {

@@ -142,3 +142,27 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_editSettings
     ((**env).set_long_region)(env, storage, 0, size, frame.as_ptr());
     result
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_quickTileDraft(
+    env: Env, _: Object, storage: Object, op: i32, value: i32, maximum: i32, parent: i64, facts: i32,
+) -> i32 {
+    use reverb_ui::quick_tiles::creation::{dispatch, WORDS};
+    let table = &**env;
+    if storage.is_null() || (table.get_array_length)(env, storage) != WORDS as i32 { return -1; }
+    let mut frame = [0; WORDS];
+    (table.get_long_region)(env, storage, 0, WORDS as i32, frame.as_mut_ptr());
+    if (table.exception_check)(env) != 0 { return -1; }
+    let previous = frame;
+    let result = dispatch(&mut frame, op, value, maximum, parent, facts);
+    if previous != frame {
+        (table.set_long_region)(env, storage, 0, WORDS as i32, frame.as_ptr());
+    }
+    result
+}
+
+route!(Java_app_smallthingz_reverb_LibraryRouter_quickTileCapacity(matches: u8, revision: i64, live: i64, maximum: i32) -> i32,
+    reverb_ui::quick_tiles::creation::loaded_maximum(matches != 0, revision, live, maximum));
+route!(Java_app_smallthingz_reverb_LibraryRouter_quickTileFresh(seconds: i32, maximum: i32, retained: f64, prior_maximum: i32,
+    prior_retained: f64, facts: i32) -> i64,
+    reverb_ui::quick_tiles::creation::fresh(seconds, maximum, retained, prior_maximum, prior_retained, facts));

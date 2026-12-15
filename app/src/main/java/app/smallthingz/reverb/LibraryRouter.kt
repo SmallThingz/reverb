@@ -50,6 +50,10 @@ internal object LibraryRouter {
     external fun homeSnapshot(connection: Long, current: Long, generation: Long, latest: Long, facts: Int): Int
     external fun navigate(state: Long, event: Int, target: Int, a: Float, b: Float): Long
     external fun duration(event: Int, value: Int, maximum: Int, flags: Int): Int
+    external fun quickTileDraft(frame: LongArray, op: Int, value: Int, maximum: Int, parent: Long, facts: Int): Int
+    external fun quickTileCapacity(matches: Boolean, revision: Long, live: Long, maximum: Int): Int
+    external fun quickTileFresh(seconds: Int, maximum: Int, retained: Double, priorMaximum: Int,
+        priorRetained: Double, facts: Int): Long
     external fun retentionAmount(size: Boolean, value: Double): Long
     external fun retentionForm(facts: Int, rate: Int, frame: Int, first: Int, looping: Int,
         firstBytes: Long, loopBytes: Long): Int

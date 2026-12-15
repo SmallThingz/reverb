@@ -352,13 +352,9 @@ internal class NativeQuickTileInlineOwner(
     fun changeSeconds(seconds: Int): NotificationDurationCommit? {
         val revision = admission()
         if (!chrome().enabled || revision == null || capacityLoad.ready(revision) == null) return null
-        // The binding already applied wire quantization and the admitted wheel maximum.
-        if (seconds !in 1..capacityLoad.wheelMaximum) return null
-        target.editRevision++
-        target.seconds = seconds
+        val result = target.changeSeconds(seconds, capacityLoad.wheelMaximum, revision) ?: return null
         shortened = null
         message = null
-        val result = NotificationDurationCommit(target.seconds, target.wheelOwner(revision))
         // The wheel publishes after committing its binding, never rebind it mid-commit.
         return result
     }
@@ -368,11 +364,10 @@ internal class NativeQuickTileInlineOwner(
     fun save() {
         if (durationInteraction.pending) return
         val revision = admission() ?: return
-        if (target.busy || capacityLoad.ready(revision) == null) return
+        if (!target.beginSave(capacityLoad.ready(revision) != null)) return
         val buffer = target.buffer
         val seconds = target.seconds
         val confirmed = shortened
-        target.busy = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             withContext(NonCancellable) {
                 try {
@@ -387,24 +382,27 @@ internal class NativeQuickTileInlineOwner(
                     val refresh = capacityLoad.begin(revision)!!
                     capacityLoad.finish(refresh, admission(), freshCapacities)
                     val fresh = freshCapacities.forBuffer(buffer)
-                    // Positive retained time truncates to whole seconds for both
-                    // comparison and display. Confirmation compares the exact snapshot.
-                    val retained = fresh.retainedSeconds?.toInt() ?: -1
-                    val review = if (confirmed == fresh) TILES + 3 else TILES + 2
-                    when (LibraryRouter.duration(review, seconds, fresh.maximumSeconds, retained)) {
+                    val facts = (if (fresh.retainedSeconds != null) 1 else 0) or
+                        (if (confirmed != null) 2 else 0) or (if (confirmed?.retainedSeconds != null) 4 else 0)
+                    val plan = LibraryRouter.quickTileFresh(seconds, fresh.maximumSeconds, fresh.retainedSeconds ?: 0.0,
+                        confirmed?.maximumSeconds ?: 0, confirmed?.retainedSeconds ?: 0.0, facts)
+                    require(plan >= 0) { "Tile duration must use whole minutes or hours" }
+                    val kind = plan.toInt()
+                    val value = (plan shr 32).toInt()
+                    when (kind) {
                         1 -> message = context.getString(
                             R.string.tiles_ui_maximum, formatDurationInput(fresh.maximumSeconds))
                         2 -> message = context.getString(R.string.tiles_ui_disabled_buffer)
                         3 -> {
                             shortened = fresh
                             message = context.getString(R.string.tiles_ui_shorter,
-                                if (retained < 1) context.getString(R.string.tiles_ui_less_than_second)
-                                else formatDurationInput(retained))
+                                if (value < 1) context.getString(R.string.tiles_ui_less_than_second)
+                                else formatDurationInput(value))
                         }
-                        4 -> {
-                            val (amount, unit) = quickTileAmountAndUnit(seconds)
+                        in 4..6 -> {
+                            val unit = QuickSaveUnit.entries[kind - 4]
                             withContext(Dispatchers.IO) {
-                                QuickSaveTileOptions.create(context.applicationContext, buffer, amount, unit)
+                                QuickSaveTileOptions.create(context.applicationContext, buffer, value, unit)
                             }
                             if (owner.target === target) owner.target = null
                             AppFeedbackCenter.post(context.getString(R.string.tiles_ui_saved))

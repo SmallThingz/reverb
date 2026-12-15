@@ -963,3 +963,109 @@ unsafe extern "system" fn seal_chunk_jni(
         (((**env).exception_check)(env) == 0).then_some(slot)
     }).is_some())
 }
+
+// A live row may leave the timeline only after its exact identity-bound
+// retirement marker is visible. A failed parent sync changes admission, not
+// membership. In contrast, a failed tail identity check rolls back the marker.
+#[repr(i64)]
+enum RetireLive {
+    Tail,
+    Verify,
+    HasActivePayload,
+    Seal,
+    Marker,
+    Close,
+    Remove,
+    Rollback,
+    RollbackFailed,
+    CloseFailure,
+    Pending,
+    KeepBarrier,
+    ClearBarrier,
+    HasLease,
+    Remember,
+    Delete,
+    Report,
+}
+
+fn retire_live(kind: i32, call: impl Fn(RetireLive) -> Option<i64>) -> Option<i32> {
+    use RetireLive::*;
+    let tail = match kind {
+        0 | 1 => false,
+        2 => true,
+        _ => return None,
+    };
+    if tail && call(Tail)? == 0 { return Some(0); }
+    if kind != 0 { call(Verify)?; }
+    if !tail && call(HasActivePayload)? != 0 {
+        // Preserve any active seal exception until marker admission resolves.
+        call(Seal)?;
+    }
+    let durable = call(Marker)? != 0;
+    call(Close)?;
+    if call(Remove)? == 0 {
+        if !tail { return None; }
+        if call(Rollback)? == 0 {
+            call(RollbackFailed)?;
+            return None;
+        }
+        call(CloseFailure)?;
+        return Some(0);
+    }
+    call(Pending)?;
+    if durable {
+        call(ClearBarrier)?;
+        if call(HasLease)? == 0 { call(Delete)?; } else { call(Remember)?; }
+    } else {
+        call(KeepBarrier)?;
+        call(Remember)?;
+    }
+    call(Report)?;
+    Some(1)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_retireLive"]
+unsafe extern "system" fn retire_live_jni(env: Env, _: Object, kind: i32, owner: Object) -> i32 {
+    let Some(io) = Effects::new(env, owner) else { return -1 };
+    retire_live(kind, |stage| io.send(stage as i64, 0)).unwrap_or(-1)
+}
+
+#[repr(i64)]
+enum RetryMarker { WorkerOwned, Remove }
+
+fn retry_markers(
+    ids: &[i32], preserve_worker: bool, call: &impl Fn(RetryMarker, i64) -> Option<i64>,
+) -> Option<()> {
+    for &bits in ids {
+        let id = i64::from(bits as u32);
+        // Failed maintenance keeps its exact retired owner. Normal
+        // checkpoint/seal may retry only independent stale-id obligations.
+        if (!preserve_worker || call(RetryMarker::WorkerOwned, id)? == 0)
+            && call(RetryMarker::Remove, id)? != 1
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_retryMarkers"]
+unsafe extern "system" fn retry_markers_jni(
+    env: Env, _: Object, pending: Object, count: i32, preserve_worker: u8, owner: Object,
+) -> u8 {
+    let j = &**env;
+    if pending.is_null() || count < 0 || count > (j.get_array_length)(env, pending) { return 0; }
+    if count == 0 { return 1; }
+    let Some(io) = Effects::new(env, owner) else { return 0 };
+    u8::from((|| {
+        let mut tile = [0i32; 64];
+        let call = |step: RetryMarker, id| io.send(step as i64, id);
+        for first in (0..count).step_by(tile.len()) {
+            let rows = i32::min(count - first, tile.len() as i32);
+            (j.get_int_region)(env, pending, first, rows, tile.as_mut_ptr());
+            if (j.exception_check)(env) != 0 { return None; }
+            retry_markers(&tile[..rows as usize], preserve_worker != 0, &call)?;
+        }
+        Some(())
+    })().is_some())
+}

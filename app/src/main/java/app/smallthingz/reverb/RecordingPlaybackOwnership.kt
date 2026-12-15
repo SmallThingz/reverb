@@ -29,6 +29,7 @@ internal object PlaybackWire {
         DESTROYED, PUBLISH_TERMINAL, STOP_FOREGROUND, CANCEL_NOTICE, STOP_SERVICE,
         RETAINED_PAUSE, MARK_DESTROYED, DETACH_SERVICE, CANCEL_SCOPE, UNREGISTER_NOISY, PAUSE_CURRENT,
     }
+    external fun scrubLeaseTable(): ByteArray
     external fun service(event: Int, option: Boolean, effects: java.util.function.IntUnaryOperator)
 }
 

@@ -13,6 +13,9 @@ import app.smallthingz.reverb.CaptureWriter.SealChunk
 import app.smallthingz.reverb.CaptureWriter.Recovery
 import app.smallthingz.reverb.CaptureWriter.Reopen
 import app.smallthingz.reverb.CaptureWriter.Retirement
+import app.smallthingz.reverb.CaptureWriter.LiveRetirement
+import app.smallthingz.reverb.CaptureWriter.RetireLive
+import app.smallthingz.reverb.CaptureWriter.RetryMarker
 import app.smallthingz.reverb.CaptureWriter.Shrink
 import app.smallthingz.reverb.CaptureWriter.Truncate
 import smallthingz.ui.util.closePreservingPrimaryFailure
@@ -296,6 +299,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private val retiredDeletionClaims = HashMap<UInt, PendingRetiredDeletionClaim>()
     private val retirementTombstoneDurabilityPending = HashSet<UInt>()
     private val retirementTombstoneRemovalDurabilityPending = HashSet<UInt>()
+    private var markerRetryScratch: IntArray? = null
 
     private var directoryOwner: Closeable? = null
     private var directoryAdmission: DirectoryAdmission? = null
@@ -314,8 +318,8 @@ internal class PersistentAudioChunkStore internal constructor(
     private var retainedPayloadBytes = 0L
     private var retainedDurationSeconds = 0.0
     private var retainedDurationCompensation = 0.0
-    private var pendingOneShotRetentionTruncation = false
-    private var pendingLoopingRetentionTruncation = false
+    // Buffer direction never changes; only its one exact-boundary retry is live.
+    private var pendingRetentionTruncation = false
     private var deferredRetentionCleanup = false
 
     private var retentionMode = RetentionMode.SIZE
@@ -1136,10 +1140,7 @@ internal class PersistentAudioChunkStore internal constructor(
                     Effect.GRANT -> writerGrant = value
                     Effect.INTERIOR -> oneShotInterior = value
                     Effect.EXCEEDED -> return@effect retentionExceededLocked().bit()
-                    Effect.CLEAR_PENDING -> {
-                        pendingOneShotRetentionTruncation = false
-                        pendingLoopingRetentionTruncation = false
-                    }
+                    Effect.CLEAR_PENDING -> pendingRetentionTruncation = false
                     Effect.MARK_PENDING -> markRetentionMaintenancePendingLocked()
                     Effect.TRIM_LOOP -> return@effect cleanupRetentionLocked(exactBoundary = true).bit()
                     Effect.TRIM_SINGLE -> return@effect truncateOneShotRetentionLocked().bit()
@@ -2678,14 +2679,7 @@ internal class PersistentAudioChunkStore internal constructor(
             eligibleRetiredById.isNotEmpty())
 
     private fun markRetentionMaintenancePendingLocked() {
-        val needed = retentionValue > 0L && retentionExceededLocked()
-        if (overwriteOldest) {
-            pendingLoopingRetentionTruncation = needed
-            pendingOneShotRetentionTruncation = false
-        } else {
-            pendingOneShotRetentionTruncation = needed
-            pendingLoopingRetentionTruncation = false
-        }
+        pendingRetentionTruncation = retentionValue > 0L && retentionExceededLocked()
     }
 
     private fun cleanupRetentionAfterCaptureLocked(): Boolean {
@@ -2700,8 +2694,9 @@ internal class PersistentAudioChunkStore internal constructor(
         applyOneShotRetentionLocked(deferred = false) == RetentionStepOutcome.PROGRESSED
 
     private fun applyOneShotRetentionLocked(deferred: Boolean): RetentionStepOutcome {
-        if (overwriteOldest || retentionValue <= 0L || !retentionExceededLocked()) {
-            if (!deferred) pendingOneShotRetentionTruncation = false
+        if (overwriteOldest) return RetentionStepOutcome.BLOCKED
+        if (retentionValue <= 0L || !retentionExceededLocked()) {
+            if (!deferred) pendingRetentionTruncation = false
             return RetentionStepOutcome.BLOCKED
         }
         finalizeActiveLocked()
@@ -2745,7 +2740,7 @@ internal class PersistentAudioChunkStore internal constructor(
                     if (arg.toInt() > 0) partial = newest.next()
                 }
                 Shrink.PIN -> return if (rangeProtectedLocked(requireNotNull(partial))) 1 else 0
-                Shrink.MARK -> pendingOneShotRetentionTruncation = arg != 0L
+                Shrink.MARK -> pendingRetentionTruncation = arg != 0L
                 Shrink.RETIRE -> removeNewestChunkAndRetireLocked(single ?: checkNotNull(suffix)[arg.toInt()], deferred)
                 Shrink.SHORTEN -> truncateFinalizedChunkLocked(requireNotNull(partial), arg)
                 Shrink.REFRESH_TAIL -> lastWriteAtMillis = chunks.peekLast()?.let {
@@ -2954,7 +2949,7 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private fun cleanupRetentionLocked(exactBoundary: Boolean = pendingLoopingRetentionTruncation): Boolean =
+    private fun cleanupRetentionLocked(exactBoundary: Boolean = pendingRetentionTruncation): Boolean =
         overwriteOldest && applyLoopingRetentionLocked(exactBoundary, deferred = false) == RetentionStepOutcome.PROGRESSED
 
     private fun applyLoopingRetentionLocked(exact: Boolean, deferred: Boolean): RetentionStepOutcome {
@@ -2962,7 +2957,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val oldest = chunks.peekFirst()
         val cut = currentLoopCut(oldest, exact)
         if (cut == 0L || cut == CaptureWriter.ACTIVE_BOUNDARY) {
-            if (!deferred) pendingLoopingRetentionTruncation = exact && cut == CaptureWriter.ACTIVE_BOUNDARY
+            if (!deferred) pendingRetentionTruncation = exact && cut == CaptureWriter.ACTIVE_BOUNDARY
             return RetentionStepOutcome.BLOCKED
         }
         val code = CaptureWriter.shrink(writerMode, retentionValue, cut, deferred, exact, null,
@@ -2987,10 +2982,10 @@ internal class PersistentAudioChunkStore internal constructor(
         override fun applyAsLong(op: Long, arg: Long): Long {
             when (Shrink.entries[op.toInt()]) {
                 Shrink.ACTIVE_SYNC -> return if (activeRecord?.payloadBytes?.let { it > activeDurablePayloadBytes } == true) 1 else 0
-                Shrink.PENDING -> return if (pendingLoopingRetentionTruncation) 1 else 0
+                Shrink.PENDING -> return if (pendingRetentionTruncation) 1 else 0
                 Shrink.PIN -> return if (rangeProtectedLocked(requireNotNull(oldest))) 1 else 0
                 Shrink.FORCE_ACTIVE -> syncActivePayloadLocked()
-                Shrink.MARK -> pendingLoopingRetentionTruncation = arg != 0L
+                Shrink.MARK -> pendingRetentionTruncation = arg != 0L
                 Shrink.RETIRE -> removeFirstChunkForRetentionLocked(failOnCleanupError = arg != 0L)
                 Shrink.SHORTEN -> requireNotNull(oldest).let { truncateFinalizedChunkLocked(it, it.payloadBytes - arg, arg) }
                 Shrink.NEXT -> {
@@ -3040,104 +3035,83 @@ internal class PersistentAudioChunkStore internal constructor(
         )
     }
 
-    private fun removeFirstChunkForRetentionLocked(failOnCleanupError: Boolean = false): ChunkRecord {
-        val record = chunks.getFirst()
-        requireFinalizedChunkPayloadIntegrityLocked(record)
-        return removeFirstChunkAndRetireLocked(failOnCleanupError)
-    }
+    private fun removeFirstChunkForRetentionLocked(failOnCleanupError: Boolean = false) =
+        retireHeadLocked(LiveRetirement.TRIM_HEAD, failOnCleanupError)
 
-    private fun removeFirstChunkAndRetireLocked(failOnCleanupError: Boolean = false): ChunkRecord {
+    private fun removeFirstChunkAndRetireLocked(failOnCleanupError: Boolean = false) =
+        retireHeadLocked(LiveRetirement.CLEAR_HEAD, failOnCleanupError)
+
+    private fun retireHeadLocked(mode: LiveRetirement, strict: Boolean): ChunkRecord {
         val record = chunks.getFirst()
-        // A leased ACTIVE chunk must not later be mistaken for changed/uncertain audio.
-        // Seal its exact payload before durable retirement, without invalidating the lease.
-        val sealFailure = if (record === activeRecord && record.payloadBytes > 0L) {
-            try { finalizeActiveLocked(); null } catch (error: Exception) { error }
-        } else null
-        val durabilityFailure = try {
-            persistRetirementTombstoneLocked(record)
-        } catch (error: Exception) {
-            sealFailure?.let(error::addSuppressed)
-            throw error
-        }
-        val rawCloseFailure = if (record === activeRecord) {
-            closeActiveAccessLocked().also { clearActiveRecordStateLocked() }
-        } else {
-            null
-        }
-        val closeFailure = sealFailure?.also { first -> rawCloseFailure?.let(first::addSuppressed) } ?: rawCloseFailure
-        val removed = removeFirstChunkLocked()
-        check(removed === record) { "Unexpected chunk retirement ordering" }
-        retirePreparedRecordLocked(
-            record, tombstoneDurable = durabilityFailure == null, failOnCleanupError = failOnCleanupError,
-        )
-        retirementFailureLocked(record, durabilityFailure, closeFailure)?.let { throw it }
+        check(LiveRetirementIo(record, mode, strict).run())
         return record
     }
 
-    private fun removeNewestChunkAndRetireLocked(
-        record: ChunkRecord,
-        failOnCleanupError: Boolean = false,
-    ): Boolean {
-        // Both retention callers retire the newest suffix. Do not search the whole timeline
-        // twice for each tail chunk while holding the capture-store monitor.
-        if (chunks.peekLast() !== record) return false
-        requireFinalizedChunkPayloadIntegrityLocked(record)
-        val durabilityFailure = persistRetirementTombstoneLocked(record)
-        val closeFailure = if (record === activeRecord) {
-            closeActiveAccessLocked().also { clearActiveRecordStateLocked() }
-        } else {
-            null
-        }
-        if (!removeNewestChunkLocked(record)) {
-            if (!deleteRetirementTombstoneLocked(record.id)) {
-                val rollbackFailure = IOException("Unable to roll back retirement marker for chunk ${record.id}")
-                closeFailure?.let(rollbackFailure::addSuppressed)
-                throw rollbackFailure
+    private fun removeNewestChunkAndRetireLocked(record: ChunkRecord, failOnCleanupError: Boolean = false): Boolean =
+        LiveRetirementIo(record, LiveRetirement.TRIM_TAIL, failOnCleanupError).run()
+
+    /** Bind JVM file/row effects to the exact live owner for this retirement. */
+    private inner class LiveRetirementIo(
+        private val record: ChunkRecord,
+        private val mode: LiveRetirement,
+        private val strict: Boolean,
+    ) : java.util.function.LongBinaryOperator {
+        private var sealFailure: Exception? = null
+        private var closeFailure: Exception? = null
+        private var durabilityFailure: Exception? = null
+
+        fun run(): Boolean {
+            return when (CaptureWriter.retireLive(mode.ordinal, this)) {
+                0 -> false
+                1 -> true
+                else -> throw IOException("Unable to settle live chunk retirement for ${record.id}")
             }
-            closeFailure?.let { throw it }
-            return false
         }
-        retirePreparedRecordLocked(
-            record, tombstoneDurable = durabilityFailure == null, failOnCleanupError = failOnCleanupError,
-        )
-        retirementFailureLocked(record, durabilityFailure, closeFailure)?.let { throw it }
-        return true
-    }
 
-    private fun retirementFailureLocked(
-        record: ChunkRecord,
-        durabilityFailure: Exception?,
-        closeFailure: Exception?,
-    ): Exception? {
-        val primary = durabilityFailure?.let { error ->
-            IOException(
-                "Retirement marker is visible but not durably synced for chunk ${record.id}",
-                error,
-            )
-        }
-        return when {
-            primary == null -> closeFailure
-            closeFailure == null -> primary
-            else -> primary.also { it.addSuppressed(closeFailure) }
-        }
-    }
-
-    private fun retirePreparedRecordLocked(
-        record: ChunkRecord,
-        tombstoneDurable: Boolean,
-        failOnCleanupError: Boolean = false,
-    ) {
-        record.pendingDelete = true
-        if (!tombstoneDurable) {
-            retirementTombstoneDurabilityPending += record.id
-            rememberRetiredRecordLocked(record)
-            return
-        }
-        retirementTombstoneDurabilityPending.remove(record.id)
-        if (record.refCount <= 0) {
-            tryDeleteRetiredRecordLocked(record, failOnCleanupError)
-        } else {
-            rememberRetiredRecordLocked(record)
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            fun Boolean.code() = if (this) 1L else 0L
+            when (RetireLive.entries[op.toInt()]) {
+                RetireLive.TAIL -> return (chunks.peekLast() === record).code()
+                RetireLive.VERIFY -> requireFinalizedChunkPayloadIntegrityLocked(record)
+                RetireLive.HAS_ACTIVE_PAYLOAD -> return (record === activeRecord && record.payloadBytes > 0L).code()
+                RetireLive.SEAL -> try { finalizeActiveLocked() } catch (error: Exception) { sealFailure = error }
+                RetireLive.MARKER -> {
+                    try {
+                        durabilityFailure = persistRetirementTombstoneLocked(record)
+                    } catch (error: Exception) {
+                        sealFailure?.let(error::addSuppressed)
+                        throw error
+                    }
+                    return (durabilityFailure == null).code()
+                }
+                RetireLive.CLOSE -> {
+                    val raw = if (record === activeRecord) closeActiveAccessLocked().also { clearActiveRecordStateLocked() }
+                        else null
+                    closeFailure = sealFailure?.also { first -> raw?.let(first::addSuppressed) } ?: raw
+                }
+                RetireLive.REMOVE -> {
+                    if (mode == LiveRetirement.TRIM_TAIL) return removeNewestChunkLocked(record).code()
+                    check(removeFirstChunkLocked() === record) { "Unexpected chunk retirement ordering" }
+                }
+                RetireLive.ROLLBACK -> return deleteRetirementTombstoneLocked(record.id).code()
+                RetireLive.ROLLBACK_FAILED -> throw IOException("Unable to roll back retirement marker for chunk ${record.id}")
+                    .also { rollback -> closeFailure?.let(rollback::addSuppressed) }
+                RetireLive.CLOSE_FAILURE -> closeFailure?.let { throw it }
+                RetireLive.PENDING -> record.pendingDelete = true
+                RetireLive.KEEP_BARRIER -> retirementTombstoneDurabilityPending += record.id
+                RetireLive.CLEAR_BARRIER -> retirementTombstoneDurabilityPending.remove(record.id)
+                RetireLive.HAS_LEASE -> return (record.refCount > 0).code()
+                RetireLive.REMEMBER -> rememberRetiredRecordLocked(record)
+                RetireLive.DELETE -> tryDeleteRetiredRecordLocked(record, strict)
+                RetireLive.REPORT -> {
+                    durabilityFailure?.let { cause ->
+                        throw IOException("Retirement marker is visible but not durably synced for chunk ${record.id}", cause)
+                            .also { error -> closeFailure?.let(error::addSuppressed) }
+                    }
+                    closeFailure?.let { throw it }
+                }
+            }
+            return 1
         }
     }
 
@@ -3169,14 +3143,11 @@ internal class PersistentAudioChunkStore internal constructor(
             if (deferredRetentionCleanup) {
                 markRetentionMaintenancePendingLocked()
             } else {
-                var changed = false
-                if (pendingOneShotRetentionTruncation) {
-                    changed = truncateOneShotRetentionLocked() || changed
+                if (pendingRetentionTruncation) {
+                    val changed = if (overwriteOldest) cleanupRetentionLocked(exactBoundary = true)
+                        else truncateOneShotRetentionLocked()
+                    if (changed) writeIndexLocked()
                 }
-                if (pendingLoopingRetentionTruncation) {
-                    changed = cleanupRetentionLocked(exactBoundary = true) || changed
-                }
-                if (changed) writeIndexLocked()
             }
         }
     }
@@ -3336,14 +3307,30 @@ internal class PersistentAudioChunkStore internal constructor(
     }
 
     private fun retryRetirementTombstoneRemovalDurabilityLocked(force: Boolean = false) {
-        val pending = retirementTombstoneRemovalDurabilityPending.toList()
-        for (id in pending) {
-            // A failed worker still owns this retired id. Service failure sealing/checkpoint
-            // must not retry its removal; unrelated stale-id barriers and terminal close remain mandatory.
-            if (deferredRetentionCleanup && !force && retiredById.containsKey(id)) continue
-            if (!deleteRetirementTombstoneLocked(id)) {
-                throw IOException("Unable to persist retirement marker removal for chunk id $id")
+        val size = retirementTombstoneRemovalDurabilityPending.size
+        if (size == 0) return
+        // Preserve the pre-pass order and membership across reentrant file effects.
+        // Borrow only a fixed scratch bank; a large exceptional replay does not retain it.
+        val ids = if (size <= 64) (markerRetryScratch ?: IntArray(64)).also { markerRetryScratch = null }
+            else IntArray(size)
+        var i = 0
+        for (id in retirementTombstoneRemovalDurabilityPending) ids[i++] = id.toInt()
+        try {
+            val ok = CaptureWriter.retryMarkers(ids, size, deferredRetentionCleanup && !force) { op, key ->
+                val id = key.toUInt()
+                when (RetryMarker.entries[op.toInt()]) {
+                    RetryMarker.WORKER_OWNED -> if (retiredById.containsKey(id)) 1L else 0L
+                    RetryMarker.REMOVE -> {
+                        if (!deleteRetirementTombstoneLocked(id)) {
+                            throw IOException("Unable to persist retirement marker removal for chunk id $id")
+                        }
+                        1L
+                    }
+                }
             }
+            if (!ok) throw IOException("Unable to replay retirement marker removals")
+        } finally {
+            if (ids.size == 64 && markerRetryScratch == null) markerRetryScratch = ids
         }
     }
 

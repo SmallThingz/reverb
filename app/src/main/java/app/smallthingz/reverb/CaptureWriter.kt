@@ -60,6 +60,14 @@ internal object CaptureWriter {
     external fun sealChunk(bytes: ByteArray, previous: Long, payload: Long, frames: Long,
         continuing: Boolean, io: java.util.function.LongBinaryOperator): Boolean
 
+    enum class LiveRetirement { CLEAR_HEAD, TRIM_HEAD, TRIM_TAIL }
+    enum class RetireLive {
+        TAIL, VERIFY, HAS_ACTIVE_PAYLOAD, SEAL, MARKER, CLOSE, REMOVE, ROLLBACK, ROLLBACK_FAILED,
+        CLOSE_FAILURE, PENDING, KEEP_BARRIER, CLEAR_BARRIER, HAS_LEASE, REMEMBER, DELETE, REPORT,
+    }
+    external fun retireLive(kind: Int, io: java.util.function.LongBinaryOperator): Int
+    enum class RetryMarker { WORKER_OWNED, REMOVE }
+    external fun retryMarkers(ids: IntArray, count: Int, preserveWorker: Boolean, io: java.util.function.LongBinaryOperator): Boolean
     enum class Retirement {
         PINNED, DEFER, RECOVER, PENDING_MARKER, FORCE_MARKER, CLEAR_BARRIER,
         EXISTING_CLAIM, FORCE_CHUNKS, SOURCE_STATE, REGULAR, PROOF, PRESERVE_SOURCE,
