@@ -143,6 +143,7 @@ impl Reader {
     }
     // Some(null) is a platform codec rejection (optional fields only). None
     // propagates any pending exception before *any* subsequent JNI operation.
+    #[inline(never)]
     unsafe fn call(&self, method: Object, args: &[Value]) -> Option<Object> {
         let j = &**self.env;
         let value = (j.call_object_method_a)(self.env, self.owner, method, args.as_ptr());
@@ -156,6 +157,7 @@ impl Reader {
     unsafe fn valid(&self, code: i32, id: Object) -> Option<()> {
         self.check(c"validId", c"(ILjava/lang/String;)Z", &[int(code), obj(id)])
     }
+    #[inline(never)]
     unsafe fn range(&self, start: i32, end: i32, op: Text) -> Option<Object> {
         self.call(self.text, &[obj(self.raw), int(start), int(end), int(op as i32)])
     }

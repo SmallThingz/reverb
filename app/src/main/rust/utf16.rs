@@ -1,5 +1,6 @@
 //! Native Android text borrowed for synchronous reads; decimal syntax matches Kotlin.
 use crate::jni::{Env, Object};
+use core::mem::MaybeUninit;
 
 pub(crate) fn blank(unit: u16) -> bool {
     // Kotlin Char.isWhitespace combines the JVM whitespace and space categories.
@@ -68,6 +69,40 @@ pub(crate) unsafe fn utf16_bounded<T>(
     max: usize,
     run: impl FnOnce(&[u16]) -> T,
 ) -> Option<T> {
+    let mut local = MaybeUninit::uninit();
+    let text = borrow(env, string, max, &mut local)?;
+    Some(run(text.units))
+}
+
+const LOCAL: usize = 384;
+
+// Keep string acquisition and release out of the monomorphized parsers. Each
+// nested read owns separate scratch and keeps its own JNI lease until return.
+struct Text<'a> {
+    units: &'a [u16],
+    env: Env,
+    owner: Object, // null for local scratch
+}
+
+impl Drop for Text<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if !self.owner.is_null() {
+            // ReleaseStringChars is valid even if a callback left an exception pending.
+            unsafe {
+                ((**self.env).release_string_chars)(self.env, self.owner, self.units.as_ptr())
+            }
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn borrow(
+    env: Env,
+    string: Object,
+    max: usize,
+    local: &mut MaybeUninit<[u16; LOCAL]>,
+) -> Option<Text<'_>> {
     if string.is_null() {
         return None;
     }
@@ -76,19 +111,25 @@ pub(crate) unsafe fn utf16_bounded<T>(
     if len < 0 || len as usize > max || len as usize > isize::MAX as usize / 2 {
         return None;
     }
-    if len == 0 {
-        return Some(run(&[]));
+    let mut text = Text {
+        units: &[],
+        env,
+        owner: core::ptr::null_mut(),
+    };
+    if len as usize > LOCAL {
+        let chars = (j.get_string_chars)(env, string, core::ptr::null_mut());
+        if chars.is_null() {
+            return None;
+        }
+        text.units = core::slice::from_raw_parts(chars, len as usize);
+        text.owner = string;
+    } else if len != 0 {
+        let scratch = local.write([0; LOCAL]);
+        (j.get_string_region)(env, string, 0, len, scratch.as_mut_ptr());
+        if (j.exception_check)(env) != 0 {
+            return None;
+        }
+        text.units = &scratch[..len as usize];
     }
-    let mut stack = [0u16; 384];
-    if len as usize <= stack.len() {
-        (j.get_string_region)(env, string, 0, len, stack.as_mut_ptr());
-        return ((j.exception_check)(env) == 0).then(|| run(&stack[..len as usize]));
-    }
-    let chars = (j.get_string_chars)(env, string, core::ptr::null_mut());
-    if chars.is_null() {
-        return None;
-    }
-    let result = run(core::slice::from_raw_parts(chars, len as usize));
-    (j.release_string_chars)(env, string, chars);
-    Some(result)
+    Some(text)
 }
