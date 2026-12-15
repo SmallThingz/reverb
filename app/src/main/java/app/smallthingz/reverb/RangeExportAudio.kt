@@ -916,7 +916,7 @@ internal class TimelineAudioPreviewController(
     }
 
     private var preparedRecording: RecordingEntity? = null
-    private var preparedReader: RecordingPcm16Reader? = null
+    @Volatile private var preparedReader: RecordingPcm16Reader? = null
     private var preparedReaderCleanup: ((Throwable) -> Unit)? = null
 
     fun prepareRecording(
@@ -1251,9 +1251,9 @@ internal class TimelineAudioPreviewController(
         cancelCurrent()
     }
 
-    fun stop() {
+    fun stop(discardTrimScratch: Boolean = false) {
         if (closed) return
-        cancelCurrent()
+        cancelCurrent(discardTrimScratch)
     }
 
     override fun close() {
@@ -1275,8 +1275,11 @@ internal class TimelineAudioPreviewController(
         return executeIfAccepted(executor, Runnable(block))
     }
 
-    private fun cancelCurrent(): Unit = timeShuttleStage(activeShuttleToken.get(), { PreviewShuttleStage.CANCEL_REQUEST }) {
-        generation.incrementAndGet()
+    private fun cancelCurrent(discardTrimScratch: Boolean = false): Unit = timeShuttleStage(
+        activeShuttleToken.get(), { PreviewShuttleStage.CANCEL_REQUEST },
+    ) {
+        val token = generation.incrementAndGet()
+        val exiting = if (discardTrimScratch) preparedReader else null
         playbackRuns.cancel()
         activeShuttleToken.set(0L)
         shuttleCommand.set(null)
@@ -1289,6 +1292,13 @@ internal class TimelineAudioPreviewController(
             }
         }
         if (owned != null) retireTrack(owned)
+        // Only a completed trim exit requests this. Wait behind the last borrowed read;
+        // a new gesture can revoke this optional cleanup without losing its own work.
+        if (exiting?.usesRawFlac == true && isCurrent(token)) {
+            executeIfAccepted(executor, Runnable {
+                if (isCurrent(token) && preparedReader === exiting) exiting.discardRawPreviewBlock()
+            })
+        }
     }
 
     private fun detachTrack(owned: PhysicalTrack) {

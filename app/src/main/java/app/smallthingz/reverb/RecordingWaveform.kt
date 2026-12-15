@@ -115,6 +115,9 @@ internal class RecordingPcm16Reader internal constructor(
     val channelCount: Int get() = layout.channelCount
     val isFlac: Boolean get() = flac != null
 
+    internal val usesRawFlac: Boolean get() = flac?.usesRawExtractor == true
+    internal fun discardRawPreviewBlock() { flac?.discardRawPreviewBlock() }
+
     /** Native-rate playback reads exact source frames; no neighboring resampler samples enter trim. */
     fun readFramesPcm16(firstFrame: Long, frameCount: Int): ByteArray {
         check(!closed) { "Recording PCM reader is closed" }

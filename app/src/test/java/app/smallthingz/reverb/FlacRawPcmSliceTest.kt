@@ -11,8 +11,13 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
@@ -71,6 +76,92 @@ class FlacRawPcmSliceTest {
             }
             assertEquals(1, FlacRawExtractorShadow.releases)
             assertTrue(source.channel.isOpen)
+        }
+    }
+
+    @Test fun onlyCurrentTrimExitReleasesRawScratchAndColdSeekReturnsTheSameFrames() {
+        for (channels in 1..2) {
+            val stride = channels * 2
+            val stream = ByteBuffer.allocate(34).apply {
+                putShort(16); putShort(16)
+                putLong(10, (8_000L shl 44) or ((channels - 1L) shl 41) or (15L shl 36) or 32L)
+            }
+            val file = folder.newFile().apply {
+                writeBytes(byteArrayOf(102, 76, 97, 67, -128, 0, 0, 34) + stream.array())
+            }
+            val original = ByteArray(32 * stride) { (it * 47 + 13).toByte() }
+            FlacRawExtractorShadow.channelCount = channels
+            FlacRawExtractorShadow.sampleRate = 8_000
+            FlacRawExtractorShadow.original = original
+            FlacRawExtractorShadow.releases = 0
+            RandomAccessFile(file, "r").use { source ->
+                val decoder = FlacPcmDecoder(source.channel, RecordingReadCleanup.Propagate)
+                val reader = RecordingPcm16Reader(source.channel, { true }, {}, decoder.info.pcmLayout, decoder)
+                val controller = TimelineAudioPreviewController()
+                fun field(name: String) = controller.javaClass.getDeclaredField(name).apply { isAccessible = true }
+                val pool = field("executor").get(controller) as ThreadPoolExecutor
+                val release = CountDownLatch(1)
+                try {
+                    field("preparedReader").set(controller, reader)
+                    fun read() = pool.submit<ByteArray> { reader.readFramesPcm16(18L, 3) }.get(5, TimeUnit.SECONDS)
+                    val baseline = read()
+                    assertArrayEquals(original.copyOfRange(18 * stride, 21 * stride), baseline)
+                    val warm = checkNotNull(FlacRawExtractorShadow.extractorArray)
+                    assertEquals(65536 * stride, warm.size)
+                    controller.stop()
+                    assertArrayEquals(baseline, read())
+                    assertEquals(1L, decoder.rawBlockDecodeCount)
+
+                    // Replay an already-taken stale task after the next generation starts.
+                    val busy = CountDownLatch(1)
+                    pool.execute { busy.countDown(); release.await() }
+                    assertTrue(busy.await(5, TimeUnit.SECONDS))
+                    repeat(64) {
+                        controller.stop(discardTrimScratch = true)
+                        assertEquals(1, pool.queue.size)
+                    }
+                    val stale = checkNotNull(pool.queue.poll())
+                    controller.stop()
+                    pool.execute(stale)
+                    release.countDown()
+                    assertArrayEquals(baseline, read())
+                    assertSame(warm, FlacRawExtractorShadow.extractorArray)
+                    assertEquals(1L, decoder.rawBlockDecodeCount)
+
+                    // An owner that was replaced in the same generation is not ours to clear.
+                    val readerField = field("preparedReader")
+                    val swapped = CountDownLatch(1)
+                    val resume = CountDownLatch(1)
+                    try {
+                        pool.execute { swapped.countDown(); resume.await() }
+                        assertTrue(swapped.await(5, TimeUnit.SECONDS))
+                        controller.stop(discardTrimScratch = true)
+                        readerField.set(controller, null)
+                        resume.countDown()
+                        pool.submit {}.get(5, TimeUnit.SECONDS)
+                        assertTrue(decoder.hasRetainedRawFrames(18L, 3L))
+                    } finally {
+                        resume.countDown()
+                        readerField.set(controller, reader)
+                    }
+
+                    controller.stop(discardTrimScratch = true)
+                    pool.submit {}.get(5, TimeUnit.SECONDS)
+                    assertFalse(decoder.hasRetainedRawFrames(18L, 3L))
+                    assertEquals(0, FlacRawExtractorShadow.releases)
+                    assertArrayEquals(baseline, read())
+                    assertNotSame(warm, FlacRawExtractorShadow.extractorArray)
+                    assertEquals(2L, decoder.rawBlockDecodeCount)
+                    assertArrayEquals(baseline, read())
+                    assertEquals(2L, decoder.rawBlockDecodeCount)
+                } finally {
+                    release.countDown()
+                    controller.close()
+                    assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS))
+                }
+                assertEquals(1, FlacRawExtractorShadow.releases)
+                assertTrue(source.channel.isOpen)
+            }
         }
     }
 

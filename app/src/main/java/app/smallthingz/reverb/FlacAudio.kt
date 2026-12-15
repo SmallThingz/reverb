@@ -334,7 +334,7 @@ internal class FlacPcmDecoder(
     private val extractor = MediaExtractor()
     private val codec: MediaCodec?
     // Keep the decoded block available for nearby waveform probes.
-    private val rawBuffer by lazy { ByteBuffer.allocate(65536 * info.channelCount * 2) }
+    private var rawBuffer: ByteBuffer? = null
     private var codecScratch: ByteArray? = null
     private var rawBlockStart = -1L
     private var rawBlockFrames = 0
@@ -454,6 +454,15 @@ internal class FlacPcmDecoder(
         }
     }
 
+    internal val usesRawExtractor: Boolean get() = codec == null
+
+    // Called on the serial preview owner between reads. Never mutate a borrowed slice.
+    internal fun discardRawPreviewBlock() {
+        rawBlockStart = -1L
+        rawBlockFrames = 0
+        rawBuffer = null
+    }
+
     internal fun hasRetainedRawFrames(start: Long, count: Long): Boolean =
         !(start == 0L && count == info.frameCount) && rawBlockStart >= 0L &&
             start >= rawBlockStart && count >= 0L &&
@@ -462,7 +471,7 @@ internal class FlacPcmDecoder(
     private fun readRawFrames(start: Long, count: Long, consume: (ByteArray, Int, Int) -> Unit) {
         val frameBytes = info.channelCount * 2
         // The maximum FLAC block has 65535 samples. Do not allocate from a supplied size.
-        val buffer = rawBuffer
+        val buffer = rawBuffer ?: ByteBuffer.allocate(65536 * frameBytes).also { rawBuffer = it }
         val block = buffer.array()
         // A partial read leaves its complete decoded block here. Nearby waveform probes can
         // reuse it, but a whole-file verification must still inspect the extractor's terminal.

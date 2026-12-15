@@ -300,7 +300,7 @@ internal class NativeRecordingInlinePlayerController(
             )
         }
 
-        fun releasePlayer() {
+        fun releasePlayer(exitingTrim: Boolean = false) {
             finishOrdinaryScrub()
             cancelPendingTrimStart()
             if (released) return
@@ -309,7 +309,7 @@ internal class NativeRecordingInlinePlayerController(
             fineSeekPreviewController.stopShuttle()
             fineSeekShuttleActive = false
             isScrubbing = false
-            fineSeekPreviewController.stop()
+            fineSeekPreviewController.stop(discardTrimScratch = exitingTrim && prepared && !disposed)
             prepared = false
             isPlaying = false
             if (trimMode) trimClock = stoppedTrimClock()
@@ -651,7 +651,7 @@ internal class NativeRecordingInlinePlayerController(
         fun leaveTrimMode() {
             if (!trimMode) return
             pauseInlinePlayback()
-            releasePlayer()
+            releasePlayer(exitingTrim = true)
             trimMode = false
             trimError = null
             released = false
@@ -1131,7 +1131,7 @@ internal class NativeRecordingInlinePlayerController(
             revokePendingWaveformRead()
             var failure = closePreservingPrimaryFailure(null, ::pauseForLifecycle)
             failure = closePreservingPrimaryFailure(failure, fineSeekPreviewController::close)
-            failure = closePreservingPrimaryFailure(failure, ::releasePlayer)
+            failure = closePreservingPrimaryFailure(failure) { releasePlayer() }
             failure = closePreservingPrimaryFailure(failure) { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
             failure = closePreservingPrimaryFailure(failure) { retireExpansion() }
             failure = closePreservingPrimaryFailure(failure, ::revokeResume)
