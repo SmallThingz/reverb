@@ -518,7 +518,7 @@ open class ReverbService : Service() {
                 error as? Exception ?: IOException("Queued PCM writer failed", error)) },
             onDispatchFailure = ::failCaptureWriterDispatch,
         )
-        exportWorkExecutor = Executors.newSingleThreadExecutor { runnable ->
+        exportWorkExecutor = idleRecordingExecutor { runnable ->
             Thread(runnable, THREAD_NAME_EXPORT_WORK).apply {
                 priority = Thread.NORM_PRIORITY
                 isDaemon = true
@@ -541,7 +541,7 @@ open class ReverbService : Service() {
                 isDaemon = true
             }
         }
-        bufferClearExecutor = Executors.newSingleThreadExecutor { runnable ->
+        bufferClearExecutor = idleRecordingExecutor { runnable ->
             Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 runnable.run()
