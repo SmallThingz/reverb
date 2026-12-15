@@ -862,6 +862,32 @@ pub unsafe extern "system" fn recording_tiles(env: Env, _: Object) -> Object {
     copy_policy(env, &tiles::REVERB_RECORDING_TILES)
 }
 
+// Exact visible Android policy; the legacy 477-byte table stays immutable.
+const fn tile_display_table() -> [u8; 64] {
+    let mut table = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        let raw_state = i & 7;
+        let state = if raw_state == 0 && i & 32 != 0 { 1 } else { raw_state };
+        if i & 16 != 0 {
+            let (status, tile) = match state {
+                0 => (1, 2),     // recording / active
+                1 | 2 => (2, 1), // stopped / inactive
+                3 => (3, 0),     // full / unavailable
+                _ => (4, 0),     // off / unavailable
+            };
+            table[i] = status | (tile << 3) | if i & 8 != 0 { 32 } else { 0 };
+        }
+        i += 1;
+    }
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_recordingTileDisplay"]
+pub unsafe extern "system" fn recording_tile_display(env: Env, _: Object) -> Object {
+    copy_policy(env, &tile_display_table())
+}
+
 // Buffered preparation has one producer and one worker. A callback may reject
 // before or after acquisition; failure owns delivery, not the prepared lease.
 // Leave an unclaimed lease attached until retire (even on a throwing receiver).

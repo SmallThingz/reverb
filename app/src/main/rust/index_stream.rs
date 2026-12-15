@@ -186,3 +186,92 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_readIndex(
         decode_with_work::<BLOCK>(env, input, len, supersede)
     }).unwrap_or(ptr::null_mut())
 }
+
+// The store owns both output files and the JVM owns the FileChannel. Rust
+// owns all publication decisions, including which failed move may fall back.
+#[repr(i32)]
+enum Publish {
+    Open, Inspect, Delete, Reopen, Collision, Pack, Checksum, Write,
+    Force, Close, Atomic, Replace, TooBig,
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_publishIndex(
+    env: Env, _: Object, count: i32, previous: i64, next: i32, reuse: Object, output: Object,
+) -> i64 {
+    use Publish::*;
+    use crate::capture_writer::reverb_writer_encode;
+    use crate::jni::critical;
+    let j = &**env;
+    if output.is_null() || count < 0 || previous < 0 {
+        return 0;
+    }
+    let class = (j.get_object_class)(env, output);
+    if class.is_null() { return 0; }
+    let apply = (j.get_method_id)(env, class, c"step".as_ptr(), c"([BIJ)I".as_ptr());
+    if apply.is_null() { return 0; }
+    let call = |step: Publish, bytes: Object, arg: i64| {
+        let args = [Value { object: bytes }, Value { int: step as i32 }, Value { long: arg }];
+        let n = (j.call_int_a)(env, output, apply, args.as_ptr());
+        ((j.exception_check)(env) == 0).then_some(n)
+    };
+    let effect = |step, arg| call(step, ptr::null_mut(), arg);
+    (|| {
+        let size = INDEX_HEADER as i64 + i64::from(count) * INDEX_ROW as i64 + INDEX_CRC as i64;
+        if size > i64::from(MAX_INDEX_BYTES) {
+            effect(TooBig, size)?;
+            return None;
+        }
+        let generation = previous.checked_add(1).unwrap_or(1);
+        if effect(Open, generation & 1)? == 0 {
+            if effect(Inspect, 0)? == 0 {
+                effect(Collision, 0)?;
+                return None;
+            }
+            effect(Delete, 0)?;
+            effect(Reopen, 0)?;
+        }
+
+        let capacity = (size as i32).min(BLOCK as i32);
+        let available = if reuse.is_null() { 0 } else { (j.get_array_length)(env, reuse) };
+        let (buffer, available) = if (capacity..=BLOCK as i32).contains(&available) {
+            (reuse, available)
+        } else {
+            ((j.new_byte_array)(env, capacity), capacity)
+        };
+        if buffer.is_null() { return None; }
+
+        let mut first = 0;
+        loop {
+            let header = if first == 0 { INDEX_HEADER } else { 0 };
+            let rows = ((available as usize - header - INDEX_CRC) / INDEX_ROW).min((count - first) as usize);
+            if rows != 0 {
+                call(Pack, buffer, rows as i64)?;
+            }
+            // A JVM array lease is limited to the pure in-place encoder.
+            // No checksum callback, FileChannel I/O or JNI while it is pinned.
+            let used = critical(env, buffer, true,
+                |p| reverb_writer_encode(p, available, first, count, generation, next as u32))?;
+            if used != (header + rows * INDEX_ROW) as i32 {
+                failure(env, c"java/io/IOException", c"Unable to serialize chunk index");
+                return None;
+            }
+            let crc = call(Checksum, buffer, i64::from(used))?;
+            first += rows as i32;
+            if first == count {
+                (j.set_byte_region)(env, buffer, used, INDEX_CRC as i32, crc.to_le_bytes().as_ptr().cast());
+                if (j.exception_check)(env) != 0 { return None; }
+                call(Write, buffer, i64::from(used + INDEX_CRC as i32))?;
+                break;
+            }
+            call(Write, buffer, i64::from(used))?;
+        }
+
+        effect(Force, 0)?;
+        effect(Close, 0)?;
+        if effect(Atomic, 0)? == 0 {
+            effect(Replace, 0)?;
+        }
+        Some(generation)
+    })().unwrap_or(0)
+}

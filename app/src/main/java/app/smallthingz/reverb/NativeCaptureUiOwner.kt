@@ -111,24 +111,36 @@ internal class NativeCaptureUiOwner(
     private val oneShotBlobController = NativeAudioBlobController()
     private val loopingBlobController = NativeAudioBlobController()
     private val latestBlobActivity = FloatArray(2)
-    private var pendingClearBuffer: BufferSlot? = null
+    // Persistent Rust state; Android retains only references, operation IDs and
+    // clock/coroutine leases. Low bits are also used for scratch-free rendering.
+    private var control = 0
+    private val pendingClearBuffer get() = BufferSlot.fromStorageCode((control and 3) - 1)
+    private val isPreparingRange get() = control and 4 != 0
+    private val rangeSavePending get() = control and 8 != 0
+    private val showExportClampDialog get() = control and 16 != 0
+
+    private fun step(event: Int, facts: Int = 0): Int {
+        val plan = LibraryRouter.route(0x484f0100 or event, control or (facts shl 7))
+        control = plan and 127
+        return plan
+    }
+
+    private fun BufferSlot.code() = storageCode.toInt() + 1
+    private fun captureFacts() = (if (service != null) 1 else 0) or
+        (if (serviceStateHydrated) 2 else 0) or (if (isSaving) 4 else 0)
     private var activeClearOperationId: Long? = null
     private var bufferClearStatus: BufferClearStatus? = null
-    private var showExportClampDialog = false
     private var clampWarningSeconds = 0f
     private var pendingExportRange: ExportRange? = null
     private var rangeSnapshot: ReverbService.TimelineSnapshot? = null
     private var rangeSnapshotBuffer: BufferSlot? = null
-    private var rangeSavePending = false
     private var pendingExportSnapshot: ReverbService.TimelineSnapshot? = null
-    private var isPreparingRange = false
     private var errorMessage: String? = null
     private var saveStatus: CaptureSaveStatus? = null
     private class Bookkeeping {
         var hasRecorderSelectionBaseline = false
         var latestListeningCommandGeneration = Long.MIN_VALUE
         var timelineSnapshotRequestGeneration = 0L
-        var pendingCustomRangeBuffer: BufferSlot? = null
         var activeSaveReceiver: SaveResultReceiver? = null
     }
     private val bookkeeping = Bookkeeping()
@@ -186,7 +198,7 @@ internal class NativeCaptureUiOwner(
                     bookkeeping.latestListeningCommandGeneration = Long.MIN_VALUE
                     serviceStateHydrated = false
                     replaceService(connectedService)
-                    connectedService.currentBufferClearStatus()?.takeIf { it.phase.isActive }?.let {
+                    connectedService.currentBufferClearStatus()?.takeIf { clearStatusPlan(it) == 0 }?.let {
                         activeClearOperationId = it.operationId
                         bufferClearStatus = it
                     }
@@ -316,10 +328,8 @@ internal class NativeCaptureUiOwner(
 
     private fun publish() {
         val previous = mutableState.value
-        if (previous.selectedBuffer != selectedBuffer) {
-            val pending = bookkeeping.pendingCustomRangeBuffer
-            if (pending != null && pending != selectedBuffer) invalidateTimelineSnapshotPreparation()
-        }
+        if (control and 96 != 0 && previous.selectedBuffer != selectedBuffer &&
+            step(16, selectedBuffer.code() shl 4) and RETIRE != 0) invalidateTimelineSnapshotPreparation()
         if (previous.body.activeBuffer != activeBuffer) {
             when (activeBuffer) {
                 BufferSlot.ONE_SHOT -> { latestBlobActivity[1] = 0f; loopingBlobController.clear() }
@@ -397,9 +407,8 @@ internal class NativeCaptureUiOwner(
 
     private fun invalidateTimelineSnapshotPreparation() {
         bookkeeping.timelineSnapshotRequestGeneration++
-        bookkeeping.pendingCustomRangeBuffer = null
+        step(3)
         rangeSnapshotBuffer = null
-        isPreparingRange = false
     }
     private fun canDisplaySaveFeedback(): Boolean = screenAlive.get() && callbacks.isSaveFeedbackVisible() &&
         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -412,9 +421,8 @@ internal class NativeCaptureUiOwner(
     private fun clearConnectedServiceState(markSavingAsCancelRequested: Boolean) {
         closeCaptureSnapshotsBestEffort(rangeSnapshot, pendingExportSnapshot)
         rangeSnapshot = null; rangeSnapshotBuffer = null
-        rangeSavePending = false
+        step(2)
         pendingExportSnapshot = null; pendingExportRange = null
-        showExportClampDialog = false; pendingClearBuffer = null
         activeClearOperationId = null; bufferClearStatus = null
         invalidateTimelineSnapshotPreparation()
         if (markSavingAsCancelRequested && isSaving) saveStatus = markExportCancelRequested(saveStatus)
@@ -488,29 +496,24 @@ internal class NativeCaptureUiOwner(
         val interval = (clock.plan ushr 10 and 1023).toLong()
         clearPoll = scope.launch {
             while (service === recorder && activeClearOperationId == operationId) {
-                val status = recorder.currentBufferClearStatus()
-                if (status?.operationId != operationId) {
-                    activeClearOperationId = null; bufferClearStatus = null
-                    requestRecorderState(recorder); publish()
-                    return@launch
-                }
+                val status = recorder.currentBufferClearStatus()?.takeIf { it.operationId == operationId }
+                val plan = clearStatusPlan(status)
                 bufferClearStatus = status
-                if (status.phase.isTerminal) {
+                if (plan and 2 != 0) {
+                    // A gone operation disowns before synchronous refresh; a
+                    // terminal receipt remains visible through that refresh.
+                    if (status == null) activeClearOperationId = null
                     requestRecorderState(recorder)
-                    when (status.phase) {
-                        BufferClearPhase.CANCELLED -> AppFeedbackCenter.post(resources.getString(R.string.clear_buffer_cancelled), FeedbackTone.INFO)
-                        BufferClearPhase.FAILED -> {
-                            val error = recorder.consumePendingError()
-                            if (error != null) errorMessage = error
-                            else if (errorMessage == null) errorMessage = resources.getString(R.string.clear_buffer_failed)
-                        }
-                        else -> Unit
+                    if (plan and 4 != 0)
+                        AppFeedbackCenter.post(resources.getString(R.string.clear_buffer_cancelled), FeedbackTone.INFO)
+                    if (plan and 8 != 0)
+                        errorMessage = recorder.consumePendingError() ?: errorMessage ?: resources.getString(R.string.clear_buffer_failed)
+                    if (status != null) {
+                        activeClearOperationId = null; bufferClearStatus = null
                     }
-                    activeClearOperationId = null; bufferClearStatus = null
-                    publish()
-                    return@launch
                 }
                 publish()
+                if (plan and 2 != 0) return@launch
                 delay(interval)
             }
         }
@@ -535,7 +538,7 @@ internal class NativeCaptureUiOwner(
 
     private fun activateBuffer(bufferSlot: BufferSlot) {
         val recorder = service
-        if (recorder != null && serviceStateHydrated && !isSaving) {
+        if (recorder != null && step(15, captureFacts()) and WORK != 0) {
             val action = captureBlobTapAction(bufferSlot, isListening, activeBuffer,
                 oneShotEnabled, oneShotFull, loopingEnabled)
             if (captureBlobCommandMaySubmit(action, recorder.canRetryCaptureConfiguration())) {
@@ -565,17 +568,15 @@ internal class NativeCaptureUiOwner(
     }
 
     private fun requestClearBuffer(slot: BufferSlot) {
-        if (captureServiceInteractionReady(service != null, serviceStateHydrated) &&
-            !isSaving && activeClearOperationId == null) {
-            pendingClearBuffer = slot; publish()
-        }
+        if (step(0, captureFacts() or (if (activeClearOperationId != null) 8 else 0) or
+                (slot.code() shl 4)) and WORK != 0) publish()
     }
-    fun dismissClearBuffer() { pendingClearBuffer = null; publish() }
+    fun dismissClearBuffer() { step(1); publish() }
     fun confirmClearBuffer() {
         val slot = pendingClearBuffer ?: return
         val recorder = service
         val id = recorder?.startClearBuffer(slot)
-        pendingClearBuffer = null
+        step(1)
         if (recorder == null || id == null) errorMessage = resources.getString(R.string.clear_buffer_failed)
         else {
             activeClearOperationId = id
@@ -603,10 +604,7 @@ internal class NativeCaptureUiOwner(
             setSaving = { isSaving = it; publish() },
             onStatus = {
                 saveStatus = it
-                if (it !is CaptureSaveStatus.Saving && rangeSavePending) {
-                    rangeSavePending = false
-                    rangeSnapshotBuffer = null
-                }
+                if (it !is CaptureSaveStatus.Saving) finishRangeSave()
                 publish()
             },
             onError = { errorMessage = it; publish() },
@@ -616,17 +614,21 @@ internal class NativeCaptureUiOwner(
                 if (exportBookkeeping.activeSaveReceiver === it) exportBookkeeping.activeSaveReceiver = null
             })
     }
+    private fun finishRangeSave() {
+        if (rangeSavePending && step(12) and RETIRE != 0) rangeSnapshotBuffer = null
+    }
+
     private fun queueOrStartExport(recorder: ReverbService?, range: ExportRange, snapshot: ReverbService.TimelineSnapshot) {
         if (range.warningDurationSeconds != null) {
             clampWarningSeconds = range.warningDurationSeconds
             pendingExportRange = range
             closeCaptureSnapshotsBestEffort(pendingExportSnapshot)
-            pendingExportSnapshot = snapshot; showExportClampDialog = true
+            pendingExportSnapshot = snapshot; step(10)
         } else startOwnedExport(recorder, range, snapshot)
         publish()
     }
     fun proceedExportClamp() {
-        showExportClampDialog = false
+        step(11)
         val range = pendingExportRange
         if (range != null) {
             val snapshot = pendingExportSnapshot
@@ -636,13 +638,13 @@ internal class NativeCaptureUiOwner(
         publish()
     }
     fun dismissExportClamp() {
-        showExportClampDialog = false; pendingExportRange = null
+        step(11); pendingExportRange = null
         closeCaptureSnapshotsBestEffort(pendingExportSnapshot); pendingExportSnapshot = null
-        if (rangeSavePending) { rangeSavePending = false; rangeSnapshotBuffer = null }
+        finishRangeSave()
         publish()
     }
     fun dismissRangeExport() {
-        if (rangeSavePending) return
+        if (step(13) and WORK == 0) return
         closeCaptureSnapshotsBestEffort(rangeSnapshot)
         rangeSnapshot = null; rangeSnapshotBuffer = null
         invalidateTimelineSnapshotPreparation()
@@ -655,70 +657,70 @@ internal class NativeCaptureUiOwner(
             config.channelCount, config.sampleFormat)
     }
     fun submitRangeExport(startSeconds: Float, endSeconds: Float, renderedConfig: ExportUiConfig) {
-        if (rangeSavePending || isSaving) return
         val snapshot = rangeSnapshot ?: return
         val slot = rangeSnapshotBuffer ?: return
+        if (step(8, captureFacts()) and WORK == 0) return
         val range = buildCustomExportRange(snapshot.durationSeconds, startSeconds, endSeconds,
             renderedConfig).copy(rememberOnSave = ExportRangeMemory(slot, snapshot.durationSeconds))
         // Transfer the lease immediately, retaining only presentation until durable admission.
         rangeSnapshot = null
         invalidateTimelineSnapshotPreparation()
         rangeSnapshotBuffer = slot
-        rangeSavePending = true
+        step(9)
         queueOrStartExport(service, range, snapshot)
     }
 
-    private fun exportFull(slot: BufferSlot) {
-        val recorder = service
-        if (recorder == null || !serviceStateHydrated || isSaving || isPreparingRange) return
-        val request = ++bookkeeping.timelineSnapshotRequestGeneration
-        isPreparingRange = true; publish()
-        recorder.acquireTimelineSnapshot(slot) { snapshot ->
-            if (!timelineSnapshotRequestIsCurrent(request, bookkeeping.timelineSnapshotRequestGeneration)) {
-                closeCaptureSnapshotsBestEffort(snapshot); return@acquireTimelineSnapshot
-            }
-            isPreparingRange = false
-            if (!screenAlive.get() || service !== recorder) {
-                closeCaptureSnapshotsBestEffort(snapshot); publish(); return@acquireTimelineSnapshot
-            }
-            if (snapshot == null || snapshot.durationSeconds <= 0.0) {
-                closeCaptureSnapshotsBestEffort(snapshot)
-                AppFeedbackCenter.post(resources.getString(R.string.nothing_to_export), FeedbackTone.INFO)
-                publish(); return@acquireTimelineSnapshot
-            }
-            val range = buildCustomExportRange(snapshot.durationSeconds, 0f, snapshot.durationSeconds.toFloat(),
-                currentExportConfig(context, recorder)).copy(rememberOnSave = ExportRangeMemory(slot, snapshot.durationSeconds))
-            queueOrStartExport(recorder, range, snapshot)
-        }
-    }
-    private fun exportCustom(slot: BufferSlot) {
-        if (!serviceStateHydrated || isSaving || isPreparingRange) return
+    private fun reportEmptyExport() =
+        AppFeedbackCenter.post(resources.getString(R.string.nothing_to_export), FeedbackTone.INFO)
+    private fun exportFull(slot: BufferSlot) = requestSnapshot(slot, custom = false)
+    private fun exportCustom(slot: BufferSlot) = requestSnapshot(slot, custom = true)
+
+    private fun requestSnapshot(slot: BufferSlot, custom: Boolean) {
         val recorder = service ?: return
-        val seconds = (if (slot == BufferSlot.ONE_SHOT) oneShotMetrics.seconds else loopingMetrics.seconds).coerceAtLeast(0f)
-        if (seconds <= 0f) {
-            AppFeedbackCenter.post(resources.getString(R.string.nothing_to_export), FeedbackTone.INFO); return
+        val metrics = if (slot == BufferSlot.ONE_SHOT) oneShotMetrics else loopingMetrics
+        val plan = step(if (custom) 5 else 4,
+            captureFacts() or (if (metrics.seconds.coerceAtLeast(0f) <= 0f) 8 else 0) or (slot.code() shl 4))
+        if (plan and WORK == 0) {
+            if (plan and UNAVAILABLE != 0) reportEmptyExport()
+            return
         }
-        val request = ++bookkeeping.timelineSnapshotRequestGeneration
-        bookkeeping.pendingCustomRangeBuffer = slot
-        rangeSnapshotBuffer = slot; isPreparingRange = true; publish()
+        val generation = ++bookkeeping.timelineSnapshotRequestGeneration
+        if (custom) rangeSnapshotBuffer = slot
+        publish()
         recorder.acquireTimelineSnapshot(slot) { snapshot ->
-            val current = shouldApplyCustomRangeSnapshot(request, bookkeeping.timelineSnapshotRequestGeneration,
-                slot, bookkeeping.pendingCustomRangeBuffer, selectedBuffer)
-            if (!current) {
+            val acceptance = step(6, (if (generation == bookkeeping.timelineSnapshotRequestGeneration) 1 else 0) or
+                (if (custom) 2 else 0) or (if (selectedBuffer == slot) 4 else 0) or (slot.code() shl 4))
+            if (acceptance and WORK == 0) {
                 closeCaptureSnapshotsBestEffort(snapshot)
-                if (request == bookkeeping.timelineSnapshotRequestGeneration) {
-                    bookkeeping.pendingCustomRangeBuffer = null; isPreparingRange = false; publish()
+                if (acceptance and RETIRE != 0 && generation == bookkeeping.timelineSnapshotRequestGeneration) {
+                    step(3); publish()
                 }
                 return@acquireTimelineSnapshot
             }
-            bookkeeping.pendingCustomRangeBuffer = null; isPreparingRange = false
-            if (!screenAlive.get() || service !== recorder) closeCaptureSnapshotsBestEffort(snapshot)
-            else if (snapshot != null && snapshot.durationSeconds > 0.0) {
-                closeCaptureSnapshotsBestEffort(rangeSnapshot)
-                rangeSnapshot = snapshot; rangeSnapshotBuffer = slot
-            } else {
-                closeCaptureSnapshotsBestEffort(snapshot); rangeSnapshotBuffer = null
-                AppFeedbackCenter.post(resources.getString(R.string.nothing_to_export), FeedbackTone.INFO)
+            val current = screenAlive.get() && service === recorder
+            val seconds = if (current && snapshot != null) snapshot.durationSeconds else 0.0
+            val result = step(7, (if (current) 1 else 0) or (if (snapshot != null) 2 else 0) or
+                (if (custom) 4 else 0) or (if (seconds > 0.0) 8 else 0) or (if (seconds <= 0.0) 16 else 0)) and COMMANDS
+            when (result) {
+                WORK -> {
+                    checkNotNull(snapshot)
+                    if (custom) {
+                        closeCaptureSnapshotsBestEffort(rangeSnapshot)
+                        rangeSnapshot = snapshot; rangeSnapshotBuffer = slot
+                    } else {
+                        val range = buildCustomExportRange(seconds, 0f, seconds.toFloat(),
+                            currentExportConfig(context, recorder)).copy(rememberOnSave = ExportRangeMemory(slot, seconds))
+                        queueOrStartExport(recorder, range, snapshot)
+                        return@acquireTimelineSnapshot
+                    }
+                }
+                else -> {
+                    closeCaptureSnapshotsBestEffort(snapshot)
+                    if (result == UNAVAILABLE) {
+                        if (custom) rangeSnapshotBuffer = null
+                        reportEmptyExport()
+                    }
+                }
             }
             publish()
         }
@@ -744,5 +746,15 @@ internal class NativeCaptureUiOwner(
             }
             attached = false
         }
+    }
+
+    companion object {
+        private const val WORK = 128
+        private const val UNAVAILABLE = 256
+        private const val RETIRE = 512
+        private const val COMMANDS = WORK or UNAVAILABLE or RETIRE
+        private val clearStatusPlans by lazy { LibraryRouter.route(0x484f010e, 0) }
+        private fun clearStatusPlan(status: BufferClearStatus?) =
+            (clearStatusPlans ushr ((status?.phase?.ordinal ?: 6) * 4)) and 15
     }
 }

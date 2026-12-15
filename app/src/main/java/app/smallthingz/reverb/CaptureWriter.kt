@@ -32,6 +32,8 @@ internal object CaptureWriter {
     ): Boolean
     external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
+    enum class Publish { OPEN, INSPECT, DELETE, REOPEN, COLLISION, PACK, CHECKSUM, WRITE, FORCE, CLOSE, ATOMIC, REPLACE, TOO_BIG }
+    external fun publishIndex(count: Int, previous: Long, next: Int, reuse: ByteArray?, output: ChunkIndexSink): Long
     external fun readIndex(input: ChunkIndexInput, length: Int, supersedeGeneration: Long): ByteArray?
     const val TERMINAL = 4 // boundary flags only
     enum class Boundary { CONFIGURE, CHECKPOINT, CLOSE, MAINTAIN, CLEAR, CLEAR_ONE }

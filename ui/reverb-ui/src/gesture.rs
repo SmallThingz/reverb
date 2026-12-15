@@ -161,6 +161,68 @@ fn back(facts: i32) -> i64 {
     start | (cancel << 2) | (press << 4) | (i64::from(retire) << 6)
 }
 
+/// Shared lifecycle for Library selection/row, Range and retained Main
+/// panels. Android owns Back callbacks, native jobs, channels and frame
+/// subscriptions. A suspended/retired job never writes this word again.
+fn back_owner(state: i64, event: i32, facts: i32) -> i64 {
+    const ACTIVE: i64 = 1;
+    const COMMITTED: i64 = 2;
+    const CANCELLING: i64 = 4;
+    const PREDICTIVE: i64 = 8;
+    const STARTED: i64 = 16;
+    const ENABLED: i64 = 32;
+    const DO: i64 = 64;
+    const RESET_PROGRESS: i64 = 128;
+    const RESET_EDGE: i64 = 256;
+    let s = state & 63;
+    let flag = facts & 1 != 0;
+    match event {
+        // Android callback enabled, panel handoff, animate, progress > 0, channel.
+        0 => back(
+            (facts & 7)
+                | i32::from(s & CANCELLING != 0) << 3
+                | i32::from(s & ACTIVE != 0) << 4
+                | ((facts & 8) << 2)
+                | i32::from(s & PREDICTIVE != 0 && facts & 16 != 0) << 6
+                | i32::from(s & COMMITTED != 0) << 7,
+        ),
+        1 => s & !COMMITTED, // forward motion
+        2 => {
+            let next = if flag { s | ENABLED } else { s & !ENABLED };
+            if s != next {
+                next | DO
+            } else {
+                s
+            }
+        }
+        // A native enabled-effect runs after the published callback state;
+        // its captured input, not a later event, controls the visible reset.
+        3 if flag => (s & !COMMITTED) | if s & ACTIVE == 0 { RESET_PROGRESS } else { 0 },
+        3 if s & COMMITTED == 0 => (s & !ACTIVE) | RESET_PROGRESS | RESET_EDGE,
+        3 => s,
+        4 => (s & !(STARTED | PREDICTIVE | CANCELLING)) | if flag { CANCELLING } else { 0 },
+        5 => s | PREDICTIVE, // unconsumed platform predictive channel
+        6 => (s & !PREDICTIVE) | if flag && s & PREDICTIVE == 0 { DO } else { 0 },
+        7 => {
+            let started = if flag { s | STARTED } else { s }; // current Job
+            if facts & 2 != 0 {
+                (started & !COMMITTED) | ACTIVE | DO
+            } else {
+                started
+            }
+        }
+        8 => s | COMMITTED,
+        9 => (s & !PREDICTIVE) | if s & STARTED == 0 { DO } else { 0 },
+        10 => {
+            let clear = ACTIVE | CANCELLING | PREDICTIVE | STARTED;
+            (s & !(clear | if flag { 0 } else { COMMITTED })) | RESET_EDGE
+        }
+        11 => s & !STARTED,
+        12 => s | STARTED,
+        _ => s,
+    }
+}
+
 /// Keep both reveal fractions in the same order throughout the gesture.
 /// Begin uses the visible poses; subsequent updates preserve physical pixels.
 fn reveal(poses: i64, routes: i32, delta: f32, height: f32) -> i64 {
@@ -253,6 +315,7 @@ pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
         5 => back(flags),
         6 => reveal(state, flags, a, b),
         7 => incident(state, flags, a, b),
+        8 => back_owner(state, flags & 255, flags >> 8),
         _ => 0,
     }
 }
@@ -260,6 +323,61 @@ pub fn step(event: i32, state: i64, flags: i32, a: f32, b: f32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_owner_query_runs_existing_pinned_plan_without_changing_pose_math() {
+        for previous in 0..64 {
+            for facts in 0..32 {
+                let before = (facts & 7)
+                    | (if previous & 4 != 0 { 8 } else { 0 })
+                    | (if previous & 1 != 0 { 16 } else { 0 })
+                    | (if facts & 8 != 0 { 32 } else { 0 })
+                    | (if previous & 8 != 0 && facts & 16 != 0 {
+                        64
+                    } else {
+                        0
+                    })
+                    | (if previous & 2 != 0 { 128 } else { 0 });
+                assert_eq!(back_owner(previous, 0, facts), back(before));
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_enable_and_commit_do_not_snap_an_active_back_gesture() {
+        let queued = back_owner(0, 2, 1);
+        assert_eq!(queued, 32 | 64);
+        assert_eq!(back_owner(queued, 2, 1), 32);
+        let enabled = back_owner(queued, 3, 1);
+        assert_eq!(enabled, 32 | 128);
+        let predictive = back_owner(enabled, 5, 0);
+        let started = back_owner(predictive, 7, 3);
+        assert_eq!(started, 32 | 16 | 8 | 1 | 64);
+        assert_eq!(back_owner(started, 3, 1), started & 63);
+        let pressed = back_owner(started, 6, 1);
+        assert_eq!(pressed, 32 | 16 | 1);
+        let committed = back_owner(pressed, 8, 0);
+        let disabled = back_owner(committed, 2, 0);
+        assert_eq!(back_owner(disabled, 3, 0), committed & 31);
+        assert_eq!(back_owner(committed, 10, 1), 256 | 32 | 2);
+        assert_eq!(back_owner(committed, 10, 0), 256 | 32);
+    }
+
+    #[test]
+    fn cancelling_an_unentered_job_still_finishes_and_replacement_starts_fresh() {
+        let unentered = back_owner(32, 5, 0);
+        assert_eq!(back_owner(unentered, 9, 0), 32 | 64);
+        assert_eq!(back_owner(unentered, 10, 0), 32 | 256);
+        let entered = back_owner(unentered, 7, 3);
+        assert_eq!(back_owner(entered, 9, 0), 32 | 16 | 1);
+        let settling = back_owner(entered, 4, 1);
+        assert_eq!(settling, 32 | 4 | 1);
+        assert_eq!(back_owner(settling, 0, 5) & 15, 5);
+        let replaced = back_owner(settling, 4, 0);
+        assert_eq!(replaced, 32 | 1);
+        assert_eq!(back_owner(replaced, 7, 1), 32 | 16 | 1); // callback disabled
+        assert_eq!(back_owner(replaced, 6, 1), 32 | 1 | 64); // obsolete nonpredictive channel
+    }
 
     #[test]
     fn incidents_keep_the_actual_return_pose_and_gate_actions_until_settled() {

@@ -412,3 +412,75 @@ mod materialization_tests {
         assert_eq!(effects, vec![WRITE, INVALID]);
     }
 }
+
+// NotificationManager calls are optional platform effects, never save
+// durability evidence. A thrown effect leaves the render pass unadvanced.
+#[repr(i32)]
+enum Notice {
+    Ensure, Select, CancelMissing, Orphans, PruneRendered, Allowed, Publish, RetireLegacy,
+    LegacyPresent, LegacyActive, ResultsBlocked, DeleteLegacy,
+}
+
+fn notice_pass(mode: i32, loaded: bool, call: impl Fn(Notice) -> Option<bool>) -> Option<()> {
+    use Notice::*;
+    match mode {
+        0 => {
+            call(Ensure)?;
+            call(Select)?;
+            call(CancelMissing)?;
+            if loaded {
+                call(Orphans)?;
+                call(PruneRendered)?;
+            }
+            if call(Allowed)? {
+                call(Publish)?;
+            }
+            call(RetireLegacy)?;
+        }
+        1 => {
+            if call(LegacyPresent)? && (!call(LegacyActive)? || call(ResultsBlocked)?) {
+                call(DeleteLegacy)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveNoticePass"]
+pub unsafe extern "system" fn save_notice_pass(env: Env, _: Object, mode: i32, loaded: u8, callback: Object) {
+    if let Some(test) = crate::recorder::predicate(env, callback) {
+        let _ = notice_pass(mode, loaded != 0, |op| test(op as i32));
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn refresh_orders_authoritative_retirement_before_optional_delivery() {
+        fn run(mode: i32, loaded: bool, facts: &[i32], expected: &[i32]) {
+            for limit in 0..=expected.len() {
+                let seen = RefCell::new(Vec::new());
+                let success = notice_pass(mode, loaded, |effect| {
+                    let op = effect as i32;
+                    let mut seen = seen.borrow_mut();
+                    seen.push(op);
+                    (seen.len() <= limit).then(|| facts.contains(&op))
+                });
+                assert_eq!(success.is_some(), limit == expected.len());
+                assert_eq!(seen.into_inner(), expected[..expected.len().min(limit + 1)]);
+            }
+        }
+        run(0, false, &[], &[0, 1, 2, 5, 7]);
+        run(0, false, &[5], &[0, 1, 2, 5, 6, 7]);
+        run(0, true, &[], &[0, 1, 2, 3, 4, 5, 7]);
+        run(0, true, &[5], &[0, 1, 2, 3, 4, 5, 6, 7]);
+        run(1, false, &[], &[8]);
+        run(1, false, &[8], &[8, 9, 11]);
+        run(1, false, &[8, 9], &[8, 9, 10]);
+        run(1, false, &[8, 9, 10], &[8, 9, 10, 11]);
+    }
+}

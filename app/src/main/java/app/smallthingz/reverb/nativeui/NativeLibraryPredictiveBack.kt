@@ -45,38 +45,36 @@ internal class NativeLibraryPredictiveBack(
     private val scope = CoroutineScope(parentScope.coroutineContext + frames + Job(parentScope.coroutineContext[Job]))
     private var progress = 0f
     private var edge = BackEventCompat.EDGE_NONE
-    private var gestureActive = false
-    private var committed = false
-    private var enabled = false
+    private var session = 0L
     private var onBack: () -> Unit = {}
     private var enabledEffect: Job? = null
     private var activeChannel: Channel<BackEventCompat>? = null
     private var activeJob: Job? = null
-    private var activeJobStarted = false
-    private var predictive = false
     private var closed = false
     /** Panels and child Library owners opt in; other callers retain immediate cancellation. */
     var animateCancellation: Boolean = false
     /** Panel-only handoff: revoke its ordinary frame publisher and return the currently displayed Back fraction. */
     var takeCurrentBackProgress: (() -> Float)? = null
-    private var cancelling = false
     /** Main's retained panels use the same released completion marker as inline Library owners. */
-    val commitCompleted: Boolean get() = committed
+    val commitCompleted: Boolean get() = session and 2L != 0L
     val ownsProgress: Boolean get() = activeJob != null
 
     /** A new forward drag must not inherit a previous completed predictive dismissal. */
     fun beginForwardMotion() {
         if (closed) return
-        committed = false
+        advance(1)
         publish()
     }
 
-    /** Snapshot only at ownership boundaries. Android retains channels, jobs and the panel lease. */
-    private fun plan(enabled: Boolean): Int = LibraryRouter.drag(5, 0L,
-        (if (enabled) 1 else 0) or (if (takeCurrentBackProgress != null) 2 else 0) or
-        (if (animateCancellation) 4 else 0) or (if (cancelling) 8 else 0) or
-        (if (gestureActive) 16 else 0) or (if (progress > 0f) 32 else 0) or
-        (if (activeChannel != null && predictive) 64 else 0) or (if (committed) 128 else 0), 0f, 0f).toInt()
+    // Socket/channel/job identity is platform-owned. JNI only handles edges,
+    // not callbacks delivering native progress frames.
+    private fun advance(event: Int, facts: Int = 0): Long =
+        LibraryRouter.drag(8, session, event or (facts shl 8), 0f, 0f).also { session = it and 63L }
+
+    private fun plan(enabled: Boolean): Int = LibraryRouter.drag(8, session,
+        ((if (enabled) 1 else 0) or (if (takeCurrentBackProgress != null) 2 else 0) or
+            (if (animateCancellation) 4 else 0) or (if (progress > 0f) 8 else 0) or
+            (if (activeChannel != null) 16 else 0)) shl 8, 0f, 0f).toInt()
 
     private fun origin(mode: Int) = when (mode) {
         1 -> progress
@@ -92,7 +90,7 @@ internal class NativeLibraryPredictiveBack(
             val rawAnchor = if (anchored) backEvent.progress.coerceIn(0f, 1f) else null
             retireGesture()
             if (isEnabled) {
-                predictive = true
+                advance(5)
                 if (anchored) edge = backEvent.swipeEdge
                 launchGesture(heldProgress, rawAnchor)
             }
@@ -107,8 +105,7 @@ internal class NativeLibraryPredictiveBack(
         }
         override fun handleOnBackPressed() {
             val resumedProgress = origin((plan(isEnabled) ushr 4) and 3)
-            if (activeChannel != null && !predictive) retireGesture()
-            predictive = false
+            if (advance(6, if (activeChannel != null) 1 else 0) and DO != 0L) retireGesture()
             // Initial publication can synchronously replace this gesture. Close only its channel.
             val channel = activeChannel ?: run { retireGesture(); launchGesture(resumedProgress) }
             channel.close()
@@ -123,23 +120,17 @@ internal class NativeLibraryPredictiveBack(
         if (!enabled && callback.isEnabled && activeJob?.isActive == false) cancelGesture()
         callback.isEnabled = enabled
         if (retireDisabledGesture) cancelGesture()
-        if (this.enabled == enabled) return
-        this.enabled = enabled
-        enabledEffect?.cancel()
-        enabledEffect = scope.launch {
-            if (enabled) {
-                committed = false
-                if (!gestureActive) progress = 0f
-            } else if (!committed) {
-                gestureActive = false
-                edge = BackEventCompat.EDGE_NONE
-                progress = 0f
+        val target = if (enabled) 1 else 0
+        if (session and 32L != (target.toLong() shl 5) && advance(2, target) and DO != 0L) {
+            enabledEffect?.cancel()
+            enabledEffect = scope.launch {
+                applyReset(advance(3, target))
+                publish()
             }
-            publish()
         }
     }
     private fun publish() {
-        if (!closed) frame(gestureActive, progress, predictiveBackHorizontalDirection(edge))
+        if (!closed) frame(session and 1L != 0L, progress, predictiveBackHorizontalDirection(edge))
     }
 
     private fun launchGesture(initialProgress: Float = 0f, rawAnchor: Float? = null): Channel<BackEventCompat> {
@@ -148,13 +139,11 @@ internal class NativeLibraryPredictiveBack(
         // Main.immediate may run the body before launch returns. Install ownership first.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val owner = currentCoroutineContext()[Job]
-            if (activeJob === owner) activeJobStarted = true
+            val begin = advance(7, (if (activeJob === owner) 1 else 0) or (if (callback.isEnabled) 2 else 0))
             var completed = false
             try {
-                if (!callback.isEnabled) return@launch
-                committed = false
+                if (begin and DO == 0L) return@launch
                 progress = initialProgress
-                gestureActive = true
                 publish()
                 currentCoroutineContext().ensureActive()
                 channel.consumeAsFlow().collect { event ->
@@ -170,7 +159,7 @@ internal class NativeLibraryPredictiveBack(
                 else settle(owner, 1f, duration)
                 currentCoroutineContext().ensureActive()
                 completed = true
-                committed = true
+                advance(8)
                 onBack()
             } catch (cancelled: CancellationException) {
                 if (!currentCoroutineContext().isActive) throw cancelled
@@ -179,7 +168,7 @@ internal class NativeLibraryPredictiveBack(
                 finishGesture(owner, completed)
             }
         }
-        activeJobStarted = false
+        if (session and 16L != 0L) advance(11)
         activeJob = job
         job.start()
         return channel
@@ -196,7 +185,7 @@ internal class NativeLibraryPredictiveBack(
         retireGesture(settling = true)
         val settle = scope.launch(start = CoroutineStart.LAZY) {
             val owner = currentCoroutineContext()[Job]
-            if (activeJob === owner) activeJobStarted = true
+            if (activeJob === owner) advance(12)
             try {
                 settle(owner, 0f, 160)
             } finally {
@@ -212,47 +201,50 @@ internal class NativeLibraryPredictiveBack(
     private fun cancelGesture() {
         val job = activeJob
         val channel = activeChannel
-        val started = activeJobStarted
+        val cleanupUnstarted = advance(9) and DO != 0L
         activeChannel = null
-        predictive = false
         // The released handler cancels the gesture job as well as its event stream. Keep its
         // ownership until terminal cleanup publishes, and capture both before that can reenter.
         job?.cancel()
         channel?.cancel(CancellationException("onBack cancelled"))
         // A dispatched job cancelled before body entry never reaches its finally block.
-        if (job != null && !started) finishGesture(job, completed = false)
+        if (job != null && cleanupUnstarted) finishGesture(job, completed = false)
     }
     private fun finishGesture(owner: Job?, completed: Boolean) {
         // Replacement/close revokes ownership before an old gesture can publish cleanup.
         if (activeJob === owner) {
-            cancelling = false
             activeJob = null
-            activeJobStarted = false
             activeChannel = null
-            predictive = false
-            if (!completed) committed = false
-            gestureActive = false
-            edge = BackEventCompat.EDGE_NONE
+            applyReset(advance(10, if (completed) 1 else 0))
             publish()
         }
     }
     // Revoke before cancellation so the old finally block cannot clear a replacement.
     private fun retireGesture(settling: Boolean = false) {
-        cancelling = settling
+        advance(4, if (settling) 1 else 0)
         val job = activeJob
         val channel = activeChannel
         activeJob = null
-        activeJobStarted = false
         activeChannel = null
-        predictive = false
         job?.cancel()
         channel?.cancel(if (settling) CancellationException("onBack cancelled") else null)
     }
+    private fun applyReset(plan: Long) {
+        if (plan and RESET_EDGE != 0L) edge = BackEventCompat.EDGE_NONE
+        if (plan and RESET_PROGRESS != 0L) progress = 0f
+    }
+
     override fun close() {
         if (closed) return
         closed = true
         callback.remove()
         retireGesture()
         scope.cancel()
+    }
+
+    private companion object {
+        const val DO = 64L
+        const val RESET_PROGRESS = 128L
+        const val RESET_EDGE = 256L
     }
 }

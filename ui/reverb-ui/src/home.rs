@@ -121,9 +121,193 @@ pub const fn lease_actions() -> i32 {
     table
 }
 
+const CLEAR_SLOT: i32 = 3;
+const PREPARING: i32 = 4;
+const SAVE_PENDING: i32 = 8;
+const CLAMP: i32 = 16;
+const CUSTOM: i32 = 3 << 5;
+const WORK: i32 = 128;
+const UNAVAILABLE: i32 = 256;
+const RETIRE: i32 = 512;
+const CONNECTED: i32 = 1;
+const HYDRATED: i32 = 2;
+const SAVING: i32 = 4;
+
+/// One retained Home screen activity word. The host owns snapshot/receipt
+/// objects and samples exact (not truncated) generations and IDs. Effects
+/// above the low seven bits are synchronous commands, never saved state.
+pub fn control(event: i32, input: i32) -> i32 {
+    let state = input & 127;
+    let facts = input >> 7;
+    let slot = (facts >> 4) & 3;
+    let idle = facts & (CONNECTED | HYDRATED | SAVING) == CONNECTED | HYDRATED;
+    match event {
+        0 if idle && facts & 8 == 0 => (state & !CLEAR_SLOT) | slot | WORK, // show clear
+        1 => state & !CLEAR_SLOT, // hide even when platform rejects clear
+        2 => 0,                   // disconnect
+        3 => state & !(CUSTOM | PREPARING), // invalidate request
+        4 | 5 if idle && state & PREPARING == 0 => {
+            if event == 5 && facts & 8 != 0 {
+                state | UNAVAILABLE // reported duration <= 0
+            } else {
+                let custom = if event == 5 {
+                    slot << 5
+                } else {
+                    state & CUSTOM
+                };
+                (state & !CUSTOM) | PREPARING | custom | WORK
+            }
+        }
+        6 => {
+            // Exact request generation matches (1); for custom (2) the
+            // sampled selection (4) and requested/live slot must also match.
+            if facts & 1 == 0 {
+                state
+            } else if facts & 2 != 0 && (facts & 4 == 0 || state & CUSTOM != slot << 5) {
+                state | RETIRE
+            } else {
+                let cleared = if facts & 2 != 0 {
+                    CUSTOM | PREPARING
+                } else {
+                    PREPARING
+                };
+                (state & !cleared) | WORK
+            }
+        }
+        7 => {
+            // Snapshot present (2), custom (4), positive (8), nonpositive (16).
+            // The Kotlin full-export comparison treated NaN differently from
+            // the custom path. Preserve that even on an impossible snapshot.
+            if facts & 1 == 0 {
+                state | RETIRE
+            } else if facts & 2 == 0
+                || (facts & 4 != 0 && facts & 8 == 0)
+                || (facts & 4 == 0 && facts & 16 != 0)
+            {
+                state | UNAVAILABLE
+            } else {
+                state | WORK
+            }
+        }
+        8 if facts & SAVING == 0 && state & SAVE_PENDING == 0 => state | WORK,
+        9 => (state & !(PREPARING | CUSTOM)) | SAVE_PENDING,
+        10 => state | CLAMP,
+        11 => state & !CLAMP,
+        12 if state & SAVE_PENDING != 0 => (state & !SAVE_PENDING) | RETIRE,
+        13 if state & SAVE_PENDING == 0 => state | WORK,
+        14 => {
+            // Immutable clear status table. STARTING/RUNNING/CANCELLING
+            // publish without retiring; completed/failed/cancelled fetch
+            // fresh recorder state. Missing/mismatched is the last slot.
+            0x2a62000
+        }
+        15 if idle => state | WORK, // live recorder tap
+        16 if state & CUSTOM != 0 && state & CUSTOM != slot << 5 => state | RETIRE,
+        _ => state,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step(event: i32, state: i32, facts: i32) -> i32 {
+        control(event, state & 127 | facts << 7)
+    }
+
+    #[test]
+    fn full_and_custom_requests_keep_snapshot_epochs_and_identity_external() {
+        for slot in 1..=2 {
+            for custom in [false, true] {
+                for state in 0..128 {
+                    for gate in 0..16 {
+                        let begun = step(if custom { 5 } else { 4 }, state, gate | (slot << 4));
+                        let admitted = gate & 7 == 3 && state & PREPARING == 0;
+                        let empty = custom && gate & 8 != 0;
+                        assert_eq!(begun & WORK != 0, admitted && !empty);
+                        assert_eq!(begun & UNAVAILABLE != 0, admitted && empty);
+
+                        if begun & WORK == 0 {
+                            assert_eq!(begun & 127, state);
+                            continue;
+                        }
+                        let matches_generation = 1;
+                        let matches_slot = 4;
+                        let facts = (slot << 4) | if custom { 2 } else { 0 };
+
+                        // A stale callback disowns only its incoming object.
+                        assert_eq!(step(6, begun, facts), begun & 127);
+
+                        let live = step(6, begun, facts | matches_generation | matches_slot);
+                        assert_ne!(live & WORK, 0);
+                        assert_eq!(live & PREPARING, 0);
+                        if custom {
+                            assert_eq!(live & CUSTOM, 0);
+                            let late = step(6, begun, facts | matches_generation);
+                            assert_eq!(late, (begun & 127) | RETIRE);
+                            assert_eq!(step(3, late, 0) & (CUSTOM | PREPARING), 0);
+                            assert_eq!(step(16, begun, slot << 4) & RETIRE, 0);
+                            assert_ne!(step(16, begun, (3 - slot) << 4) & RETIRE, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_or_late_snapshots_never_transfer_the_current_lease() {
+        for facts in 0..32 {
+            let command = step(7, 127, facts) & (WORK | UNAVAILABLE | RETIRE);
+            let present = facts & 2 != 0;
+            let current = facts & 1 != 0;
+            let ready = if facts & 4 != 0 {
+                facts & 8 != 0
+            } else {
+                facts & 16 == 0
+            };
+            assert_eq!(
+                command,
+                if !current {
+                    RETIRE
+                } else if present && ready {
+                    WORK
+                } else {
+                    UNAVAILABLE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_and_terminal_save_do_not_reopen_a_retired_editor() {
+        let admitted = step(8, 0, 3);
+        assert_eq!(admitted, WORK);
+        let detached = step(9, PREPARING | CUSTOM, 0);
+        assert_eq!(detached, SAVE_PENDING);
+        assert_eq!(step(8, detached, 3), detached);
+        assert_eq!(step(13, detached, 0), detached);
+        let clamp = step(10, detached, 0);
+        assert_eq!(clamp, CLAMP | SAVE_PENDING);
+        assert_eq!(step(11, clamp, 0), detached);
+        assert_eq!(step(12, detached, 0), RETIRE);
+        assert_eq!(step(12, RETIRE, 0), 0);
+        assert_eq!(step(13, RETIRE, 0), WORK);
+        assert_eq!(step(2, 127, 0), 0);
+    }
+
+    #[test]
+    fn clear_screen_waits_for_exact_terminal_receipt_and_only_reports_once() {
+        assert_eq!(step(0, 0, 3 | (1 << 4)), WORK | 1);
+        assert_eq!(step(0, 0, 3 | 8 | (1 << 4)), 0);
+        assert_eq!(step(0, 0, 3 | SAVING | (1 << 4)), 0);
+        assert_eq!(step(1, 127, 0), 124);
+        let plans = step(14, 0, 0);
+        // starting, running, cancelling, completed, cancelled, failed, missing
+        for (phase, expected) in [0, 0, 0, 2, 6, 10, 2].into_iter().enumerate() {
+            assert_eq!((plans >> (phase * 4)) & 15, expected);
+        }
+    }
 
     #[test]
     fn no_timer_for_retired_background_detached_or_disconnected_home() {

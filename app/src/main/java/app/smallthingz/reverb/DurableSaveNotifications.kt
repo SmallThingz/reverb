@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.CapturePolicy.SaveNoticeEffect as Notice
+import app.smallthingz.reverb.CapturePolicy.SaveNoticeMode
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
@@ -44,39 +46,31 @@ internal object DurableSaveNotifications {
             combine(DurableSaveJobs.state, DurableSaveJobs.readiness) { jobs, readiness -> jobs to readiness }
                 .collect { (jobs, readiness) ->
                     try {
-                        ReverbNotificationChannels.ensure(app, ReverbNotificationChannel.SAVE_RESULTS)
-                        for (job in jobs) {
-                            if (durableSaveNeedsProgressNotification(job)) desired[job.id] = job
-                            else explicitlyFinished.add(job.id)
-                        }
-                        retirements.cancelMissing(explicitlyFinished, desired.keys, rendered.keys) { id ->
-                            manager.cancel(durableSaveNotificationTag(id), DURABLE_SAVE_NOTIFICATION_ID)
-                        }
-                        if (readiness.loaded) {
-                            // Also retire notifications left by a prior process, only after authoritative hydration.
-                            manager.activeNotifications.forEach { active ->
-                                val tag = active.tag ?: return@forEach
-                                if (active.id != DURABLE_SAVE_NOTIFICATION_ID || !tag.startsWith(DURABLE_SAVE_TAG_PREFIX)) return@forEach
-                                val id = tag.removePrefix(DURABLE_SAVE_TAG_PREFIX)
-                                // A successful Service scan can precede its main-thread row adoption.
-                                if (id !in desired && canRetireUnpresented(id)) {
-                                    manager.cancel(tag, DURABLE_SAVE_NOTIFICATION_ID)
+                        CapturePolicy.saveNoticePass(SaveNoticeMode.REFRESH.ordinal, readiness.loaded) { op ->
+                            when (Notice.entries[op]) {
+                                Notice.ENSURE -> ReverbNotificationChannels.ensure(app, ReverbNotificationChannel.SAVE_RESULTS)
+                                Notice.SELECT -> for (job in jobs) {
+                                    if (durableSaveNeedsProgressNotification(job)) desired[job.id] = job
+                                    else explicitlyFinished.add(job.id)
                                 }
+                                Notice.CANCEL_MISSING -> retirements.cancelMissing(explicitlyFinished, desired.keys, rendered.keys) { id ->
+                                    manager.cancel(durableSaveNotificationTag(id), DURABLE_SAVE_NOTIFICATION_ID)
+                                }
+                                Notice.ORPHANS -> retireOrphans(manager, desired, canRetireUnpresented)
+                                Notice.PRUNE_RENDERED -> rendered.keys.retainAll(desired.keys)
+                                Notice.ALLOWED -> return@saveNoticePass notificationDeliveryAvailable(app, manager)
+                                Notice.PUBLISH -> for (job in desired.values) {
+                                    val view = renderedSaveNotification(job)
+                                    if (rendered[job.id] == view) continue
+                                    manager.notify(durableSaveNotificationTag(job.id), DURABLE_SAVE_NOTIFICATION_ID,
+                                        buildNotification(app, job, view))
+                                    rendered[job.id] = view
+                                }
+                                Notice.RETIRE_LEGACY -> ReverbNotificationChannels.retireLegacySaveProgress(manager)
+                                else -> error("Unexpected Save notification effect")
                             }
-                            rendered.keys.retainAll(desired.keys)
+                            true
                         }
-                        if (!notificationDeliveryAvailable(app, manager)) {
-                            ReverbNotificationChannels.retireLegacySaveProgress(manager)
-                            return@collect
-                        }
-                        for (job in desired.values) {
-                            val view = renderedSaveNotification(job)
-                            if (rendered[job.id] == view) continue
-                            manager.notify(durableSaveNotificationTag(job.id), DURABLE_SAVE_NOTIFICATION_ID,
-                                buildNotification(app, job, view))
-                            rendered[job.id] = view
-                        }
-                        ReverbNotificationChannels.retireLegacySaveProgress(manager)
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
                         // Progress delivery is optional; the durable job and terminal feedback retain ownership.
@@ -87,6 +81,18 @@ internal object DurableSaveNotifications {
                         explicitlyFinished.clear()
                     }
                 }
+        }
+    }
+
+    private fun retireOrphans(manager: NotificationManager, desired: Map<String, PendingSave>,
+                              canRetireUnpresented: (String) -> Boolean) {
+        // An authoritative scan can precede main-thread row adoption; confirm
+        // ownership only for exact-tag orphans.
+        for (active in manager.activeNotifications) {
+            val tag = active.tag ?: continue
+            if (active.id != DURABLE_SAVE_NOTIFICATION_ID || !tag.startsWith(DURABLE_SAVE_TAG_PREFIX)) continue
+            val id = tag.removePrefix(DURABLE_SAVE_TAG_PREFIX)
+            if (id !in desired && canRetireUnpresented(id)) manager.cancel(tag, DURABLE_SAVE_NOTIFICATION_ID)
         }
     }
 

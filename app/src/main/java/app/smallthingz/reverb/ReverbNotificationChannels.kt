@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.CapturePolicy.SaveNoticeEffect as Notice
+import app.smallthingz.reverb.CapturePolicy.SaveNoticeMode
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -72,10 +74,18 @@ internal object ReverbNotificationChannels {
     // Deleting a channel also cancels its notifications. Keep active notices until they move
     // or retire, unless the user has blocked the combined Save results category.
     fun retireLegacySaveProgress(manager: NotificationManager) {
-        if (manager.getNotificationChannel(LEGACY_SAVE_PROGRESS_ID) != null &&
-            (manager.activeNotifications.none { it.notification.channelId == LEGACY_SAVE_PROGRESS_ID } ||
-                manager.getNotificationChannel(ReverbNotificationChannel.SAVE_RESULTS.id)?.importance == NotificationManager.IMPORTANCE_NONE)) {
-            manager.deleteNotificationChannel(LEGACY_SAVE_PROGRESS_ID)
+        CapturePolicy.saveNoticePass(SaveNoticeMode.LEGACY.ordinal, false) { op ->
+            when (Notice.entries[op]) {
+                Notice.LEGACY_PRESENT -> return@saveNoticePass manager.getNotificationChannel(LEGACY_SAVE_PROGRESS_ID) != null
+                Notice.LEGACY_ACTIVE -> return@saveNoticePass manager.activeNotifications.any {
+                    it.notification.channelId == LEGACY_SAVE_PROGRESS_ID
+                }
+                Notice.RESULTS_BLOCKED -> return@saveNoticePass manager
+                    .getNotificationChannel(ReverbNotificationChannel.SAVE_RESULTS.id)?.importance == NotificationManager.IMPORTANCE_NONE
+                Notice.DELETE_LEGACY -> manager.deleteNotificationChannel(LEGACY_SAVE_PROGRESS_ID)
+                else -> error("Unexpected legacy notification effect")
+            }
+            true
         }
     }
 }

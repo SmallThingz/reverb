@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import app.smallthingz.reverb.CaptureWriter.Boundary
 import app.smallthingz.reverb.CaptureWriter.Effect
 import app.smallthingz.reverb.CaptureWriter.Partial
+import app.smallthingz.reverb.CaptureWriter.Publish
 import app.smallthingz.reverb.CaptureWriter.Preservation
 import app.smallthingz.reverb.CaptureWriter.Preserve
 import app.smallthingz.reverb.CaptureWriter.Cold
@@ -115,39 +116,80 @@ internal fun replaceAudioChunkAtomically(source: File, target: File) {
     }
 }
 
-internal fun publishAudioIndex(
-    target: File,
-    write: (OutputStream) -> Unit,
-    publish: (File, File) -> Unit = ::replaceAudioIndex,
-) {
-    val temp = File(target.parentFile, target.name + ".tmp")
-    // The directory has a single store owner. An interrupted checkpoint can leave this slot
-    // populated. Discard its unpublished entry and open a new file for this attempt.
-    val path = temp.toPath()
-    fun create() = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-    val output = try {
-        create()
-    } catch (exists: FileAlreadyExistsException) {
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw exists
-        Files.delete(path)
-        create()
-    }
-    output.use { channel ->
-        write(Channels.newOutputStream(channel))
-        channel.force(true)
-    }
-    publish(temp, target)
+/** Synchronous publication effects; native code neither retains nor closes an Android descriptor itself. */
+internal fun interface ChunkIndexSink {
+    fun step(bytes: ByteArray?, operation: Int, arg: Long): Int
 }
 
-private fun replaceAudioIndex(source: File, target: File) {
-    try {
-        Files.move(
-            source.toPath(), target.toPath(),
-            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
-        )
-    } catch (_: AtomicMoveNotSupportedException) {
-        Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+internal class ChunkIndexOutput(
+    private val even: File,
+    private val odd: File,
+    private val move: (File, File, Boolean) -> Unit = ::moveIndexFile,
+    private val packRows: (ByteBuffer, Int) -> Unit,
+) : ChunkIndexSink, Closeable {
+    private lateinit var target: File
+    private lateinit var temp: File
+    private lateinit var collision: FileAlreadyExistsException
+    private var channel: FileChannel? = null
+    private lateinit var stream: OutputStream
+    private var packet: ByteBuffer? = null
+    private val crc = CRC32()
+
+    fun publish(count: Int, previous: Long, next: Int, reuse: ByteArray?): Long = use {
+        CaptureWriter.publishIndex(count, previous, next, reuse, this).also {
+            if (it <= 0L) throw IOException("Unable to publish chunk index")
+        }
     }
+
+    private fun reserve() {
+        val opened = FileChannel.open(temp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        channel = opened
+        stream = Channels.newOutputStream(opened)
+    }
+
+    override fun close() {
+        val opened = channel
+        channel = null
+        opened?.close()
+    }
+
+    override fun step(bytes: ByteArray?, operation: Int, arg: Long): Int {
+        when (Publish.entries[operation]) {
+            Publish.OPEN -> {
+                target = if (arg == 0L) even else odd
+                temp = File(target.parentFile, target.name + ".tmp")
+                try { reserve() } catch (error: FileAlreadyExistsException) {
+                    collision = error
+                    return 0
+                }
+            }
+            Publish.INSPECT -> return if (Files.isRegularFile(temp.toPath(), LinkOption.NOFOLLOW_LINKS)) 1 else 0
+            Publish.DELETE -> Files.delete(temp.toPath())
+            Publish.REOPEN -> reserve()
+            Publish.COLLISION -> throw collision
+            Publish.PACK -> {
+                val view = packet ?: ByteBuffer.wrap(requireNotNull(bytes)).order(ByteOrder.LITTLE_ENDIAN).also { packet = it }
+                view.clear()
+                packRows(view, arg.toInt())
+            }
+            Publish.CHECKSUM -> {
+                crc.update(requireNotNull(bytes), 0, arg.toInt())
+                return crc.value.toInt()
+            }
+            Publish.WRITE -> stream.write(requireNotNull(bytes), 0, arg.toInt())
+            Publish.FORCE -> requireNotNull(channel).force(true)
+            Publish.CLOSE -> close()
+            Publish.ATOMIC -> try { move(temp, target, true) } catch (_: AtomicMoveNotSupportedException) { return 0 }
+            Publish.REPLACE -> move(temp, target, false)
+            Publish.TOO_BIG -> throw IOException("Chunk index exceeds supported size: $arg bytes")
+        }
+        return 1
+    }
+}
+
+private fun moveIndexFile(source: File, target: File, atomic: Boolean) {
+    if (atomic) Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    else Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
 }
 
 private fun moveAudioChunkForPreservation(source: File, target: File) {
@@ -3503,54 +3545,19 @@ internal class PersistentAudioChunkStore internal constructor(
 
     private fun writeIndexLocked() {
         if (!loaded && chunksDirectory.exists().not()) return
-        val recordCount = chunks.size
-        val indexBytes =
-            INDEX_HEADER_BYTES.toLong() + recordCount.toLong() * INDEX_RECORD_BYTES.toLong() + INDEX_CRC_BYTES
-        if (indexBytes > MAX_INDEX_BYTES) {
-            throw IOException("Chunk index exceeds supported size: $indexBytes bytes")
-        }
-        val nextGeneration = if (indexGeneration == Long.MAX_VALUE) 1L else indexGeneration + 1L
-        val target = if ((nextGeneration and 1L) == 0L) indexA else indexB
-        publishAudioIndex(target, write = { output ->
-            writeIndexBytesLocked(output, indexBytes.toInt(), recordCount, nextGeneration)
-        })
-        indexGeneration = nextGeneration
-        captureGapIndexPending = false
-    }
-
-    private fun writeIndexBytesLocked(output: OutputStream, indexBytes: Int, recordCount: Int, generation: Long) {
-        // The JNI transport uses one word for state/channel/format. Rust
-        // expands each 40-byte input row in place before platform CRC and I/O.
-        // publishAudioIndex consumes each block synchronously under the store monitor.
-        // Borrow the completed retention read's scratch; never enlarge it for a checkpoint.
-        val capacity = minOf(indexBytes, INDEX_WRITE_BLOCK_BYTES)
-        val bytes = retentionReadBuffer?.takeIf { it.size in capacity..INDEX_WRITE_BLOCK_BYTES } ?: ByteArray(capacity)
-        val packet = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val checksum = CRC32()
+        // No PCM or object identity crosses this boundary. The directory, store and
+        // predecessor generation stay owned until the final native publication effect.
         val records = chunks.iterator()
-        var first = 0
-        do {
-            val header = if (first == 0) INDEX_HEADER_BYTES else 0
-            val rows = minOf(recordCount - first, (bytes.size - header - INDEX_CRC_BYTES) / INDEX_RECORD_BYTES)
-            packet.clear()
+        indexGeneration = ChunkIndexOutput(indexA, indexB) { packet, rows ->
             repeat(rows) {
-                val r = records.next()
-                val codes = r.state.code.toInt() or (r.channelCount shl 8) or (sampleFormatCode(r.sampleFormat) shl 16)
-                packet.putInt(r.id.toInt()).putInt(codes)
-                    .putLong(r.createdAtMillis).putLong(r.payloadBytes).putLong(r.sampleFrames)
-                    .putInt(r.sampleRate).putInt(r.payloadChecksum)
+                val row = records.next()
+                val codes = row.state.code.toInt() or (row.channelCount shl 8) or (sampleFormatCode(row.sampleFormat) shl 16)
+                packet.putInt(row.id.toInt()).putInt(codes)
+                    .putLong(row.createdAtMillis).putLong(row.payloadBytes).putLong(row.sampleFrames)
+                    .putInt(row.sampleRate).putInt(row.payloadChecksum)
             }
-            val size = CaptureWriter.encodeIndex(bytes, first, recordCount, generation, nextChunkId.toInt())
-            if (size != header + rows * INDEX_RECORD_BYTES) throw IOException("Unable to serialize chunk index")
-            checksum.update(bytes, 0, size)
-            first += rows
-            if (first == recordCount) {
-                writeIntLE(bytes, size, checksum.value.toInt())
-                output.write(bytes, 0, size + INDEX_CRC_BYTES)
-            } else {
-                output.write(bytes, 0, size)
-            }
-        } while (first < recordCount)
+        }.publish(chunks.size, indexGeneration, nextChunkId.toInt(), retentionReadBuffer)
+        captureGapIndexPending = false
     }
 
     private fun readIndex(file: File, supersedeGeneration: Long? = null): ByteArray? {
@@ -3687,9 +3694,7 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val MAX_CHANNEL_COUNT = 2
         private const val MAX_RETIREMENT_TOMBSTONE_BYTES = 256
 
-        private const val INDEX_WRITE_BLOCK_BYTES = 64 * 1024
         private const val INDEX_HEADER_BYTES = 24
-        private const val INDEX_RECORD_BYTES = 48
         private const val INDEX_CRC_BYTES = 4
         private const val MAX_INDEX_BYTES = 64L * 1024L * 1024L
 

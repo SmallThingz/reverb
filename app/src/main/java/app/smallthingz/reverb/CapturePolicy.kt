@@ -169,6 +169,13 @@ internal object CapturePolicy {
         attached: Boolean, effect: java.util.function.IntPredicate): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
+    external fun recordingTileDisplay(): ByteArray
+    enum class SaveNoticeMode { REFRESH, LEGACY }
+    enum class SaveNoticeEffect {
+        ENSURE, SELECT, CANCEL_MISSING, ORPHANS, PRUNE_RENDERED, ALLOWED, PUBLISH, RETIRE_LEGACY,
+        LEGACY_PRESENT, LEGACY_ACTIVE, RESULTS_BLOCKED, DELETE_LEGACY,
+    }
+    external fun saveNoticePass(mode: Int, loaded: Boolean, effect: java.util.function.IntPredicate)
     external fun quickTileRows(raw: String, history: Boolean): IntArray?
     external fun quickTileSeconds(amount: Int, unit: Int): Int
     // 0 invalid, 1 admitted, 2 shortened. Unknown final duration is -1.

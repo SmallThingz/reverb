@@ -49,33 +49,6 @@ class PersistentAudioChunkStoreDurabilityTest {
     }
 
     @Test
-    fun failedIndexPublicationKeepsPreviousSlotAndRetryCreatesFreshStaging() = withStoreRoot { root ->
-        val target = File(root, BUFFER_INDEX_A_FILE_NAME)
-        val previous = pcmBytes(64)
-        val interrupted = pcmBytes(128)
-        val retry = pcmBytes(256)
-        publishAudioIndex(target, write = { it.write(previous) })
-        val temp = File(root, target.name + ".tmp")
-        assertThrows(AtomicMoveNotSupportedException::class.java) {
-            publishAudioIndex(target, { it.write(interrupted) }) { source, destination ->
-                assertEquals(target, destination)
-                assertEquals(temp, source)
-                assertArrayEquals(interrupted, source.readBytes())
-                throw AtomicMoveNotSupportedException(source.path, destination.path, "injected")
-            }
-        }
-        assertArrayEquals(previous, target.readBytes())
-        // Observe the abandoned regular file across retry: reopening it for overwrite would
-        // change what this reader sees even if the published index happened to look correct.
-        temp.inputStream().use { abandoned ->
-            publishAudioIndex(target, write = { it.write(retry) })
-            assertArrayEquals(interrupted, abandoned.readBytes())
-        }
-        assertArrayEquals(retry, target.readBytes())
-        assertFalse(temp.exists())
-    }
-
-    @Test
     fun restartIgnoresUnpublishedIndexAndRecoversExactPcm() = withStoreRoot { root ->
         val first = pcmBytes(512)
         val second = pcmBytes(128)

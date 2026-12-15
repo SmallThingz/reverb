@@ -948,6 +948,24 @@ internal object RecordingQuickTiles {
     )
 }
 
+// Android owns resources and Tile fields. Compose one late display plan from the
+// same projection used for click policy; never enter JNI on a live refresh.
+@JvmInline
+internal value class RecordingTileDisplay private constructor(private val bits: Int) {
+    val statusRes get() = statusResources[bits and 7]
+    val platformState get() = states[(bits shr 3) and 3]
+    val duration get() = bits and 32 != 0
+    companion object {
+        private val policy = CapturePolicy.recordingTileDisplay().also { check(it.size == 64) }
+        private val statusResources = intArrayOf(R.string.quick_tile_permission, R.string.quick_tile_recording,
+            R.string.quick_tile_stopped, R.string.quick_tile_full, R.string.quick_tile_off)
+        private val states = intArrayOf(Tile.STATE_UNAVAILABLE, Tile.STATE_INACTIVE, Tile.STATE_ACTIVE)
+        fun resolve(projection: Int, permitted: Boolean, suppressed: Boolean) = RecordingTileDisplay(
+            policy[(projection and 7) or ((projection shr 2) and 8) or permitted.bit(16) or suppressed.bit(32)].toInt(),
+        )
+    }
+}
+
 abstract class RecordingTileService : TileService() {
     protected abstract val bufferSlot: ReverbService.BufferSlot
     protected abstract val labelRes: Int
@@ -1042,65 +1060,20 @@ abstract class RecordingTileService : TileService() {
 
     private fun updateTile(snapshot: RecordingTileSnapshot) {
         val tile = qsTile ?: return
-        val rawUiState = recordingTileUiState(bufferSlot, snapshot)
-        val uiState = if (
-            rawUiState == RecordingTileUiState.RECORDING &&
+        val projection = TilePolicy.projection(bufferSlot, snapshot)
+        val suppressed = projection and 7 == RecordingTileUiState.RECORDING.ordinal &&
             RecordingQuickTiles.suppressRecordingState(bufferSlot, snapshot)
-        ) {
-            RecordingTileUiState.ACTIVE
-        } else {
-            rawUiState
-        }
-        val permissionGranted =
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val status = if (!permissionGranted) {
-            getString(R.string.quick_tile_permission)
-        } else {
-            when (uiState) {
-                RecordingTileUiState.RECORDING -> getString(R.string.quick_tile_recording)
-                RecordingTileUiState.ACTIVE,
-                RecordingTileUiState.AVAILABLE,
-                -> getString(R.string.quick_tile_stopped)
-                RecordingTileUiState.FULL -> getString(R.string.quick_tile_full)
-                RecordingTileUiState.DISABLED -> getString(R.string.quick_tile_off)
-            }
-        }
-        val showDuration = permissionGranted && recordingTileShowsDuration(bufferSlot, snapshot)
-        val duration = if (showDuration) formatShortTimer(recordingTileDurationSeconds(bufferSlot, snapshot)) else ""
+        val permitted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val display = RecordingTileDisplay.resolve(projection, permitted, suppressed)
+        val status = getString(display.statusRes)
+        val duration = if (display.duration) formatShortTimer(recordingTileDurationSeconds(bufferSlot, snapshot)) else null
         tile.label = getString(labelRes)
         tile.icon = tileIcon ?: Icon.createWithResource(this, iconRes).also { tileIcon = it }
-        tile.state = if (!permissionGranted) {
-            Tile.STATE_UNAVAILABLE
-        } else {
-            when (uiState) {
-                RecordingTileUiState.RECORDING -> Tile.STATE_ACTIVE
-                RecordingTileUiState.ACTIVE,
-                RecordingTileUiState.AVAILABLE,
-                -> Tile.STATE_INACTIVE
-                RecordingTileUiState.FULL,
-                RecordingTileUiState.DISABLED,
-                -> Tile.STATE_UNAVAILABLE
-            }
-        }
-        tile.contentDescription = when {
-            !permissionGranted -> "${tile.label}, $status"
-            showDuration -> "${tile.label}, $status, $duration"
-            else -> "${tile.label}, $status"
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when {
-                !permissionGranted -> status
-                showDuration -> duration
-                else -> status
-            }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tile.stateDescription = when {
-                !permissionGranted -> status
-                showDuration -> "$status, $duration"
-                else -> status
-            }
-        }
+        tile.state = display.platformState
+        val description = if (duration == null) status else "$status, $duration"
+        tile.contentDescription = "${tile.label}, $description"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tile.subtitle = duration ?: status
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) tile.stateDescription = description
         tile.updateTile()
         RecordingQuickTiles.onTileRendered(this, tileObservation, snapshot)
     }
