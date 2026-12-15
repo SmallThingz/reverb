@@ -1,6 +1,12 @@
 //! Native Android text borrowed for synchronous reads; decimal syntax matches Kotlin.
 use crate::jni::{Env, Object};
 
+pub(crate) fn blank(unit: u16) -> bool {
+    // Kotlin Char.isWhitespace combines the JVM whitespace and space categories.
+    matches!(unit, 0x0009..=0x000d | 0x001c..=0x0020 | 0x00a0 | 0x1680
+        | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000)
+}
+
 pub(crate) fn equal_ascii(chars: &[u16], ascii: &[u8]) -> bool {
     chars
         .iter()

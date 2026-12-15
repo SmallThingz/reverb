@@ -2,7 +2,7 @@
 //! per-entry allocation, platform IO, or JNI references in the portable rules.
 use crate::{
     jni::{Env, Object},
-    utf16::utf16_bounded,
+    utf16::{blank, utf16_bounded},
 };
 use core::ptr::null_mut;
 
@@ -43,12 +43,6 @@ fn java_ignore_case_ascii(unit: u16) -> u16 {
         0x212a => u16::from(b'k'),
         _ => ascii_fold(unit),
     }
-}
-
-fn blank(unit: u16) -> bool {
-    // Kotlin Char.isWhitespace combines the JVM whitespace and space categories.
-    matches!(unit, 0x0009..=0x000d | 0x001c..=0x0020 | 0x00a0 | 0x1680
-        | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000)
 }
 
 fn high(unit: u16) -> bool {

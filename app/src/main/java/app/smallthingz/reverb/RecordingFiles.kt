@@ -27,7 +27,6 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import java.io.File
-import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -37,8 +36,6 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.io.PushbackInputStream
-import java.net.URI
-import java.net.URLDecoder
 import java.nio.channels.FileChannel
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -129,140 +126,6 @@ internal fun recordingStorageIdIsValid(
         RecordingStorageType.MEDIASTORE -> mediaStoreRecordingIdIsValid(id)
     }
 }
-
-private data class DocumentStorageScope(
-    val authority: String,
-    val treeId: String,
-    val documentId: String?,
-)
-
-private const val ANDROID_URI_UNRESERVED = "_-!.~'()*"
-private val HEX_DIGITS = "0123456789ABCDEF"
-
-private fun androidUriEncodeComponent(value: String): String = buildString {
-    var current = 0
-    while (current < value.length) {
-        val allowedStart = current
-        while (current < value.length) {
-            val char = value[current]
-            val allowed = char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' ||
-                char in ANDROID_URI_UNRESERVED
-            if (!allowed) break
-            current++
-        }
-        if (current > allowedStart) append(value, allowedStart, current)
-        if (current == value.length) break
-
-        val encodedStart = current
-        while (current < value.length) {
-            val char = value[current]
-            val allowed = char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' ||
-                char in ANDROID_URI_UNRESERVED
-            if (allowed) break
-            current++
-        }
-        value.substring(encodedStart, current).toByteArray(StandardCharsets.UTF_8).forEach { byte ->
-            val unsigned = byte.toInt() and 0xff
-            append('%')
-            append(HEX_DIGITS[unsigned ushr 4])
-            append(HEX_DIGITS[unsigned and 0x0f])
-        }
-    }
-}
-
-private fun documentStorageSegmentIsCanonical(raw: String): Boolean {
-    if (raw.isBlank()) return false
-    return runCatching {
-        val decoded = URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
-        raw == androidUriEncodeComponent(decoded)
-    }.getOrDefault(false)
-}
-
-private fun parseDocumentStorageScope(id: String): DocumentStorageScope? = runCatching {
-    val uri = URI(id)
-    if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
-        uri.rawAuthority != uri.authority || uri.rawQuery != null || uri.rawFragment != null
-    ) {
-        return@runCatching null
-    }
-    val segments = uri.rawPath.orEmpty().split('/')
-    when {
-        segments.size == 3 && segments[0].isEmpty() &&
-            segments[1] == "tree" && documentStorageSegmentIsCanonical(segments[2]) ->
-            DocumentStorageScope(requireNotNull(uri.authority), segments[2], null)
-        segments.size == 5 && segments[0].isEmpty() &&
-            segments[1] == "tree" && documentStorageSegmentIsCanonical(segments[2]) &&
-            segments[3] == "document" && documentStorageSegmentIsCanonical(segments[4]) ->
-            DocumentStorageScope(requireNotNull(uri.authority), segments[2], segments[4])
-        else -> null
-    }
-}.getOrNull()
-
-internal fun documentTreeIdIsValid(id: String): Boolean {
-    val tree = parseDocumentStorageScope(id) ?: return false
-    return tree.documentId == null
-}
-
-/** Normalize external URI spelling once; durable journals still require the canonical form. */
-internal fun canonicalDocumentTreeId(id: String): String? = runCatching {
-    val uri = URI(id)
-    if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
-        uri.rawAuthority != uri.authority || uri.rawQuery != null || uri.rawFragment != null
-    ) return@runCatching null
-    val segments = uri.rawPath.orEmpty().split('/')
-    if (segments.size != 3 || segments[0].isNotEmpty() || segments[1] != "tree") return@runCatching null
-    val raw = segments[2]
-    val bytes = ByteArrayOutputStream(raw.length)
-    var offset = 0
-    while (offset < raw.length) {
-        if (raw[offset] == '%') {
-            bytes.write(raw.substring(offset + 1, offset + 3).toInt(16))
-            offset += 3
-        } else {
-            val end = raw.indexOf('%', offset).takeIf { it >= 0 } ?: raw.length
-            bytes.write(raw.substring(offset, end).toByteArray(StandardCharsets.UTF_8))
-            offset = end
-        }
-    }
-    // Reject malformed UTF-8 instead of silently retargeting it to a replacement glyph.
-    val decoded = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
-    if (decoded.isBlank() || decoded.any { it == '\u0000' }) return@runCatching null
-    val normalized = "content://${uri.authority}/tree/${androidUriEncodeComponent(decoded)}"
-    normalized.takeIf(::documentTreeIdIsValid)
-}.getOrNull()
-
-internal fun documentRecordingIdIsValid(id: String): Boolean =
-    parseDocumentStorageScope(id)?.documentId != null
-
-internal fun documentRecordingBelongsToTree(
-    recordingId: String,
-    treeId: String,
-): Boolean {
-    val recording = parseDocumentStorageScope(recordingId) ?: return false
-    val tree = parseDocumentStorageScope(treeId) ?: return false
-    return recording.documentId != null && tree.documentId == null &&
-        recording.authority == tree.authority && recording.treeId == tree.treeId
-}
-
-internal fun mediaStoreRecordingIdIsValid(id: String): Boolean = runCatching {
-    val uri = URI(id)
-    val segments = uri.rawPath.orEmpty().split('/')
-    val rowIdText = segments.getOrNull(4).orEmpty()
-    val rowId = rowIdText.toLongOrNull()
-    uri.scheme == "content" &&
-        uri.authority == MediaStore.AUTHORITY &&
-        uri.rawAuthority == uri.authority &&
-        uri.rawQuery == null &&
-        uri.rawFragment == null &&
-        uri.rawPath == uri.path &&
-        segments.size == 5 &&
-        segments[0].isEmpty() &&
-        segments[1].isNotBlank() &&
-        segments[2] == "audio" &&
-        segments[3] == "media" &&
-        rowId != null &&
-        rowId.toString() == rowIdText
-}.getOrDefault(false)
 
 internal fun managedRecordingFileDirectoryIds(context: Context): Set<String> = setOf(
     getSavedRecordingsDirectory(context.applicationContext).absolutePath,
@@ -2030,10 +1893,8 @@ internal fun documentProviderIdentitiesShareTree(before: String, after: String):
     }
     val beforeId = documentId(before) ?: return false
     val afterId = documentId(after) ?: return false
-    val beforeScope = parseDocumentStorageScope(beforeId) ?: return false
-    val afterScope = parseDocumentStorageScope(afterId) ?: return false
-    return beforeScope.documentId != null && afterScope.documentId != null &&
-        beforeScope.authority == afterScope.authority && beforeScope.treeId == afterScope.treeId
+    val tree = documentRecordingTreeId(beforeId) ?: return false
+    return documentRecordingBelongsToTree(afterId, tree)
 }
 
 internal fun recordingContentIdentityMatches(
@@ -2368,9 +2229,9 @@ internal fun deleteVerifiedDocumentAndConfirm(
     deleteFailureObserved: ((Throwable) -> Unit)? = null,
     beforeDelete: () -> Boolean,
 ): Boolean {
-    val scope = parseDocumentStorageScope(id)?.takeIf { it.documentId != null } ?: return false
+    val treeId = documentRecordingTreeId(id) ?: return false
     val uri = id.toUri()
-    val tree = "content://${scope.authority}/tree/${scope.treeId}".toUri()
+    val tree = treeId.toUri()
     // Membership is evidence for this attempt only. An arbitrary descendant missing from the
     // root listing, or an old journal after process loss, does not prove physical absence.
     val wasDirectChild = runCatching {

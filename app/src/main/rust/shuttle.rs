@@ -145,6 +145,7 @@ mod index_stream;
 mod save_manifest;
 mod pcm_reference;
 mod recording_name;
+mod recording_path;
 mod incident_marker;
 mod incident_history;
 mod cleanup_replay;

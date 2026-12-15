@@ -35,6 +35,50 @@ class DocumentCompatibilityTest {
     }
 
     @Test
+    fun journalCanonicalChecksDoNotBecomeTheTreePickerNormalizer() {
+        // Released journals recognized valid escaped spellings, even where the picker
+        // has always refused to configure a blank or NUL-containing destination.
+        for (segment in listOf("%00", "%20%09", "%E2%80%AF")) {
+            val tree = "content://documents/tree/$segment"
+            assertTrue(tree, documentTreeIdIsValid(tree))
+            assertTrue(tree, documentRecordingBelongsToTree("$tree/document/item", tree))
+            assertNull(tree, canonicalDocumentTreeId(tree))
+        }
+        val normal = "content://documents/tree/" + "%F0%9F%98%80".repeat(512) + "%2Fchild"
+        assertTrue(documentTreeIdIsValid(normal))
+        assertEquals(normal, canonicalDocumentTreeId(normal.replace("%2Fchild", "%2fchild")))
+        assertTrue(documentRecordingBelongsToTree("$normal/document/%EF%BF%BD", normal))
+        assertFalse(documentRecordingBelongsToTree("$normal/document/%FF", normal))
+        assertFalse(documentRecordingBelongsToTree("$normal/document/item", normal.replace("documents", "elsewhere")))
+    }
+
+    @Test
+    fun mediaStoreIdentityStillRequiresTheReleasedCanonicalSignedLong() {
+        val row = "content://media/external_primary/audio/media/"
+        for (id in listOf("0", "37", "-9223372036854775808", "9223372036854775807")) {
+            assertTrue(row + id, mediaStoreRecordingIdIsValid(row + id))
+        }
+        for (id in listOf("-0", "+1", "01", "١", "%31", "9223372036854775808", "-9223372036854775809", "1/")) {
+            assertFalse(row + id, mediaStoreRecordingIdIsValid(row + id))
+        }
+        assertFalse(mediaStoreRecordingIdIsValid("content://m%65dia/external/audio/media/1"))
+    }
+
+    @Test
+    fun observedParentRequiresAnExactDocumentAndPreservesEscapedSeparators() {
+        val tree = "content://10@documents/tree/a%2Fdocument%2Fb%3A%252F"
+        val child = "$tree/document/c%2Fdocument%2Fd"
+        assertEquals(tree, documentRecordingTreeId(child))
+        assertEquals("content://documents/tree/%00", documentRecordingTreeId("content://documents/tree/%00/document/a"))
+        for (invalid in listOf(tree, "$child/", "$child?query", "$child#fragment", "$tree/document/",
+            "$child/document/other", child.replace("%2F", "%2f"), child.replace("10@", "%31%30@"),
+            child.replace("c%2F", "%FF"))) {
+            assertNull(invalid, documentRecordingTreeId(invalid))
+        }
+        assertFalse(documentRecordingBelongsToTree(child.replace("10@", ""), tree))
+    }
+
+    @Test
     fun nativeIdentityRoundTripsAndOnlyExactRevisionMatchesReads() {
         val encoded = native.encode()
         assertEquals(native, parseDocumentNativeIdentity(encoded))

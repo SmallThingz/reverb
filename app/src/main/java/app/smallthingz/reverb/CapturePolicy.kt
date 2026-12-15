@@ -3,6 +3,8 @@ package app.smallthingz.reverb
 internal object CapturePolicy {
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun recordingStoragePath(rawPath: String, treePath: String?, mode: Int): Int
+    external fun canonicalStorageTreePath(rawPath: String): String?
     external fun recordingNameAccepted(name: String, mode: Int): Boolean
     external fun generatedRecordingName(base: String, suffix: String, extension: String, reserve: Boolean): String?
     external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
