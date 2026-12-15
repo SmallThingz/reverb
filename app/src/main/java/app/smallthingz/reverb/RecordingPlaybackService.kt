@@ -540,11 +540,12 @@ class RecordingPlaybackService : Service() {
         }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     private fun notification(): Notification {
-        val transport = recordingPlaybackPhase(playing, ownership.wantsPlayback)
+        val transport = ownership.sessionState
+        val offersPause = transport != PlaybackState.STATE_PAUSED
         val statusText = when (transport) {
-            RecordingPlaybackPhase.PREPARING -> R.string.recording_playback_preparing
-            RecordingPlaybackPhase.PLAYING -> R.string.recording_playback_playing
-            RecordingPlaybackPhase.PAUSED -> R.string.recording_playback_paused
+            PlaybackState.STATE_BUFFERING -> R.string.recording_playback_preparing
+            PlaybackState.STATE_PLAYING -> R.string.recording_playback_playing
+            else -> R.string.recording_playback_paused
         }
         val open = recording?.let { RecordingPlaybackRequest.intentFor(this, it) } ?: Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -555,11 +556,11 @@ class RecordingPlaybackService : Service() {
             .setContentText(getString(statusText))
             .setContentIntent(PendingIntent.getActivity(this, 7391, open,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
-            .setOnlyAlertOnce(true).setOngoing(transport.offersPause).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true).setOngoing(offersPause).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .addAction(if (transport.offersPause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-                getString(if (transport.offersPause) R.string.player_pause else R.string.player_play),
-                actionIntent(if (transport.offersPause) ACTION_PAUSE else ACTION_PLAY))
+            .addAction(if (offersPause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                getString(if (offersPause) R.string.player_pause else R.string.player_play),
+                actionIntent(if (offersPause) ACTION_PAUSE else ACTION_PLAY))
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.recording_playback_stop),
                 actionIntent(ACTION_STOP))
             .setDeleteIntent(actionIntent(ACTION_STOP))
@@ -593,8 +594,7 @@ class RecordingPlaybackService : Service() {
         }
         session.setPlaybackState(PlaybackState.Builder().setActions(
             PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_STOP or PlaybackState.ACTION_SEEK_TO)
-            .setState(if (playing) PlaybackState.STATE_PLAYING else if (ownership.wantsPlayback) PlaybackState.STATE_BUFFERING
-                else PlaybackState.STATE_PAUSED, position.toLong(), if (playing) 1f else 0f).build())
+            .setState(ownership.sessionState, position.toLong(), if (playing) 1f else 0f).build())
         if (updateNotification && ownership.active) {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
         }

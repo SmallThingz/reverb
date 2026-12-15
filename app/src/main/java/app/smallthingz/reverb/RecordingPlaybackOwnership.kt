@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import android.media.session.PlaybackState
+
 internal object PlaybackWire {
     init { System.loadLibrary("reverb_file_move") }
     const val REPLACE = 0
@@ -48,6 +50,7 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
 
     val prepared get() = state[0] and 32L != 0L
     val playing get() = state[0] and 64L != 0L
+    val sessionState get() = PlaybackState.STATE_PAUSED + (state[0].toInt() ushr 13 and 7)
     val ready get() = state[0] and 512L != 0L
     val advancing get() = state[0] and 1024L != 0L
     val clockEpoch get() = state[4]

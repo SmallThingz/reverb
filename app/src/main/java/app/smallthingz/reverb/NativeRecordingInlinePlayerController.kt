@@ -461,8 +461,7 @@ internal class NativeRecordingInlinePlayerController(
             if (!trimMode) {
                 if (controls() and PlayerControl.ORDINARY == 0) return
                 val playback = RecordingPlayback.state.value
-                if (playback.matches(recording) &&
-                    recordingPlaybackPhase(playback.playing, playback.wantsPlayback).offersPause) RecordingPlayback.pause(recording)
+                if (playback.matches(recording) && (playback.playing || playback.wantsPlayback)) RecordingPlayback.pause(recording)
                 else RecordingPlayback.play(appContext, recording,
                     if (currentPosition >= duration) 0 else null)
                 return

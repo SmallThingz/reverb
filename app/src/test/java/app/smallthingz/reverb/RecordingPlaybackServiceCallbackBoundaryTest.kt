@@ -14,6 +14,7 @@ import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.MediaMetadata
 import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Handler
@@ -985,6 +986,30 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
         }
 
     @Test
+    @Config(shadows = [PlaybackReentryShadow::class])
+    fun pauseInMetadataChangesTheOuterSessionAndNotice() = reentrantPause(inMetadata = true)
+
+    @Test
+    @Config(shadows = [PlaybackReentryShadow::class])
+    fun pauseInSessionChangesTheOuterNotice() = reentrantPause(inMetadata = false)
+
+    private fun reentrantPause(inMetadata: Boolean) = withPlaybackService { _, _, callback, _ ->
+        val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
+        val selected = checkNotNull(RecordingPlayback.state.value.recording)
+        val session = readField(service, "session") as MediaSession
+        val shadow = Shadow.extract<PlaybackReentryShadow>(session)
+        shadow.states.clear()
+        if (inMetadata) shadow.onMetadata = callback::onPause else shadow.onState = callback::onPause
+        service.renameMatching(selected, selected.copy(displayName = "changed.wav"))
+        val first = if (inMetadata) PlaybackState.STATE_PAUSED else PlaybackState.STATE_BUFFERING
+        assertEquals(listOf(first, PlaybackState.STATE_PAUSED), shadow.states)
+        val manager = checkNotNull(service.getSystemService(NotificationManager::class.java))
+        val notice = manager.activeNotifications.single { it.id == 7391 }.notification
+        assertEquals(service.getString(R.string.recording_playback_paused), notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+        assertEquals(service.getString(R.string.player_play), notice.actions.first().title.toString())
+    }
+
+    @Test
     @Config(shadows = [PlaybackMetadataShadow::class])
     fun pausedSeeksReuseMetadataButPreparationRenameAndStopPublishChanges() =
         withPlaybackService(declaredDuration = 1_000) { media, _, callback, _ ->
@@ -1543,6 +1568,25 @@ class PlaybackSessionOsShadow {
             }
             return hostUnixStat(descriptorPath, noFollowLinks = false)
         }
+    }
+}
+
+/** Invoke a real registered control once at the designated publication boundary. */
+@Implements(MediaSession::class)
+class PlaybackReentryShadow {
+    val states = mutableListOf<Int>()
+    var onMetadata: (() -> Unit)? = null
+    var onState: (() -> Unit)? = null
+
+    @Implementation
+    fun setMetadata(metadata: MediaMetadata?) {
+        if (metadata != null) onMetadata.also { onMetadata = null }?.invoke()
+    }
+
+    @Implementation
+    fun setPlaybackState(state: PlaybackState?) {
+        states.add(checkNotNull(state).state)
+        onState.also { onState = null }?.invoke()
     }
 }
 

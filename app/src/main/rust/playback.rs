@@ -18,6 +18,7 @@ const READY: i64 = 512;
 const ADVANCING: i64 = 1024;
 const TICK_QUEUED: i64 = 2048;
 const TICK_RUNNING: i64 = 4096;
+const SESSION_SHIFT: u32 = 13;
 
 // Only actionable effects cross back to the platform. All transitions are
 // synchronous: no clock, callback, descriptor or delayed closure lives here.
@@ -295,7 +296,11 @@ unsafe extern "system" fn step(
         media(&mut words, event, value, resume != 0, requested)
     };
     let flags = &mut words[0];
-    *flags &= !(READY | ADVANCING);
+    // PlaybackState minus PAUSED (2): zero-filled transports start paused.
+    // PLAYING wins even after intent revocation, until the player pauses.
+    let phase = match *flags & (PLAY | PLAYING) { 0 => 0i64, PLAY => 4, _ => 1 };
+    *flags &= !(READY | ADVANCING | (7 << SESSION_SHIFT));
+    *flags |= phase << SESSION_SHIFT;
     // Pause, EOF and retirement also remove the service Runnable. A late end
     // from an interrupted publication must not touch a replacement's timer.
     if *flags & (ACTIVE | PLAYING) != ACTIVE | PLAYING {
