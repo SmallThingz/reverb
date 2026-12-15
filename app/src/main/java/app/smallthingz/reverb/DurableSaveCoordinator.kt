@@ -212,152 +212,12 @@ internal class DurableSaveCoordinator private constructor(private val context: C
             DurableSaveJobs.publish(record.pending(
                 if (record.stage == DurableSaveStage.QUEUED && record.error.isEmpty()) SavePhase.SAVING else SavePhase.RECOVERING,
             ))
-            // The route is revalidated against the persisted stage after every effect.
-            // A provider or journal exception never advances it.
-            var step = Step.BEGIN.next(record.stage.code)
-            if (step == Step.RESET) {
-                val partial = record.output
-                var proof = record.fingerprint
-                fun target() = requireNotNull(partial)
-                val reset = CapturePolicy.recoverWriting(
-                    record.stage.code, partial?.storageType?.storageCode?.toInt() ?: 0,
-                    record.creationName.isNotEmpty(), !partial?.stagingIdentity.isNullOrBlank(), proof != null,
-                ) { op ->
-                    when (op) {
-                        Replay.ATTEMPT -> if (!durableSaveCreationAttemptIsAbsent(
-                                context, record.request.directoryId, record.creationName)
-                        ) {
-                            throw IOException("Output creation was interrupted; its staging attempt remains tracked")
-                        }
-                        Replay.MISSING -> return@recoverWriting outputCleanupAssetState(
-                            context, target().storageType, target().id) == OutputCleanupAssetState.MISSING
-                        Replay.CONFIRM_MISSING -> if (!confirmMissingFileRecordingDurable(requireNotNull(target().file))) {
-                            throw IOException("Interrupted output absence is not durable")
-                        }
-                        Replay.SLOT -> return@recoverWriting !requireWritingStagingSlot(
-                            record, target())?.providerIdentity.isNullOrBlank()
-                        Replay.IDENTIFY -> if (resolveProviderRecordingIdentity(context, target().storageType,
-                                requireNotNull(target().uri)).isBlank()
-                        ) throw IOException("Interrupted output still has no stable identity; staging is preserved")
-                        Replay.PROVE -> {
-                            proof = proveInterruptedWrite(record, target(), checkActive)
-                            return@recoverWriting proof != null
-                        }
-                        Replay.RECHECK -> requireWritingStagingSlot(record, target())
-                        Replay.PRESERVE -> {
-                            if (!isDurableSaveCopyStagingName(target().stagingDisplayName, target().displayName)) {
-                                throw IOException("Interrupted output may still be published; staging is preserved")
-                            }
-                            journal.preserveWritingManifest(record)
-                            DurableSaveFaultHooks.reached(id, "WRITING_ATTEMPT_PRESERVED")
-                        }
-                        Replay.PERSIST -> commit(record.copy(fingerprint = requireNotNull(proof)))
-                        Replay.CLEANUP -> if (!suppressAndDeleteOutputTarget(context, target(), requireNotNull(proof))) {
-                            throw IOException("Interrupted output cleanup is pending")
-                        }
-                        Replay.QUEUE -> commit(record.copy(stage = DurableSaveStage.QUEUED, output = null,
-                            fingerprint = null, creationName = "", error = ""))
-                        else -> return@recoverWriting false
-                    }
-                    true
-                }
-                if (!reset) throw IOException("Invalid interrupted save replay")
-                step = step.next(record.stage.code)
-            }
-            if (step == Step.WRITE) {
-                // One invocation owns this scratch across both complete verification passes.
-                val verificationScratch = ByteArray(64 * 1024)
-                val directory = journal.directory(id)
-                fun verifySources(phase: Progress) {
-                    val objects = record.source.objects
-                    objects.forEachIndexed { index, proof ->
-                        checkActive()
-                        DurablePcmPins.verify(directory, proof, scratch = verificationScratch)
-                        progress(phase, index + 1L, objects.size.toDouble())
-                    }
-                }
-                verifySources(Progress.SOURCE)
-                val request = record.request
-                val bytesPerSecond = request.sampleRate.toLong() * request.channelCount * request.sampleFormat.bytesPerSample
-                val totalBytes = record.source.range.durationSeconds * bytesPerSecond
-                val tree = canonicalDocumentTreeId(request.directoryId)?.let(Uri::parse)
-                if (tree == null && request.directoryId != getOutputDirectoryId(context, null)) {
-                    throw IOException("Saved destination is no longer available")
-                }
-                checkActive()
-                val target = createOutputTargetInDirectory(context, tree, request.name, request.format.outputMimeType,
-                    record.source.range.startedAtMillis, StagingOutputKind.COPY, beforeCreate = { name ->
-                        commit(record.copy(stage = DurableSaveStage.WRITING, creationName = name, error = ""))
-                        DurableSaveFaultHooks.reached(id, "CREATION_INTENT_DURABLE")
-                    })
-                DurableSaveFaultHooks.reached(id, "AFTER_CREATE_BEFORE_MANIFEST")
-                commit(record.copy(stage = DurableSaveStage.WRITING, output = target))
-                if (target.stagingIdentity.isBlank()) throw IOException("Output creation has no stable object identity")
-                DurableSaveFaultHooks.reached(id, "BEFORE_WRITER")
-                val writer = createRecordingAudioWriter(context, target, request.format, request.sampleRate,
-                    request.channelCount, request.sampleFormat, request.flacCompression)
-                writer.useForDurableSave {
-                    record.source.range.readNormalized(request.sampleRate, request.channelCount, request.sampleFormat,
-                        exportFrameLimit(request.format, request.codec, request.sampleRate, request.channelCount, request.sampleFormat)) {
-                            bytes, offset, count ->
-                        checkActive()
-                        writer.write(bytes, offset, count)
-                        DurableSaveFaultHooks.reached(id, "PCM_BATCH")
-                        progress(Progress.PCM, writer.totalSampleBytesWritten, totalBytes)
-                        count
-                    }
-                    checkActive()
-                    if (writer.totalSampleBytesWritten <= 0) throw IOException("Save produced no PCM")
-                }
-                checkActive()
-                progress(Progress.DRAIN)
-                val fingerprint = writer.verify(context, checkActive)
-                progress(Progress.VERIFIED)
-                verifySources(Progress.RECHECK)
-                val duration = (writer.totalSampleBytesWritten * 1000.0 / bytesPerSecond).toLong()
-                commit(record.copy(stage = DurableSaveStage.VERIFIED, fingerprint = fingerprint,
-                    materializedDurationMillis = duration))
-                DurableSaveFaultHooks.reached(id, "VERIFIED_DURABLE")
-                step = step.next(record.stage.code)
-            }
-            if (step == Step.PUBLISH || step == Step.REPLAY) {
-                progress(Progress.PUBLISH)
-                val target = record.output ?: throw IOException("Save output manifest is incomplete")
-                val fingerprint = record.fingerprint ?: throw IOException("Save verification manifest is incomplete")
-                if (!putVerifiedExportStaging(context, target, fingerprint, id)) {
-                    throw IOException("Unable to persist verified save recovery")
-                }
-                checkActive()
-                val recovered = if (step == Step.REPLAY)
-                    recoverDurableSavePublication(context, target, fingerprint) else null
-                val published = recovered ?: finalizeOutputTarget(context, target, fingerprint,
-                    publicationProgress = { copied, total ->
-                        progress(Progress.COPY, copied, total.toDouble())
-                    },
-                ) { exactTarget ->
-                    checkActive()
-                    commit(record.copy(stage = DurableSaveStage.PUBLISHING, output = exactTarget))
-                    DurableSaveFaultHooks.reached(id, "BEFORE_PUBLISH")
-                }
-                record = record.copy(stage = DurableSaveStage.PUBLISHED, output = published,
-                    fingerprint = outputCleanupFingerprintForTarget(published, fingerprint))
-                reservePublishedOutput(published)
-                DurableSaveFaultHooks.reached(id, "AFTER_RENAME_BEFORE_MANIFEST")
-                commit(record)
-                progress(Progress.PUBLISHED)
-                DurableSaveFaultHooks.reached(id, "PUBLISHED_DURABLE")
-                step = step.next(record.stage.code)
-            }
-            if (step != Step.CATALOG) {
-                throw IOException("Save cannot materialize from ${record.stage}")
-            }
-            var target = record.output ?: throw IOException("Published save identity is missing")
-            var fingerprint = record.fingerprint ?: throw IOException("Published save proof is missing")
-            reservePublishedOutput(target)
-            val request = record.request
-            var recording = buildRecordingEntity(context, target, record.materializedDurationMillis,
-                buildCodecSummary(context, request.format, request.sampleRate, request.channelCount, request.sampleFormat,
-                    request.flacCompression), knownSizeBytes = fingerprint.digest.byteCount)
+            lateinit var target: RecordingOutputTarget
+            lateinit var fingerprint: StableOutputFingerprint
+            lateinit var recording: RecordingEntity
+            lateinit var registered: RecordingEntity
+            lateinit var completion: PublishedSaveCompletionProof
+            var catalogEntered = false
             fun verifyPublishedOutput(): StableOutputFingerprint {
                 val current = readStableOutputFingerprint(context, target.storageType, target.id, fingerprint.providerIdentity,
                     expectedByteCount = fingerprint.digest.byteCount, allowNativeRevisionDrift = true)
@@ -382,39 +242,179 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                 reportUnexpectedRecordingOperationFailure(context, "Save recording catalog", failure)
                 recording
             }
-            var registered = try {
-                registerPublishedOutput()
-            } catch (failure: RecordingCatalogIdentityChangedException) {
-                // Rebind an older journal identity once, then retry ordinary catalog registration.
-                val candidate = if (target.storageType == RecordingStorageType.MEDIASTORE) {
-                    val uri = target.uri ?: throw failure
-                    val legacy = fingerprint.providerIdentity ?: throw failure
-                    if (target.staging || target.id != uri.toString() ||
-                        !providerRecordingIdentityMatches(target.publishedIdentity, legacy)
-                    ) throw failure
-                    val observed = resolveProviderCatalogObservation(context, target.storageType, uri) ?: throw failure
-                    if (target.displayName != observed.displayName ||
-                        !isLegacyMediaStoreRevisionUpgrade(legacy, observed.identity)
-                    ) throw failure
-                    observed.identity
-                } else {
-                    if (fingerprint.providerIdentity?.let(::parseDocumentNativeIdentity) == null) throw failure
-                    null
-                }
-                val current = verifyPublishedOutput()
-                if (candidate != null && !providerRecordingIdentityMatches(candidate, current.providerIdentity.orEmpty())) {
-                    throw failure
-                }
-                if (!adoptVerifiedRevision(current)) throw failure
-                registerPublishedOutput()
-            }
-            DurableSaveFaultHooks.reached(id, "AFTER_CATALOG")
-            progress(Progress.CATALOG)
-            lateinit var completion: PublishedSaveCompletionProof
-            step = step.next(record.stage.code)
-            while (step != Step.DONE) {
+
+            val done = CapturePolicy.saveMaterialize(record.stage.code) { action ->
+                val step = Step.entries[action]
                 var signal = Step.OK
                 when (step) {
+                    Step.RESET -> {
+                        val partial = record.output
+                        var proof = record.fingerprint
+                        fun target() = requireNotNull(partial)
+                        val reset = CapturePolicy.recoverWriting(
+                            record.stage.code, partial?.storageType?.storageCode?.toInt() ?: 0,
+                            record.creationName.isNotEmpty(), !partial?.stagingIdentity.isNullOrBlank(), proof != null,
+                        ) { op ->
+                            when (op) {
+                                Replay.ATTEMPT -> if (!durableSaveCreationAttemptIsAbsent(
+                                        context, record.request.directoryId, record.creationName)
+                                ) {
+                                    throw IOException("Output creation was interrupted; its staging attempt remains tracked")
+                                }
+                                Replay.MISSING -> return@recoverWriting outputCleanupAssetState(
+                                    context, target().storageType, target().id) == OutputCleanupAssetState.MISSING
+                                Replay.CONFIRM_MISSING -> if (!confirmMissingFileRecordingDurable(requireNotNull(target().file))) {
+                                    throw IOException("Interrupted output absence is not durable")
+                                }
+                                Replay.SLOT -> return@recoverWriting !requireWritingStagingSlot(
+                                    record, target())?.providerIdentity.isNullOrBlank()
+                                Replay.IDENTIFY -> if (resolveProviderRecordingIdentity(context, target().storageType,
+                                        requireNotNull(target().uri)).isBlank()
+                                ) throw IOException("Interrupted output still has no stable identity; staging is preserved")
+                                Replay.PROVE -> {
+                                    proof = proveInterruptedWrite(record, target(), checkActive)
+                                    return@recoverWriting proof != null
+                                }
+                                Replay.RECHECK -> requireWritingStagingSlot(record, target())
+                                Replay.PRESERVE -> {
+                                    if (!isDurableSaveCopyStagingName(target().stagingDisplayName, target().displayName)) {
+                                        throw IOException("Interrupted output may still be published; staging is preserved")
+                                    }
+                                    journal.preserveWritingManifest(record)
+                                    DurableSaveFaultHooks.reached(id, "WRITING_ATTEMPT_PRESERVED")
+                                }
+                                Replay.PERSIST -> commit(record.copy(fingerprint = requireNotNull(proof)))
+                                Replay.CLEANUP -> if (!suppressAndDeleteOutputTarget(context, target(), requireNotNull(proof))) {
+                                    throw IOException("Interrupted output cleanup is pending")
+                                }
+                                Replay.QUEUE -> commit(record.copy(stage = DurableSaveStage.QUEUED, output = null,
+                                    fingerprint = null, creationName = "", error = ""))
+                                else -> return@recoverWriting false
+                            }
+                            true
+                        }
+                        if (!reset) throw IOException("Invalid interrupted save replay")
+                    }
+                    Step.WRITE -> {
+                        // One invocation owns this scratch across both complete verification passes.
+                        val verificationScratch = ByteArray(64 * 1024)
+                        val directory = journal.directory(id)
+                        fun verifySources(phase: Progress) {
+                            val objects = record.source.objects
+                            objects.forEachIndexed { index, proof ->
+                                checkActive()
+                                DurablePcmPins.verify(directory, proof, scratch = verificationScratch)
+                                progress(phase, index + 1L, objects.size.toDouble())
+                            }
+                        }
+                        verifySources(Progress.SOURCE)
+                        val request = record.request
+                        val bytesPerSecond = request.sampleRate.toLong() * request.channelCount * request.sampleFormat.bytesPerSample
+                        val totalBytes = record.source.range.durationSeconds * bytesPerSecond
+                        val tree = canonicalDocumentTreeId(request.directoryId)?.let(Uri::parse)
+                        if (tree == null && request.directoryId != getOutputDirectoryId(context, null)) {
+                            throw IOException("Saved destination is no longer available")
+                        }
+                        checkActive()
+                        val target = createOutputTargetInDirectory(context, tree, request.name, request.format.outputMimeType,
+                            record.source.range.startedAtMillis, StagingOutputKind.COPY, beforeCreate = { name ->
+                                commit(record.copy(stage = DurableSaveStage.WRITING, creationName = name, error = ""))
+                                DurableSaveFaultHooks.reached(id, "CREATION_INTENT_DURABLE")
+                            })
+                        DurableSaveFaultHooks.reached(id, "AFTER_CREATE_BEFORE_MANIFEST")
+                        commit(record.copy(stage = DurableSaveStage.WRITING, output = target))
+                        if (target.stagingIdentity.isBlank()) throw IOException("Output creation has no stable object identity")
+                        DurableSaveFaultHooks.reached(id, "BEFORE_WRITER")
+                        val writer = createRecordingAudioWriter(context, target, request.format, request.sampleRate,
+                            request.channelCount, request.sampleFormat, request.flacCompression)
+                        writer.useForDurableSave {
+                            record.source.range.readNormalized(request.sampleRate, request.channelCount, request.sampleFormat,
+                                exportFrameLimit(request.format, request.codec, request.sampleRate, request.channelCount, request.sampleFormat)) {
+                                    bytes, offset, count ->
+                                checkActive()
+                                writer.write(bytes, offset, count)
+                                DurableSaveFaultHooks.reached(id, "PCM_BATCH")
+                                progress(Progress.PCM, writer.totalSampleBytesWritten, totalBytes)
+                                count
+                            }
+                            checkActive()
+                            if (writer.totalSampleBytesWritten <= 0) throw IOException("Save produced no PCM")
+                        }
+                        checkActive()
+                        progress(Progress.DRAIN)
+                        val fingerprint = writer.verify(context, checkActive)
+                        progress(Progress.VERIFIED)
+                        verifySources(Progress.RECHECK)
+                        val duration = (writer.totalSampleBytesWritten * 1000.0 / bytesPerSecond).toLong()
+                        commit(record.copy(stage = DurableSaveStage.VERIFIED, fingerprint = fingerprint,
+                            materializedDurationMillis = duration))
+                        DurableSaveFaultHooks.reached(id, "VERIFIED_DURABLE")
+                    }
+                    Step.PUBLISH, Step.REPLAY -> {
+                        progress(Progress.PUBLISH)
+                        val target = record.output ?: throw IOException("Save output manifest is incomplete")
+                        val fingerprint = record.fingerprint ?: throw IOException("Save verification manifest is incomplete")
+                        if (!putVerifiedExportStaging(context, target, fingerprint, id)) {
+                            throw IOException("Unable to persist verified save recovery")
+                        }
+                        checkActive()
+                        val recovered = if (step == Step.REPLAY)
+                            recoverDurableSavePublication(context, target, fingerprint) else null
+                        val published = recovered ?: finalizeOutputTarget(context, target, fingerprint,
+                            publicationProgress = { copied, total ->
+                                progress(Progress.COPY, copied, total.toDouble())
+                            },
+                        ) { exactTarget ->
+                            checkActive()
+                            commit(record.copy(stage = DurableSaveStage.PUBLISHING, output = exactTarget))
+                            DurableSaveFaultHooks.reached(id, "BEFORE_PUBLISH")
+                        }
+                        record = record.copy(stage = DurableSaveStage.PUBLISHED, output = published,
+                            fingerprint = outputCleanupFingerprintForTarget(published, fingerprint))
+                        reservePublishedOutput(published)
+                        DurableSaveFaultHooks.reached(id, "AFTER_RENAME_BEFORE_MANIFEST")
+                        commit(record)
+                        progress(Progress.PUBLISHED)
+                        DurableSaveFaultHooks.reached(id, "PUBLISHED_DURABLE")
+                    }
+                    Step.CATALOG -> {
+                        target = record.output ?: throw IOException("Published save identity is missing")
+                        fingerprint = record.fingerprint ?: throw IOException("Published save proof is missing")
+                        reservePublishedOutput(target)
+                        val request = record.request
+                        recording = buildRecordingEntity(context, target, record.materializedDurationMillis,
+                            buildCodecSummary(context, request.format, request.sampleRate, request.channelCount, request.sampleFormat,
+                                request.flacCompression), knownSizeBytes = fingerprint.digest.byteCount)
+                        catalogEntered = true
+                        registered = try {
+                            registerPublishedOutput()
+                        } catch (failure: RecordingCatalogIdentityChangedException) {
+                            // Rebind an older journal identity once, then retry ordinary catalog registration.
+                            val candidate = if (target.storageType == RecordingStorageType.MEDIASTORE) {
+                                val uri = target.uri ?: throw failure
+                                val legacy = fingerprint.providerIdentity ?: throw failure
+                                if (target.staging || target.id != uri.toString() ||
+                                    !providerRecordingIdentityMatches(target.publishedIdentity, legacy)
+                                ) throw failure
+                                val observed = resolveProviderCatalogObservation(context, target.storageType, uri) ?: throw failure
+                                if (target.displayName != observed.displayName ||
+                                    !isLegacyMediaStoreRevisionUpgrade(legacy, observed.identity)
+                                ) throw failure
+                                observed.identity
+                            } else {
+                                if (fingerprint.providerIdentity?.let(::parseDocumentNativeIdentity) == null) throw failure
+                                null
+                            }
+                            val current = verifyPublishedOutput()
+                            if (candidate != null && !providerRecordingIdentityMatches(candidate, current.providerIdentity.orEmpty())) {
+                                throw failure
+                            }
+                            if (!adoptVerifiedRevision(current)) throw failure
+                            registerPublishedOutput()
+                        }
+                        DurableSaveFaultHooks.reached(id, "AFTER_CATALOG")
+                        progress(Progress.CATALOG)
+                    }
                     Step.COMMIT -> {
                         commit(record.copy(stage = DurableSaveStage.COMPLETE, error = ""))
                         DurableSaveFaultHooks.reached(id, "COMPLETE_DURABLE")
@@ -441,10 +441,12 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                     }
                     Step.SUPPRESSION_PENDING -> throw IOException("Published save suppression cleanup is pending")
                     Step.MARKER_PENDING -> throw IOException("Verified save recovery-marker cleanup is pending")
-                    else -> throw IOException("Save cannot retire from ${record.stage}")
+                    else -> throw IOException(if (catalogEntered) "Save cannot retire from ${record.stage}"
+                        else "Save cannot materialize from ${record.stage}")
                 }
-                step = step.next(record.stage.code, signal)
+                (record.stage.code shl 2) or signal
             }
+            check(done) { "Durable save transaction did not reach completion" }
             // This hook retains its post-retirement crash boundary. A hook failure cannot
             // recreate a retryable job after its journal and pending identity are gone.
             DurableSaveFaultHooks.reached(id, "AFTER_PIN_RELEASE")

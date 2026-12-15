@@ -155,6 +155,10 @@ pub fn project(op: i32, duration: i32, start: i32, end: i32, value: i32, aux: i3
             f32::from_bits(value as u32),
             f32::from_bits(aux as u32),
         ),
+        56 if target == 0 => crate::range::transport(duration, start, end),
+        56 if target == 1 || target == 2 => crate::range::preview_window(
+            f32::from_bits(start as u32), f32::from_bits(end as u32), target == 2,
+        ),
         _ => -1,
     }
 }

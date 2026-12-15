@@ -1008,3 +1008,94 @@ pub unsafe extern "system" fn shutdown_jni(
     let Some(effect) = predicate(env, callback) else { return 1 };
     shutdown(initialized != 0, writer != 0, ready != 0, listening != 0, attached != 0, effect).unwrap_or(1)
 }
+
+// A Stop episode owns evidence separately from its async drain ticket. A
+// failed seal may retain evidence, while replacement work revokes only the
+// matching ticket. References, lock ownership and finally stay in Android.
+#[repr(i32)]
+pub(crate) enum StopEffect {
+    HasEpisode, Sample, Armed, MissingEvidence, PublishEvidence,
+    Drained, CommitEvidence, DropEvidence, SyncFailed, Reading, Watchdog,
+    ClaimDrain, DrainPosted, PostDrain, Destroying, OwnsDrain, SampleInput,
+    Enabled, PublishStopped, DrainIo, DropDrain, RestartCurrent, SampleDrain,
+    RequireNoEvidence, RetireDrain, SampleRecord, WatchdogStop, ClaimForcedRelease,
+    RevokeForcedRelease, PublishVacancy,
+}
+
+pub(crate) fn stop_episode(episode: i32, effect: impl Fn(StopEffect) -> Option<bool>) -> Option<bool> {
+    use StopEffect::*;
+    match episode {
+        0 => {
+            if !effect(HasEpisode)? {
+                effect(Sample)?;
+                if !effect(Armed)? {
+                    effect(MissingEvidence)?;
+                    return Some(false);
+                }
+                effect(PublishEvidence)?;
+            }
+        }
+        1 => {
+            if effect(Drained)? {
+                if !effect(CommitEvidence)? {
+                    effect(SyncFailed)?;
+                    return Some(false);
+                }
+                effect(DropEvidence)?;
+            }
+        }
+        2 => {
+            if effect(Reading)? {
+                effect(Watchdog)?;
+            }
+            if effect(ClaimDrain)? && !effect(DrainPosted)? {
+                effect(PostDrain)?;
+            }
+        }
+        3 => {
+            if !effect(Destroying)? && effect(OwnsDrain)? && effect(SampleInput)? {
+                if !effect(Enabled)? {
+                    effect(PublishStopped)?;
+                }
+                effect(DrainIo)?;
+            }
+        }
+        4 => {
+            if !effect(OwnsDrain)? {
+                return Some(false);
+            }
+            effect(DropDrain)?;
+        }
+        5 => {
+            if effect(Destroying)? || !effect(RestartCurrent)? {
+                return Some(false);
+            }
+            if effect(SampleDrain)? {
+                effect(RequireNoEvidence)?;
+                effect(RetireDrain)?;
+            }
+        }
+        6 => {
+            effect(SampleRecord)?;
+            if effect(WatchdogStop)? {
+                if !effect(ClaimForcedRelease)? {
+                    return Some(false);
+                }
+            } else {
+                effect(RevokeForcedRelease)?;
+            }
+            effect(PublishVacancy)?;
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_stopEpisode"]
+unsafe extern "system" fn stop_episode_jni(env: Env, _: Object, episode: i32, effects: Object) -> u8 {
+    u8::from(
+        predicate(env, effects)
+            .and_then(|call| stop_episode(episode, |step| call(step as i32)))
+            .unwrap_or(false),
+    )
+}

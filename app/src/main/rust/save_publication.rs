@@ -146,6 +146,10 @@ const REVISED: i32 = 2;
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveStep"]
 pub extern "system" fn next(_: Env, _: Object, previous: i32, stage: i32, signal: i32) -> i32 {
+    next_save(previous, stage, signal)
+}
+
+fn next_save(previous: i32, stage: i32, signal: i32) -> i32 {
     match (previous, stage, signal) {
         (BEGIN, 3, OK) => RESET,
         (BEGIN | RESET, 2, OK) => WRITE,
@@ -165,6 +169,47 @@ pub extern "system" fn next(_: Env, _: Object, previous: i32, stage: i32, signal
         (RETIRE, 7, OK) => DONE,
         _ => INVALID,
     }
+}
+
+// Each synchronous Android effect must return its actual persisted stage
+// and signal. An exception stops dispatch immediately and remains pending.
+fn materialize_save(stage: i32, mut apply: impl FnMut(i32) -> Option<i32>) -> bool {
+    let mut action = next_save(BEGIN, stage, OK);
+    // The durable graph is acyclic. Keep a closed upper bound even if a future
+    // transition mistakenly links backwards.
+    for _ in 0..17 {
+        if action == DONE {
+            return true;
+        }
+        let Some(result) = apply(action) else { return false };
+        if action >= SUPPRESSION_PENDING || result < 0 {
+            return false;
+        }
+        action = next_save(action, result >> 2, result & 3);
+    }
+    false
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveMaterialize"]
+unsafe extern "system" fn save_materialize(env: Env, _: Object, stage: i32, effect: Object) -> u8 {
+    use crate::jni::Value;
+    if effect.is_null() {
+        return 0;
+    }
+    let j = &**env;
+    let class = (j.get_object_class)(env, effect);
+    if class.is_null() {
+        return 0;
+    }
+    let method = (j.get_method_id)(env, class, c"applyAsInt".as_ptr(), c"(I)I".as_ptr());
+    (j.delete_local_ref)(env, class);
+    if method.is_null() {
+        return 0;
+    }
+    materialize_save(stage, |action| {
+        let result = (j.call_int_a)(env, effect, method, &Value { int: action });
+        ((j.exception_check)(env) == 0).then_some(result)
+    }) as u8
 }
 
 // WRITING replay is synchronous: each effect must finish before the next
@@ -288,4 +333,82 @@ pub extern "system" fn percent(_: Env, _: Object, value: f32) -> i32 {
         return -1;
     }
     (value.clamp(0., 0.99) * 100.) as i32
+}
+
+#[cfg(test)]
+mod materialization_tests {
+    use super::*;
+
+    #[test]
+    fn every_persisted_entry_and_effect_failure_barrier() {
+        for stage in 0..=9 {
+            for rebind in [false, true] {
+                for failure in [0, UNSUPPRESS, UNMARK] {
+                    let mut expected = match stage {
+                        2 => vec![WRITE, PUBLISH],
+                        3 => vec![RESET, WRITE, PUBLISH],
+                        4 => vec![PUBLISH],
+                        5 => vec![REPLAY],
+                        6 | 7 => vec![],
+                        _ => vec![INVALID],
+                    };
+                    let accepted = (2..=7).contains(&stage);
+                    if accepted {
+                        expected.extend([CATALOG, COMMIT, PROVE]);
+                        if rebind {
+                            expected.push(REBIND);
+                        }
+                        expected.push(UNSUPPRESS);
+                        if failure == UNSUPPRESS {
+                            expected.push(SUPPRESSION_PENDING);
+                        } else {
+                            expected.push(UNMARK);
+                            if failure == UNMARK {
+                                expected.push(MARKER_PENDING);
+                            } else {
+                                expected.extend([UNPIN, RETIRE]);
+                            }
+                        }
+                    }
+                    for interrupt in 0..=expected.len() {
+                        let mut effects = Vec::new();
+                        let mut stored = stage;
+                        let result = materialize_save(stage, |action| {
+                            effects.push(action);
+                            if effects.len() == interrupt + 1 {
+                                return None;
+                            }
+                            stored = match action {
+                                RESET => 2,
+                                WRITE => 4,
+                                PUBLISH | REPLAY => 6,
+                                COMMIT => 7,
+                                _ => stored,
+                            };
+                            let signal = if action == PROVE && rebind {
+                                REVISED
+                            } else if failure != 0 && action == failure {
+                                FAILED
+                            } else {
+                                OK
+                            };
+                            Some(stored << 2 | signal)
+                        });
+                        assert_eq!(effects, expected[..expected.len().min(interrupt + 1)]);
+                        assert_eq!(result, accepted && interrupt == expected.len() && failure == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nonadvancing_android_effect_fails_closed_before_the_next_effect() {
+        let mut effects = Vec::new();
+        assert!(!materialize_save(2, |op| {
+            effects.push(op);
+            Some((2 << 2) | OK)
+        }));
+        assert_eq!(effects, vec![WRITE, INVALID]);
+    }
 }

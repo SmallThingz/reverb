@@ -1622,30 +1622,6 @@ class PersistentAudioChunkStoreDurabilityTest {
     }
 
     @Test
-    fun atomicChunkReplacementClassification_acceptsOnlyExactKnownSide() {
-        val original = CopyDigest(4L, byteArrayOf(1, 2, 3, 4))
-        val replacement = CopyDigest(2L, byteArrayOf(5, 6, 7, 8))
-        assertEquals(
-            AtomicChunkReplacementState.ORIGINAL,
-            classifyAtomicChunkReplacementAfterFailure(original, replacement, original),
-        )
-        assertEquals(
-            AtomicChunkReplacementState.REPLACEMENT,
-            classifyAtomicChunkReplacementAfterFailure(original, replacement, replacement),
-        )
-        assertEquals(
-            AtomicChunkReplacementState.UNCERTAIN,
-            classifyAtomicChunkReplacementAfterFailure(
-                original, replacement, CopyDigest(4L, byteArrayOf(9, 9, 9, 9)),
-            ),
-        )
-        assertEquals(
-            AtomicChunkReplacementState.UNCERTAIN,
-            classifyAtomicChunkReplacementAfterFailure(original, replacement, null),
-        )
-    }
-
-    @Test
     fun retirementTombstone_neverFallsBackToNonAtomicReplacement() = withStoreRoot { root ->
         val retired = File(root, "retired").apply { mkdirs() }
         val target = File(retired, "7").apply { writeText("old") }

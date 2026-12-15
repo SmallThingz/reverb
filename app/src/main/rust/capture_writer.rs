@@ -643,7 +643,7 @@ pub(crate) unsafe fn reverb_writer_window(
 // One-shot shrink keeps the oldest prefix. Eager cleanup walks the original
 // per-record clock, not the compensated global sum. A deferred step instead
 // tests only the newest row against that global sum, excluding the row itself.
-fn one_shot_suffix(
+pub(crate) fn one_shot_suffix(
     tile: &mut [i64],
     remaining: i32,
     mode: i32,

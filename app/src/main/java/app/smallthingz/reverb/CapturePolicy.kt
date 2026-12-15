@@ -59,6 +59,17 @@ internal object CapturePolicy {
         epoch: Long, packet: Long, interrupted: Long): Boolean
     external fun needsStopEvidence(live: Boolean, packets: Int, blocked: Boolean, gate: Boolean,
         epoch: Long, interrupted: Long): Boolean
+    // Synchronous cold-path effects, in recorder.rs ABI order.
+    enum class StopEpisode { RESERVE, SEALED, QUEUE, DRAIN, FINISH, RESTART, FORCE_RELEASE }
+    enum class StopEffect {
+        HAS_EPISODE, SAMPLE, ARMED, MISSING_EVIDENCE, PUBLISH_EVIDENCE,
+        DRAINED, COMMIT_EVIDENCE, DROP_EVIDENCE, SYNC_FAILED, READING, WATCHDOG,
+        CLAIM_DRAIN, DRAIN_POSTED, POST_DRAIN, DESTROYING, OWNS_DRAIN, SAMPLE_INPUT,
+        ENABLED, PUBLISH_STOPPED, DRAIN_IO, DROP_DRAIN, RESTART_CURRENT, SAMPLE_DRAIN,
+        REQUIRE_NO_EVIDENCE, RETIRE_DRAIN, SAMPLE_RECORD, WATCHDOG_STOP, CLAIM_FORCED_RELEASE,
+        REVOKE_FORCED_RELEASE, PUBLISH_VACANCY,
+    }
+    external fun stopEpisode(episode: Int, effects: java.util.function.IntPredicate): Boolean
     enum class InputEffect {
         SEAL, CURRENT, RELEASE, PREPARE, CREATE, INSTALL, DISCARD, INITIALIZED,
         START, RECORDING, ARM, READY, QUEUE, ACTIVATE,
@@ -258,6 +269,7 @@ internal object CapturePolicy {
         saved: Boolean, effect: java.util.function.IntPredicate): Boolean
     enum class SaveProgress { SOURCE, PCM, DRAIN, VERIFIED, RECHECK, PUBLISH, COPY, PUBLISHED, CATALOG, CLEANUP }
     external fun saveStep(previous: Int, stage: Int, signal: Int): Int
+    external fun saveMaterialize(stage: Int, effect: java.util.function.IntUnaryOperator): Boolean
     external fun saveProgress(step: Int, now: Long, previous: Long, done: Long, total: Double): Float
     external fun order(rates: IntArray, preference: Int): Int
 }

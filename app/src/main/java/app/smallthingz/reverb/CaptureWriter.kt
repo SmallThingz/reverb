@@ -72,6 +72,15 @@ internal object CaptureWriter {
         CLAIM, PROOF, UNLINK, RESCUE,
     }
     external fun preserve(operation: Int, effects: java.util.function.IntPredicate): Boolean
+    enum class Shrink { ACTIVE_SYNC, PENDING, PIN, FORCE_ACTIVE, MARK, RETIRE, SHORTEN, NEXT, COUNT, TILE, PREPARE, REFRESH_TAIL, EXCEEDS }
+    external fun shrink(mode: Int, limit: Long, firstCut: Long, deferred: Boolean, exact: Boolean, catalog: LongArray?,
+        effects: java.util.function.LongBinaryOperator): Int
+    enum class Truncate {
+        PIN_AND_DISARM, REQUIRE_UNREFERENCED, INVALID_SPAN, FINALIZE, MARKERS, PREPARE,
+        OPEN, COPY, SEAL, CLOSE, READ_REPLACEMENT, MOVE, READ_TARGET, MATCHES, ORIGINAL, UNCERTAIN, INSTALL, FORCE, RESTORE,
+    }
+    external fun truncate(payload: Long, offset: Long, keep: Long, frame: Int, rate: Int, created: Long,
+        effects: java.util.function.LongBinaryOperator): Boolean
     external fun reconcile(projection: ByteArray?, chunks: ChunkRecovery): Boolean
     const val DUPLICATE_ID = -2
     /** With next = -1, order the full ring or report a repeated row ID. */

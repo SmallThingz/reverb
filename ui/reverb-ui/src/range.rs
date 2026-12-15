@@ -1,5 +1,5 @@
-//! Range editor handles in the original f32 seconds. No snapshot, export,
-//! storage or playback policy. Return raw endpoint bits without allocating.
+//! Range editor handles and preview control. No audio, clock or snapshot
+//! references cross the boundary. Endpoints stay raw f32 seconds.
 fn pair(start: f32, end: f32) -> i64 {
     ((start.to_bits() as i64) << 32) | end.to_bits() as i64
 }
@@ -165,9 +165,148 @@ pub(crate) fn project(
     positive(start, end, d, gap, !first)
 }
 
+/// Audition the final three seconds at the end handle. Kotlin coerceAtLeast
+/// preserves -0.0 when equal. Reject non-finite endpoints before subtraction.
+pub(crate) fn preview_window(start: f32, end: f32, last: bool) -> i64 {
+    let lo = if start.is_finite() {
+        nonnegative(start)
+    } else {
+        0.
+    };
+    let hi = if end.is_finite() && end >= lo {
+        end
+    } else {
+        lo
+    };
+    pair(if last && hi - 3. >= lo { hi - 3. } else { lo }, hi)
+}
+
+/// Discrete editor transport. Low six bits persist, high bits are single-use
+/// effects. The platform publishes the new word before invoking the player.
+/// Clock epochs remain full-width identities; neither PCM nor ticks call here.
+pub(crate) fn transport(state: i32, event: i32, facts: i32) -> i64 {
+    const ALLOWED: i32 = 1;
+    const QUEUED: i32 = 2;
+    const RESUME: i32 = 4;
+    const SHUTTLE: i32 = 8;
+    const PLAYING: i32 = 16;
+    const SCRUB: i32 = 32;
+    const STOP: i32 = 64;
+    const PLAY: i32 = 128;
+    const HANDOFF: i32 = 256;
+    const PRIME: i32 = 512;
+    const RETIRE: i32 = 1024;
+    const AUDITION: i32 = 2048;
+    const EDIT: i32 = 4096;
+    let s = state & 63;
+    let allowed = s & ALLOWED != 0;
+    let active = s & (QUEUED | PLAYING) != 0;
+    let snapshot = facts & 1 != 0;
+    let play = |word| {
+        if allowed && snapshot && facts & 2 != 0 {
+            word & !(QUEUED | PLAYING | SCRUB) | PLAY
+        } else {
+            word
+        }
+    };
+    let next = match event {
+        // Stop only an active transport: an obsolete queued UI bit is not audio.
+        0 if active && facts & 4 != 0 => (s & ALLOWED) | STOP,
+        0 => play(s),
+        // A boundary drag silences even a short audition. A fine gesture
+        // inherits resume intent but only stops an active preview.
+        1 | 2 if event == 1 || allowed => {
+            let mut word = (s & !(PLAYING | RESUME | QUEUED)) | SCRUB | HANDOFF;
+            if active {
+                word |= RESUME;
+            }
+            if active || event == 1 {
+                word |= STOP;
+            }
+            if event == 2 {
+                word |= SHUTTLE;
+                if snapshot {
+                    word |= PRIME;
+                }
+            }
+            word
+        }
+        3 | 4 => {
+            let mut word = s & !(RESUME | SCRUB);
+            if event == 4 && s & SHUTTLE != 0 {
+                word = (word & !SHUTTLE) | RETIRE;
+            }
+            if s & RESUME != 0 {
+                play(word)
+            } else {
+                word
+            }
+        }
+        5 => (s & ALLOWED) | STOP, // pause
+        6 => STOP,                 // revoke, including a second revoke
+        7 => s | ALLOWED,          // restore, never autoplay
+        8 => s | QUEUED,           // accepted by the current controller
+        9 => (s & !QUEUED) | PLAYING,
+        10 => s & !(QUEUED | PLAYING),
+        11 if allowed && snapshot && s & SHUTTLE == 0 => s | AUDITION,
+        _ => s,
+    };
+    // isScrubbing is an observed Android property; read it at the call
+    // site so its synchronous publication still invalidates the action.
+    (if next & (ALLOWED | SHUTTLE) == ALLOWED {
+        next | EDIT
+    } else {
+        next
+    }) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_scrub_resumes_once_and_pause_or_detach_revokes_it() {
+        let step = |s: i64, e| transport(s as i32, e, 3);
+        let queued = step(1, 8);
+        for live in [queued, step(queued, 9)] {
+            for (begin, end) in [(1, 3), (2, 4)] {
+                let held = step(live, begin);
+                assert_eq!(held & (64 | 32 | 4), 64 | 32 | 4);
+                assert_eq!(held & 512 != 0, begin == 2);
+                let release = step(held, end);
+                assert_eq!(release & 128, 128);
+                assert_eq!(release & 1024 != 0, end == 4);
+                assert_eq!(step(release, end) & 128, 0);
+                for cancel in [5, 6] {
+                    let paused = step(held, cancel);
+                    assert_eq!(paused & (64 | 4 | 8 | 32), 64);
+                    assert_eq!(step(step(paused, 7), end) & 128, 0);
+                }
+                assert_eq!(transport(held as i32, end, 0) & 128, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn audition_shuttle_and_real_controller_liveness() {
+        assert_eq!(transport(1, 1, 3) & 64, 64); // stop short audition
+        assert_eq!(transport(1, 2, 3) & 64, 0);
+        assert_eq!(transport(1, 2, 0) & (512 | 8), 8);
+        assert_eq!(transport(0, 2, 3) & (256 | 512 | 8), 0);
+        assert_eq!(transport(9, 11, 3) & 2048, 0);
+        assert_eq!(transport(1, 11, 3) & 2048, 2048);
+        assert_eq!(transport(3, 0, 7) & (128 | 64), 64);
+        assert_eq!(transport(3, 0, 3) & (128 | 64), 128);
+    }
+
+    #[test]
+    fn preview_windows_preserve_seconds_and_zero_signs() {
+        assert_eq!(preview_window(2., 7., true), pair(4., 7.));
+        assert_eq!(preview_window(5., 7., true), pair(5., 7.));
+        assert_eq!(preview_window(-0., -0., true), pair(-0., -0.));
+        assert_eq!(preview_window(f32::NAN, f32::INFINITY, true), pair(0., 0.));
+        assert_eq!(preview_window(7., 2., false), pair(7., 7.));
+    }
 
     #[test]
     fn memory_keeps_full_width_and_rebinding_keeps_the_old_live_edge() {

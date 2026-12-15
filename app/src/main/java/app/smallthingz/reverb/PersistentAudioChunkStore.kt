@@ -8,6 +8,8 @@ import app.smallthingz.reverb.CaptureWriter.Preserve
 import app.smallthingz.reverb.CaptureWriter.Cold
 import app.smallthingz.reverb.CaptureWriter.Recovery
 import app.smallthingz.reverb.CaptureWriter.Retirement
+import app.smallthingz.reverb.CaptureWriter.Shrink
+import app.smallthingz.reverb.CaptureWriter.Truncate
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import android.content.Context
@@ -99,19 +101,6 @@ internal fun oneShotRetainedChunkBytesForTime(
     chunkSampleFrames, sampleRate, frameBytes)
 
 private fun forceAudioStoreDirectoryDurable(directory: File) = forceRecordingDirectoryDurable(directory)
-
-internal enum class AtomicChunkReplacementState { ORIGINAL, REPLACEMENT, UNCERTAIN }
-
-internal fun classifyAtomicChunkReplacementAfterFailure(
-    original: CopyDigest,
-    replacement: CopyDigest,
-    observedTarget: CopyDigest?,
-): AtomicChunkReplacementState = when {
-    observedTarget == null -> AtomicChunkReplacementState.UNCERTAIN
-    copyDigestMatches(replacement, observedTarget) -> AtomicChunkReplacementState.REPLACEMENT
-    copyDigestMatches(original, observedTarget) -> AtomicChunkReplacementState.ORIGINAL
-    else -> AtomicChunkReplacementState.UNCERTAIN
-}
 
 internal fun replaceAudioChunkAtomically(source: File, target: File) {
     try {
@@ -2663,57 +2652,56 @@ internal class PersistentAudioChunkStore internal constructor(
         }
         finalizeActiveLocked()
         val tile = beginCatalogTile()
-        val retire = planOneShotSuffixLocked(tile, deferred)
-        if (deferred && retire < 0) return RetentionStepOutcome.BLOCKED
-        val keep = tile[2]
-
-        // Snapshot only the retiring suffix by identity. Check the cutoff pin
-        // before retiring or trimming any of these records.
-        val newest = chunks.descendingIterator()
-        val suffix = if (retire > 1) List(retire) { newest.next() } else emptyList()
-        val single = if (retire == 1) newest.next() else null
-        val partial = if (keep > 0L) newest.next() else null
-        if (partial != null && rangeProtectedLocked(partial)) {
-            pendingOneShotRetentionTruncation = true
-            return RetentionStepOutcome.LEASE_BLOCKED
-        }
-
-        // Tombstone successors newest first. A failure cannot leave a live
-        // continuation marker pointing through a shortened predecessor.
-        if (single != null) removeNewestChunkAndRetireLocked(single, failOnCleanupError = deferred)
-        for (record in suffix) removeNewestChunkAndRetireLocked(record)
-        if (partial != null) truncateFinalizedChunkLocked(partial, keep)
-        lastWriteAtMillis = chunks.peekLast()?.let { last ->
-            safeAdd(last.createdAtMillis, (last.durationSeconds * 1000.0).toLong())
-        } ?: 0L
-        if (!deferred) pendingOneShotRetentionTruncation = retentionExceededLocked()
-        return RetentionStepOutcome.PROGRESSED
+        val code = CaptureWriter.shrink(writerMode, retentionValue, 0L, deferred, false, tile, SuffixIo(tile, deferred))
+        return RetentionStepOutcome.entries.getOrNull(code) ?: throw IOException("Invalid one-shot retention catalog")
     }
 
-    /** Returns whole suffix length or -1 if everything fits. Tile[2] is the partial prefix, if any. */
-    private fun planOneShotSuffixLocked(tile: LongArray, deferred: Boolean): Int {
-        val records = if (deferred) chunks.descendingIterator() else chunks.iterator()
-        var remaining = if (deferred) minOf(1, chunks.size) else chunks.size
-        if (deferred) {
-            tile[0] = retainedPayloadBytes
-            tile[1] = retainedDurationSeconds.toRawBits()
-        }
-        while (remaining > 0) {
-            val rows = minOf(remaining, (tile.size - CATALOG_STATE) / 4)
-            for (i in 0 until rows) {
-                val record = records.next()
-                val p = CATALOG_STATE + i * 4
-                tile[p] = record.payloadBytes
-                tile[p + 1] = record.sampleFrames
-                tile[p + 2] = record.sampleRate.toLong()
-                tile[p + 3] = record.frameBytes.toLong()
+    /** The retiring suffix is snapshotted by identity before external effects.
+     * A source callback can re-enter the store; do not switch to a new tail. */
+    private inner class SuffixIo(private val tile: LongArray, private val deferred: Boolean) :
+        java.util.function.LongBinaryOperator {
+        private lateinit var records: Iterator<ChunkRecord>
+        private var suffix: Array<ChunkRecord>? = null
+        private var single: ChunkRecord? = null
+        private var partial: ChunkRecord? = null
+
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (Shrink.entries[op.toInt()]) {
+                Shrink.COUNT -> {
+                    records = if (deferred) chunks.descendingIterator() else chunks.iterator()
+                    if (deferred) {
+                        tile[0] = retainedPayloadBytes
+                        tile[1] = retainedDurationSeconds.toRawBits()
+                    }
+                    return chunks.size.toLong()
+                }
+                Shrink.TILE -> repeat(arg.toInt()) { i ->
+                    val record = records.next()
+                    val p = CATALOG_STATE + i * 4
+                    tile[p] = record.payloadBytes
+                    tile[p + 1] = record.sampleFrames
+                    tile[p + 2] = record.sampleRate.toLong()
+                    tile[p + 3] = record.frameBytes.toLong()
+                }
+                Shrink.PREPARE -> {
+                    val count = (arg ushr 32).toInt()
+                    val newest = chunks.descendingIterator()
+                    if (count > 1) suffix = Array(count) { newest.next() }
+                    if (count == 1) single = newest.next()
+                    if (arg.toInt() > 0) partial = newest.next()
+                }
+                Shrink.PIN -> return if (rangeProtectedLocked(requireNotNull(partial))) 1 else 0
+                Shrink.MARK -> pendingOneShotRetentionTruncation = arg != 0L
+                Shrink.RETIRE -> removeNewestChunkAndRetireLocked(single ?: checkNotNull(suffix)[arg.toInt()], deferred)
+                Shrink.SHORTEN -> truncateFinalizedChunkLocked(requireNotNull(partial), arg)
+                Shrink.REFRESH_TAIL -> lastWriteAtMillis = chunks.peekLast()?.let {
+                    safeAdd(it.createdAtMillis, (it.durationSeconds * 1000.0).toLong())
+                } ?: 0L
+                Shrink.EXCEEDS -> return if (retentionExceededLocked()) 1 else 0
+                else -> error("Unexpected one-shot retention effect")
             }
-            val retire = CaptureWriter.oneShotSuffix(tile, remaining, writerMode, retentionValue, deferred)
-            if (retire >= 0) return retire
-            if (retire != -1) throw IOException("Invalid one-shot retention catalog")
-            remaining -= rows
+            return 1L
         }
-        return -1
     }
 
     private fun requireFinalizedChunkPayloadIntegrityLocked(record: ChunkRecord) {
@@ -2734,11 +2722,9 @@ internal class PersistentAudioChunkStore internal constructor(
         record: ChunkRecord,
         payloadBytes: Long,
         sourcePayloadOffsetBytes: Long = 0L,
-        replacementCreatedAtMillis: Long = record.createdAtMillis,
     ) {
         synchronized(DurablePcmPins.mutationLock) {
-            truncateFinalizedChunkWithoutPinMutationLocked(record, payloadBytes, sourcePayloadOffsetBytes,
-                replacementCreatedAtMillis)
+            TruncationIo(record, payloadBytes, sourcePayloadOffsetBytes).run()
         }
     }
 
@@ -2783,130 +2769,134 @@ internal class PersistentAudioChunkStore internal constructor(
         CopyDigest(fileBytes, digest.digest())
     }
 
-    private fun truncateFinalizedChunkWithoutPinMutationLocked(
-        record: ChunkRecord,
-        payloadBytes: Long,
-        sourcePayloadOffsetBytes: Long,
-        replacementCreatedAtMillis: Long,
-    ) {
-        requireUnpinnedMutationLocked(record.file)
-        val previousContinuation = pendingCaptureContinuationId
-        pendingCaptureContinuationId = null
-        require(record.refCount == 0) { "Cannot truncate a referenced chunk" }
-        val suffix = CaptureWriter.trimSuffix(record.payloadBytes, sourcePayloadOffsetBytes, payloadBytes, record.frameBytes)
-        require(suffix >= 0L) { "Invalid retained PCM span" }
-        val preservesTail = suffix == 0L
+    /** Platform file, checksum and live-record projections for a single synchronous truncation. */
+    private inner class TruncationIo(
+        private val record: ChunkRecord,
+        private val keep: Long,
+        private val offset: Long,
+    ) : java.util.function.LongBinaryOperator {
+        private var continuation: UInt? = null
+        private lateinit var replacement: ChunkRecord
+        private var output: RandomAccessFile? = null
+        private var staging = false
+        private lateinit var scratch: ByteArray
+        private lateinit var originalDigest: CopyDigest
+        private lateinit var replacementDigest: CopyDigest
+        private var observed: CopyDigest? = null
+        private lateinit var moveError: Exception
 
-        if (record === activeRecord) finalizeActiveLocked()
-        if (record.state != ChunkState.FINALIZED) throw IOException("Retention source chunk is not finalized: ${record.id}")
-        if (!preservesTail && retirementTombstoneDurabilityPending.isNotEmpty()) {
-            // A prior failed retirement may already have removed a successor from
-            // the live list. Its marker must be durable before a retry can shorten
-            // this predecessor, or a crash could restore the old successor link.
-            forceDirectoryDurable(retiredDirectory)
-            retirementTombstoneDurabilityPending.clear()
-        }
-        val temp = File(chunksDirectory, "${record.id}.truncate.tmp")
-        if (temp.exists()) {
-            preserveUnrecognizedChunkLocked(temp, "stale-truncation")
-        }
-
-        val replacement = ChunkRecord(
-            id = record.id,
-            file = temp,
-            state = ChunkState.ACTIVE,
-            createdAtMillis = replacementCreatedAtMillis,
-            continuesPreviousChunk = sourcePayloadOffsetBytes == 0L && record.continuesPreviousChunk,
-            payloadBytes = 0L,
-            sampleFrames = 0L,
-            sampleRate = record.sampleRate,
-            channelCount = record.channelCount,
-            sampleFormat = record.sampleFormat,
-            payloadChecksum = 0,
-            headerGeneration = 0L,
-            payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
-        )
-        var output: RandomAccessFile? = null
-        try {
-            if (!temp.createNewFile()) throw IOException("Unable to create truncation artifact: ${temp.absolutePath}")
-            output = RandomAccessFile(temp, "rw")
-            writeInitialChunkHeader(replacement, output)
-            val checksum = CRC32()
-            // The store monitor serializes these full reads. Reuse only the bytes, never a digest.
-            val scratch = retentionBufferFor(maxOf(record.payloadBytes, record.payloadOffsetBytes))
-            val originalFileDigest = copyVerifiedRetentionRange(
-                record, sourcePayloadOffsetBytes, payloadBytes, suffix, scratch, output, checksum,
-            )
-            replacement.payloadBytes = payloadBytes
-            replacement.sampleFrames = payloadBytes / replacement.frameBytes.toLong()
-            replacement.payloadChecksum = checksum.value.toInt()
-            replacement.state = ChunkState.FINALIZED
-            writeMutableChunkSlot(replacement, access = output)
-            val closing = output
-            output = null
-            closing.close()
-            fun digest(file: File) = FileInputStream(file).use { transferWithSha256(it, null, scratch) }
-            val replacementFileDigest = digest(temp)
+        fun run() {
             try {
-                invalidateChunkHeaderCache(record.file)
-                atomicChunkReplace(temp, record.file)
-            } catch (moveError: Exception) {
-                val observedTarget = runCatching { digest(record.file) }.getOrNull()
-                when (
-                    classifyAtomicChunkReplacementAfterFailure(
-                        original = originalFileDigest,
-                        replacement = replacementFileDigest,
-                        observedTarget = observedTarget,
+                check(CaptureWriter.truncate(record.payloadBytes, offset, keep, record.frameBytes, record.sampleRate, record.createdAtMillis, this))
+            } catch (error: Exception) {
+                if (staging) {
+                    closePreservingPrimaryFailure(error) { output?.close() }
+                    // A temp may be the only copy after an unclassifiable rename.
+                    if (terminalStorageFailure !== error) runCatching { replacement.file.delete() }
+                }
+                throw error
+            }
+        }
+
+        private fun digest(file: File) = FileInputStream(file).use { transferWithSha256(it, null, scratch) }
+
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (Truncate.entries[op.toInt()]) {
+                Truncate.PIN_AND_DISARM -> {
+                    requireUnpinnedMutationLocked(record.file)
+                    continuation = pendingCaptureContinuationId
+                    pendingCaptureContinuationId = null
+                }
+                Truncate.REQUIRE_UNREFERENCED -> require(record.refCount == 0) { "Cannot truncate a referenced chunk" }
+                Truncate.INVALID_SPAN -> throw IllegalArgumentException("Invalid retained PCM span")
+                Truncate.FINALIZE -> {
+                    if (record === activeRecord) finalizeActiveLocked()
+                    if (record.state != ChunkState.FINALIZED) throw IOException("Retention source chunk is not finalized: ${record.id}")
+                }
+                Truncate.MARKERS -> if (retirementTombstoneDurabilityPending.isNotEmpty()) {
+                    forceDirectoryDurable(retiredDirectory)
+                    retirementTombstoneDurabilityPending.clear()
+                }
+                Truncate.PREPARE -> {
+                    val temp = File(chunksDirectory, "${record.id}.truncate.tmp")
+                    if (temp.exists()) preserveUnrecognizedChunkLocked(temp, "stale-truncation")
+                    replacement = ChunkRecord(
+                        id = record.id, file = temp, state = ChunkState.ACTIVE, createdAtMillis = arg,
+                        continuesPreviousChunk = offset == 0L && record.continuesPreviousChunk,
+                        payloadBytes = 0L, sampleFrames = 0L, sampleRate = record.sampleRate,
+                        channelCount = record.channelCount, sampleFormat = record.sampleFormat,
+                        payloadChecksum = 0, headerGeneration = 0L, payloadOffsetBytes = CHUNK_HEADER_BYTES.toLong(),
                     )
-                ) {
-                    AtomicChunkReplacementState.REPLACEMENT -> Unit
-                    AtomicChunkReplacementState.ORIGINAL -> throw moveError
-                    AtomicChunkReplacementState.UNCERTAIN -> {
-                        val uncertain = IOException(
-                            "Audio chunk replacement result is uncertain for ${record.id}",
-                            moveError,
-                        )
-                        terminalStorageFailure = uncertain
-                        throw uncertain
-                    }
+                }
+                Truncate.OPEN -> {
+                    staging = true
+                    val temp = replacement.file
+                    if (!temp.createNewFile()) throw IOException("Unable to create truncation artifact: ${temp.absolutePath}")
+                    output = RandomAccessFile(temp, "rw")
+                    writeInitialChunkHeader(replacement, requireNotNull(output))
+                }
+                Truncate.COPY -> {
+                    val checksum = CRC32()
+                    scratch = retentionBufferFor(maxOf(record.payloadBytes, record.payloadOffsetBytes))
+                    originalDigest = copyVerifiedRetentionRange(record, offset, keep, arg, scratch, requireNotNull(output), checksum)
+                    replacement.payloadChecksum = checksum.value.toInt()
+                }
+                Truncate.SEAL -> {
+                    replacement.payloadBytes = keep
+                    replacement.sampleFrames = arg
+                    replacement.state = ChunkState.FINALIZED
+                    writeMutableChunkSlot(replacement, access = output)
+                }
+                Truncate.CLOSE -> {
+                    val closing = requireNotNull(output)
+                    output = null
+                    closing.close()
+                }
+                Truncate.READ_REPLACEMENT -> replacementDigest = digest(replacement.file)
+                Truncate.MOVE -> try {
+                    invalidateChunkHeaderCache(record.file)
+                    atomicChunkReplace(replacement.file, record.file)
+                } catch (error: Exception) {
+                    moveError = error
+                    return 0L
+                }
+                Truncate.READ_TARGET -> observed = runCatching { digest(record.file) }.getOrNull()
+                Truncate.MATCHES -> return if (observed?.let {
+                    copyDigestMatches(if (arg == 1L) replacementDigest else originalDigest, it)
+                } == true) 1 else 0
+                Truncate.ORIGINAL -> throw moveError
+                Truncate.UNCERTAIN -> {
+                    val failure = IOException("Audio chunk replacement result is uncertain for ${record.id}", moveError)
+                    terminalStorageFailure = failure
+                    throw failure
+                }
+                Truncate.INSTALL -> install()
+                Truncate.FORCE -> forceDirectoryDurable(chunksDirectory)
+                Truncate.RESTORE -> {
+                    val id = continuation
+                    val newest = chunks.peekLast()
+                    if (id != null && newest?.id == id && newest.state == ChunkState.FINALIZED &&
+                        newest.sampleRate == configuredSampleRate && newest.channelCount == configuredChannelCount &&
+                        newest.sampleFormat == configuredSampleFormat && !newest.pendingDelete
+                    ) pendingCaptureContinuationId = id
                 }
             }
-        } catch (error: Exception) {
-            closePreservingPrimaryFailure(error) { output?.close() }
-            // If the replacement boundary itself is uncertain, the temp artifact may be the
-            // only provable copy of either side. Preserve it and poison this store instance so
-            // no stale in-memory geometry can touch storage again before recovery reopens it.
-            if (terminalStorageFailure !== error) runCatching { temp.delete() }
-            throw error
+            return 1L
         }
 
-        val oldDuration = record.durationSeconds
-        val removedBytes = record.payloadBytes - replacement.payloadBytes
-        // The atomic rename already changed the live object. Update runtime metadata before
-        // the directory fsync barrier so an fsync failure cannot leave this process reading
-        // the shorter replacement through stale pre-replacement geometry. Recovery can still
-        // observe either old or new directory state after sudden power loss.
-        record.state = replacement.state
-        record.createdAtMillis = replacement.createdAtMillis
-        record.continuesPreviousChunk = replacement.continuesPreviousChunk
-        record.payloadBytes = replacement.payloadBytes
-        record.sampleFrames = replacement.sampleFrames
-        record.payloadChecksum = replacement.payloadChecksum
-        record.headerGeneration = replacement.headerGeneration
-        retainedPayloadBytes = (retainedPayloadBytes - removedBytes).coerceAtLeast(0L)
-        addRetainedDurationLocked(record.durationSeconds - oldDuration)
-        forceDirectoryDurable(chunksDirectory)
-        // Background looping retention can trim an unrelated oldest prefix between
-        // two continuous capture appends. Restore only after successful durability,
-        // when the original newest predecessor remains present and its tail is intact.
-        if (preservesTail && previousContinuation != null &&
-            chunks.peekLast()?.let { newest ->
-                newest.id == previousContinuation && newest.state == ChunkState.FINALIZED &&
-                    newest.sampleRate == configuredSampleRate && newest.channelCount == configuredChannelCount &&
-                    newest.sampleFormat == configuredSampleFormat && !newest.pendingDelete
-            } == true
-        ) {
-            pendingCaptureContinuationId = previousContinuation
+        private fun install() {
+            staging = false
+            val oldDuration = record.durationSeconds
+            val removedBytes = record.payloadBytes - keep
+            record.state = replacement.state
+            record.createdAtMillis = replacement.createdAtMillis
+            record.continuesPreviousChunk = replacement.continuesPreviousChunk
+            record.payloadBytes = keep
+            record.sampleFrames = replacement.sampleFrames
+            record.payloadChecksum = replacement.payloadChecksum
+            record.headerGeneration = replacement.headerGeneration
+            retainedPayloadBytes = (retainedPayloadBytes - removedBytes).coerceAtLeast(0L)
+            addRetainedDurationLocked(record.durationSeconds - oldDuration)
         }
     }
 
@@ -2914,53 +2904,49 @@ internal class PersistentAudioChunkStore internal constructor(
         overwriteOldest && applyLoopingRetentionLocked(exactBoundary, deferred = false) == RetentionStepOutcome.PROGRESSED
 
     private fun applyLoopingRetentionLocked(exact: Boolean, deferred: Boolean): RetentionStepOutcome {
-        var outcome = RetentionStepOutcome.BLOCKED
-        while (true) {
-            val oldest = chunks.peekFirst()
-            // Disabled retention preserves all history. Avoid JNI for ordinary below-limit size writes.
-            if (oldest == null || retentionValue <= 0L ||
-                (retentionMode == RetentionMode.SIZE && retainedPayloadBytes <= retentionValue)
-            ) {
-                if (!deferred) pendingLoopingRetentionTruncation = false
-                return outcome
-            }
-            val cut = CaptureWriter.loopCut(
-                retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes, retainedDurationSeconds,
-                oldest.sampleFrames, oldest.sampleRate, oldest.frameBytes, oldest === activeRecord, exact,
-            )
-            if (cut == 0L || cut == CaptureWriter.ACTIVE_BOUNDARY) {
-                if (!deferred) pendingLoopingRetentionTruncation = exact && cut == CaptureWriter.ACTIVE_BOUNDARY
-                return outcome
-            }
-
-            // Do not clear pending work before a successful force. A protected partial
-            // cut waits without forcing; a whole retirement keeps its pinned object.
-            if (activeRecord?.payloadBytes?.let { it > activeDurablePayloadBytes } == true &&
-                !(pendingLoopingRetentionTruncation && rangeProtectedLocked(oldest) && cut > 0L)
-            ) syncActivePayloadLocked()
-            if (!deferred) pendingLoopingRetentionTruncation = false
-            if (cut == CaptureWriter.RETIRE) {
-                removeFirstChunkForRetentionLocked(failOnCleanupError = deferred)
-            } else if (rangeProtectedLocked(oldest)) {
-                pendingLoopingRetentionTruncation = true
-                return if (deferred) RetentionStepOutcome.LEASE_BLOCKED else outcome
-            } else {
-                truncateLoopingChunkLocked(oldest, cut)
-            }
-            outcome = RetentionStepOutcome.PROGRESSED
-            if (deferred) return outcome
+        // No new effect object or crossing for normal below-limit appends.
+        val oldest = chunks.peekFirst()
+        val cut = currentLoopCut(oldest, exact)
+        if (cut == 0L || cut == CaptureWriter.ACTIVE_BOUNDARY) {
+            if (!deferred) pendingLoopingRetentionTruncation = exact && cut == CaptureWriter.ACTIVE_BOUNDARY
+            return RetentionStepOutcome.BLOCKED
         }
+        val code = CaptureWriter.shrink(writerMode, retentionValue, cut, deferred, exact, null,
+            LoopShrinkIo(requireNotNull(oldest), exact))
+        return RetentionStepOutcome.entries[code]
     }
 
-    private fun truncateLoopingChunkLocked(record: ChunkRecord, dropBytes: Long) {
-        val droppedFrames = dropBytes / record.frameBytes.toLong()
-        val advancedMillis = droppedFrames * 1000L / record.sampleRate.coerceAtLeast(1).toLong()
-        truncateFinalizedChunkLocked(
-            record = record,
-            payloadBytes = record.payloadBytes - dropBytes,
-            sourcePayloadOffsetBytes = dropBytes,
-            replacementCreatedAtMillis = safeAdd(record.createdAtMillis, advancedMillis),
+    private fun currentLoopCut(oldest: ChunkRecord?, exact: Boolean): Long {
+        if (oldest == null || retentionValue <= 0L ||
+            (retentionMode == RetentionMode.SIZE && retainedPayloadBytes <= retentionValue)
+        ) return 0L
+        return CaptureWriter.loopCut(
+            retentionMode.storageCode.toInt(), retentionValue, retainedPayloadBytes, retainedDurationSeconds,
+            oldest.sampleFrames, oldest.sampleRate, oldest.frameBytes, oldest === activeRecord, exact,
         )
+    }
+
+    private inner class LoopShrinkIo(first: ChunkRecord, private val exact: Boolean) :
+        java.util.function.LongBinaryOperator {
+        private var oldest: ChunkRecord? = first
+
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (Shrink.entries[op.toInt()]) {
+                Shrink.ACTIVE_SYNC -> return if (activeRecord?.payloadBytes?.let { it > activeDurablePayloadBytes } == true) 1 else 0
+                Shrink.PENDING -> return if (pendingLoopingRetentionTruncation) 1 else 0
+                Shrink.PIN -> return if (rangeProtectedLocked(requireNotNull(oldest))) 1 else 0
+                Shrink.FORCE_ACTIVE -> syncActivePayloadLocked()
+                Shrink.MARK -> pendingLoopingRetentionTruncation = arg != 0L
+                Shrink.RETIRE -> removeFirstChunkForRetentionLocked(failOnCleanupError = arg != 0L)
+                Shrink.SHORTEN -> requireNotNull(oldest).let { truncateFinalizedChunkLocked(it, it.payloadBytes - arg, arg) }
+                Shrink.NEXT -> {
+                    oldest = chunks.peekFirst()
+                    return currentLoopCut(oldest, exact)
+                }
+                else -> error("Unexpected looping retention effect")
+            }
+            return 1L
+        }
     }
 
     private fun retainedTimeBoundaryBytesLocked(record: ChunkRecord): Long = oneShotRetainedChunkBytesForTime(

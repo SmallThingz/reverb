@@ -3,6 +3,8 @@ package app.smallthingz.reverb
 import app.smallthingz.reverb.ServiceWire.Start
 import app.smallthingz.reverb.ServiceWire.Work
 import app.smallthingz.reverb.ServiceWire.Expiry
+import app.smallthingz.reverb.CapturePolicy.StopEpisode
+import app.smallthingz.reverb.CapturePolicy.StopEffect
 import app.smallthingz.reverb.CapturePolicy.InputEffect
 import app.smallthingz.reverb.CapturePolicy.Mutation.*
 import app.smallthingz.reverb.CapturePolicy.Terminal as TerminalEffect
@@ -1652,40 +1654,12 @@ open class ReverbService : Service() {
     @Volatile private var knownStopDrainOwner: PendingKnownCaptureStop? = null
 
     private fun reserveKnownCaptureStopForDrain() {
-        synchronized(listeningIntentLock) {
-            if (pendingKnownCaptureStop != null || knownStopDrainOwner != null) return
-            // A concurrent duplicate Stop can arrive after seal but before native release.
-            // The existing drain still owns that exact input and its lifetime.
-            val token = RecordingIncidentStore.beginKnownCaptureStop(this)
-            val input = if (::captureIo.isInitialized) captureIo.currentInput() else null
-            val status = input?.storage?.ring?.status()
-            if (!token.armed && CapturePolicy.needsStopEvidence(
-                    status != null && status.terminal == null, status?.occupiedPackets ?: 0,
-                    persistenceFailureBlocked, silenceGateStream != null, silenceGateEpoch, persistenceInterruptedCaptureEpoch,
-                )) {
-                throw IOException("Accepted capture PCM has no armed session evidence")
-            }
-            pendingKnownCaptureStop = PendingKnownCaptureStop(token, input)
-        }
+        synchronized(listeningIntentLock) { StopFrame().run(StopEpisode.RESERVE) }
     }
 
     private fun completePendingKnownCaptureStopAfterSeal() {
         synchronized(listeningIntentLock) {
-            val pending = pendingKnownCaptureStop ?: return
-            // A Save or gate seal may precede later accepted packets. Only the entire old
-            // input's completed prefix/native acknowledgement can retire this Stop marker.
-            if (pending.input?.storage?.ring?.isDrained() == false) return
-            when (RecordingIncidentStore.completeKnownCaptureStop(this, pending.token)) {
-                DeferredKnownCaptureStopResult.DURABLE,
-                DeferredKnownCaptureStopResult.SUPERSEDED -> {
-                    pending.readUnblock?.cancel(false)
-                    pending.readUnblock = null
-                    pendingKnownCaptureStop = null
-                }
-                DeferredKnownCaptureStopResult.FAILED_REARMED,
-                DeferredKnownCaptureStopResult.FAILED_UNCERTAIN ->
-                    throw IOException("Stopped capture PCM was sealed but session retirement was not durable")
-            }
+            pendingKnownCaptureStop?.let { StopFrame(owner = it).run(StopEpisode.SEALED) }
         }
     }
 
@@ -1697,63 +1671,13 @@ open class ReverbService : Service() {
         }
     }
 
-    private fun scheduleKnownStopReadUnblock() {
-        synchronized(listeningIntentLock) {
-            val pending = pendingKnownCaptureStop
-            if (pending != null && pending.readUnblock == null && pending.input?.storage?.ring?.status()?.reading == true) {
-                pending.readUnblock = stopReadWatchdog.schedule({ forceReleaseAudioRecordAfterDrainTimeout(pending) },
-                    STOP_NATIVE_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-            }
-        }
-    }
-
-    private fun innerStopListening(stoppedState: Int = STATE_READY): Unit = synchronized(listeningIntentLock) {
-        scheduleKnownStopReadUnblock()
-        val owner = knownStopDrainOwner ?: pendingKnownCaptureStop?.also { knownStopDrainOwner = it } ?: return@synchronized
-        if (owner.drainPosted) return@synchronized
-        owner.drainPosted = true
-        postCaptureWork(pauseInput = true, stopDrainOwner = owner,
-            onFinished = { if (!serviceDestroying) finishKnownStopDrain(owner) },
-            onDeclined = { admission ->
-                // CLOSED transfers to teardown; DISPATCH_FAILED transfers to writer-failure
-                // cleanup. Neither is permission to drop lifetime before that cleanup runs.
-                if (admission == CaptureControlMailbox.Admission.FULL) {
-                    reportPendingKnownCaptureStopDrainFailure(IOException("Stop drain reservation was already owned"))
-                } else if (admission == CaptureControlMailbox.Admission.DISPATCH_FAILED) {
-                    captureIo.afterDispatchFailure { finishKnownStopDrain(owner) }
-                }
-            }) drain@ {
-            if (serviceDestroying) return@drain // The accepted terminal task owns seal/release.
-            if (knownStopDrainOwner !== owner) return@drain
-            val current = captureIo.currentInput()
-            // A failed seal can leave evidence after its input was detached. Retry that
-            // seal with no current input, but never seal or release a replacement input.
-            if (current != null && current !== owner.input) return@drain
-            if (!durableListeningIntentEnabled) state = stoppedState
-            try {
-                if (captureStoresAdmitted) sealActiveChunks() else completePendingKnownCaptureStopAfterSeal()
-            } catch (error: Exception) {
-                reportPendingKnownCaptureStopDrainFailure(error)
-                reportTerminalCaptureStoreFailure("seal while stopping", error)
-            } finally {
-                if (current === owner.input) releaseAudioRecord()
-                if (captureStoresReady) {
-                    publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
-                }
-            }
-        }
-        Unit
+    private fun innerStopListening(stoppedState: Int = STATE_READY) {
+        synchronized(listeningIntentLock) { StopFrame(stoppedState = stoppedState).run(StopEpisode.QUEUE) }
     }
 
     private fun finishKnownStopDrain(owner: PendingKnownCaptureStop) {
-        synchronized(listeningIntentLock) {
-            if (knownStopDrainOwner !== owner) return
-            // The evidence may survive a failed seal, but this attempt no longer owns a
-            // ticket. A later explicit Stop must be able to schedule a fresh attempt.
-            owner.drainPosted = false
-            knownStopDrainOwner = null
-        }
-        mainHandler.post {
+        val finished = synchronized(listeningIntentLock) { StopFrame(owner = owner).run(StopEpisode.FINISH) }
+        if (finished) mainHandler.post {
             releaseCaptureCommandStartedLifetimeIfIdle()
             requestServiceStopWhenExportIdle()
         }
@@ -1761,14 +1685,144 @@ open class ReverbService : Service() {
 
     private fun retireKnownStopDrainBeforeRestart(generation: Long): Boolean {
         check(Looper.myLooper() == audioHandler.looper)
-        return synchronized(listeningIntentLock) {
-            // A public Stop can win while the writer seals/releases the previous input.
-            // That is supersession, not a persistence failure, and its new drain stays owned.
-            if (serviceDestroying || generation != listeningCommandGeneration.get() || !durableListeningIntentEnabled) return@synchronized false
-            val owner = knownStopDrainOwner ?: return@synchronized true
-            check(pendingKnownCaptureStop == null) { "Capture restart overtook Stop evidence" }
-            check(captureIo.retireQueuedStopDrain(owner)) { "Capture restart overtook Stop drain ownership" }
-            true
+        return synchronized(listeningIntentLock) { StopFrame(generation = generation).run(StopEpisode.RESTART) }
+    }
+
+    /** No frame is shared across events, including reentry while posting a drain. */
+    private inner class StopFrame(
+        private var owner: PendingKnownCaptureStop? = null,
+        private val stoppedState: Int = STATE_READY,
+        private val generation: Long = 0L,
+    ) : java.util.function.IntPredicate {
+        private lateinit var marker: KnownCaptureStopToken
+        private var input: CaptureIoCoordinator.Input? = null
+        private var sampledRecord: CaptureAudioInput? = null
+        var releasedRecord: CaptureAudioInput? = null
+            private set
+        var forcedInput: CaptureIoCoordinator.Input? = null
+            private set
+
+        fun run(event: StopEpisode) = CapturePolicy.stopEpisode(event.ordinal, this)
+
+        override fun test(code: Int): Boolean {
+            when (StopEffect.entries[code]) {
+                StopEffect.HAS_EPISODE -> return pendingKnownCaptureStop != null || knownStopDrainOwner != null
+                StopEffect.SAMPLE -> {
+                    marker = RecordingIncidentStore.beginKnownCaptureStop(this@ReverbService)
+                    input = if (::captureIo.isInitialized) captureIo.currentInput() else null
+                }
+                StopEffect.ARMED -> {
+                    val status = input?.storage?.ring?.status()
+                    return marker.armed || !CapturePolicy.needsStopEvidence(
+                        status != null && status.terminal == null, status?.occupiedPackets ?: 0,
+                        persistenceFailureBlocked, silenceGateStream != null, silenceGateEpoch, persistenceInterruptedCaptureEpoch,
+                    )
+                }
+                StopEffect.MISSING_EVIDENCE -> throw IOException("Accepted capture PCM has no armed session evidence")
+                StopEffect.PUBLISH_EVIDENCE -> pendingKnownCaptureStop = PendingKnownCaptureStop(marker, input)
+                StopEffect.DRAINED -> return checkNotNull(owner).input?.storage?.ring?.isDrained() != false
+                StopEffect.COMMIT_EVIDENCE -> return when (
+                    RecordingIncidentStore.completeKnownCaptureStop(this@ReverbService, checkNotNull(owner).token)
+                ) {
+                    DeferredKnownCaptureStopResult.DURABLE, DeferredKnownCaptureStopResult.SUPERSEDED -> true
+                    DeferredKnownCaptureStopResult.FAILED_REARMED, DeferredKnownCaptureStopResult.FAILED_UNCERTAIN -> false
+                }
+                StopEffect.DROP_EVIDENCE -> {
+                    val pending = checkNotNull(owner)
+                    pending.readUnblock?.cancel(false)
+                    pending.readUnblock = null
+                    pendingKnownCaptureStop = null
+                }
+                StopEffect.SYNC_FAILED -> throw IOException("Stopped capture PCM was sealed but session retirement was not durable")
+                StopEffect.READING -> {
+                    val pending = pendingKnownCaptureStop ?: return false
+                    owner = pending
+                    return pending.readUnblock == null && pending.input?.storage?.ring?.status()?.reading == true
+                }
+                StopEffect.WATCHDOG -> {
+                    val pending = checkNotNull(owner)
+                    pending.readUnblock = stopReadWatchdog.schedule(
+                        { forceReleaseAudioRecordAfterDrainTimeout(pending) }, STOP_NATIVE_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS,
+                    )
+                }
+                StopEffect.CLAIM_DRAIN -> {
+                    owner = knownStopDrainOwner ?: pendingKnownCaptureStop?.also { knownStopDrainOwner = it }
+                    return owner != null
+                }
+                StopEffect.DRAIN_POSTED -> return checkNotNull(owner).drainPosted
+                StopEffect.POST_DRAIN -> postKnownStopDrain(checkNotNull(owner), stoppedState)
+                StopEffect.DESTROYING -> return serviceDestroying
+                StopEffect.OWNS_DRAIN -> return knownStopDrainOwner === owner
+                StopEffect.SAMPLE_INPUT -> {
+                    input = captureIo.currentInput()
+                    return input == null || input === checkNotNull(owner).input
+                }
+                StopEffect.ENABLED -> return durableListeningIntentEnabled
+                StopEffect.PUBLISH_STOPPED -> state = stoppedState
+                StopEffect.DRAIN_IO -> sealKnownStopDrain(release = input === checkNotNull(owner).input)
+                StopEffect.DROP_DRAIN -> {
+                    checkNotNull(owner).drainPosted = false
+                    knownStopDrainOwner = null
+                }
+                StopEffect.RESTART_CURRENT -> return generation == listeningCommandGeneration.get() && durableListeningIntentEnabled
+                StopEffect.SAMPLE_DRAIN -> {
+                    owner = knownStopDrainOwner
+                    return owner != null
+                }
+                StopEffect.REQUIRE_NO_EVIDENCE -> check(pendingKnownCaptureStop == null) { "Capture restart overtook Stop evidence" }
+                StopEffect.RETIRE_DRAIN -> check(captureIo.retireQueuedStopDrain(checkNotNull(owner))) {
+                    "Capture restart overtook Stop drain ownership"
+                }
+                StopEffect.SAMPLE_RECORD -> sampledRecord = audioRecord
+                StopEffect.WATCHDOG_STOP -> return owner != null
+                StopEffect.CLAIM_FORCED_RELEASE -> {
+                    val expected = checkNotNull(owner)
+                    val watched = expected.input ?: return false
+                    if (pendingKnownCaptureStop !== expected || captureIo.currentInput() !== watched ||
+                        sampledRecord !== watched.record || watched.releaseGeneration != audioRecordReleaseGeneration.get() ||
+                        !captureIo.beginForcedStopRelease(watched)
+                    ) return false
+                    forcedInput = watched
+                }
+                StopEffect.REVOKE_FORCED_RELEASE -> captureIo.revokeAfterForcedNativeRelease(sampledRecord)
+                StopEffect.PUBLISH_VACANCY -> {
+                    releasedRecord = sampledRecord
+                    audioRecord = null
+                    audioRecordGeneration = Long.MIN_VALUE
+                    audioRecordReleaseGeneration.incrementAndGet()
+                    publishCaptureIngress()
+                }
+            }
+            return true
+        }
+    }
+
+    private fun postKnownStopDrain(owner: PendingKnownCaptureStop, stoppedState: Int) {
+        owner.drainPosted = true
+        postCaptureWork(pauseInput = true, stopDrainOwner = owner,
+            onFinished = { if (!serviceDestroying) finishKnownStopDrain(owner) },
+            onDeclined = { admission ->
+                // CLOSED transfers to teardown, not immediate lifetime release.
+                if (admission == CaptureControlMailbox.Admission.FULL) {
+                    reportPendingKnownCaptureStopDrainFailure(IOException("Stop drain reservation was already owned"))
+                } else if (admission == CaptureControlMailbox.Admission.DISPATCH_FAILED) {
+                    captureIo.afterDispatchFailure { finishKnownStopDrain(owner) }
+                }
+            }) {
+            StopFrame(owner = owner, stoppedState = stoppedState).run(StopEpisode.DRAIN)
+        }
+    }
+
+    // Preserve Java's cleanup and exception ordering even for an Error.
+    private fun sealKnownStopDrain(release: Boolean) {
+        try {
+            if (captureStoresAdmitted) sealActiveChunks() else completePendingKnownCaptureStopAfterSeal()
+        } catch (error: Exception) {
+            reportPendingKnownCaptureStopDrainFailure(error)
+            reportTerminalCaptureStoreFailure("seal while stopping", error)
+        } finally {
+            if (release) releaseAudioRecord()
+            if (captureStoresReady) publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
         }
     }
 
@@ -3902,32 +3956,14 @@ open class ReverbService : Service() {
     private fun forceReleaseAudioRecordAfterShutdownTimeout() = forceReleaseAudioRecordAfterDrainTimeout(null)
 
     private fun forceReleaseAudioRecordAfterDrainTimeout(expectedStop: PendingKnownCaptureStop?) {
-        var record: CaptureAudioInput? = null
-        var stopInput: CaptureIoCoordinator.Input? = null
+        val frame = StopFrame(owner = expectedStop)
         try {
-            synchronized(listeningIntentLock) {
-                val current = audioRecord
-                if (expectedStop != null) {
-                    val input = expectedStop.input ?: return
-                    if (pendingKnownCaptureStop !== expectedStop || captureIo.currentInput() !== input ||
-                        current !== input.record || input.releaseGeneration != audioRecordReleaseGeneration.get() ||
-                        !captureIo.beginForcedStopRelease(input)
-                    ) return
-                    stopInput = input
-                } else {
-                    captureIo.revokeAfterForcedNativeRelease(current)
-                }
-                record = current
-                audioRecord = null
-                audioRecordGeneration = Long.MIN_VALUE
-                audioRecordReleaseGeneration.incrementAndGet()
-                publishCaptureIngress()
-            }
+            synchronized(listeningIntentLock) { frame.run(StopEpisode.FORCE_RELEASE) }
         } finally {
             try {
-                record?.let(::releaseDetachedAudioRecord)
+                frame.releasedRecord?.let(::releaseDetachedAudioRecord)
             } finally {
-                stopInput?.let(captureIo::finishForcedStopRelease)
+                frame.forcedInput?.let(captureIo::finishForcedStopRelease)
             }
         }
     }

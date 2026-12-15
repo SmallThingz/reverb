@@ -574,3 +574,217 @@ unsafe extern "system" fn preserve_jni(env: Env, _: Object, operation: i32, owne
     };
     u8::from(preserve(operation, |step| test(step as i32)).unwrap_or(false))
 }
+
+// Retention scheduler. The JVM exposes the live deque/identity and force
+// effects; eager suffix geometry and the mutation order live in Rust.
+#[repr(i64)]
+enum Shrink {
+    ActiveSync,
+    Pending,
+    Pin,
+    ForceActive,
+    Mark,
+    Retire,
+    Shorten,
+    Next,
+    Count,
+    Tile,
+    Prepare,
+    RefreshTail,
+    Exceeds,
+}
+
+const PROGRESSED: i32 = 0;
+const LEASE_BLOCKED: i32 = 1;
+const BLOCKED: i32 = 2;
+
+fn shorten_loop(
+    first_cut: i64,
+    deferred: bool,
+    exact: bool,
+    call: impl Fn(Shrink, i64) -> Option<i64>,
+) -> Option<i32> {
+    use Shrink::*;
+    let query = |step| Some(call(step, 0)? != 0);
+    let mark = |pending| call(Mark, i64::from(pending));
+    let mut cut = first_cut;
+    let mut outcome = BLOCKED;
+    loop {
+        if cut == 0 || cut == -1 {
+            if !deferred {
+                mark(exact && cut == -1)?;
+            }
+            return Some(outcome);
+        }
+        if query(ActiveSync)? && !(query(Pending)? && query(Pin)? && cut > 0) {
+            call(ForceActive, 0)?;
+        }
+        if !deferred {
+            mark(false)?;
+        }
+        if cut == -2 {
+            call(Retire, i64::from(deferred))?;
+        } else if query(Pin)? {
+            mark(true)?;
+            return Some(if deferred { LEASE_BLOCKED } else { outcome });
+        } else {
+            call(Shorten, cut)?;
+        }
+        outcome = PROGRESSED;
+        if deferred {
+            return Some(outcome);
+        }
+        cut = call(Next, 0)?;
+    }
+}
+
+unsafe fn shorten_suffix(
+    env: Env,
+    catalog: Object,
+    mode: i32,
+    limit: i64,
+    deferred: bool,
+    io: &Effects,
+) -> Option<i32> {
+    use Shrink::*;
+    use crate::capture_writer::one_shot_suffix;
+    let j = &**env;
+    let call = |step: Shrink, arg| io.send(step as i64, arg);
+    if catalog.is_null() || (j.get_array_length)(env, catalog) < 6 + 4 * 48 {
+        return None;
+    }
+    let count = i32::try_from(call(Count, 0)?).ok()?;
+    // Keep only the current row block. No array lease crosses a JVM effect.
+    let mut tile = [0i64; 6 + 4 * 48];
+    if deferred {
+        (j.get_long_region)(env, catalog, 0, 2, tile.as_mut_ptr());
+        if (j.exception_check)(env) != 0 {
+            return None;
+        }
+    }
+    let mut remaining = if deferred { count.min(1) } else { count };
+    let mut retire = -1;
+    while remaining > 0 {
+        let rows = remaining.min(48);
+        call(Tile, i64::from(rows))?;
+        (j.get_long_region)(env, catalog, 6, rows * 4, tile[6..].as_mut_ptr());
+        if (j.exception_check)(env) != 0 {
+            return None;
+        }
+        retire = one_shot_suffix(&mut tile[..6 + 4 * rows as usize], remaining, mode, limit, deferred)?;
+        if retire >= 0 {
+            break;
+        }
+        remaining -= rows;
+    }
+    if deferred && retire < 0 {
+        return Some(BLOCKED);
+    }
+    let keep = tile[2];
+    call(Prepare, i64::from(retire.max(0)) << 32 | keep)?;
+    if keep > 0 && call(Pin, 0)? != 0 {
+        call(Mark, 1)?;
+        return Some(LEASE_BLOCKED);
+    }
+    // Each successor marker must have settled before the prior row is cut.
+    for ordinal in 0..retire {
+        call(Retire, i64::from(ordinal))?;
+    }
+    if keep > 0 {
+        call(Shorten, keep)?;
+    }
+    call(RefreshTail, 0)?;
+    if !deferred {
+        call(Mark, call(Exceeds, 0)?)?;
+    }
+    Some(PROGRESSED)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_shrink"]
+unsafe extern "system" fn shrink(
+    env: Env, _: Object, mode: i32, limit: i64, first_cut: i64, deferred: u8, exact: u8, catalog: Object, owner: Object,
+) -> i32 {
+    let Some(io) = Effects::new(env, owner) else { return -1 };
+    let result = if catalog.is_null() {
+        shorten_loop(first_cut, deferred != 0, exact != 0, |step, arg| io.send(step as i64, arg))
+    } else {
+        shorten_suffix(env, catalog, mode, limit, deferred != 0, &io)
+    };
+    result.unwrap_or(-1)
+}
+
+#[repr(i64)]
+enum Truncate {
+    PinAndDisarm,
+    RequireUnreferenced,
+    InvalidSpan,
+    Finalize,
+    Markers,
+    Prepare,
+    Open,
+    Copy,
+    Seal,
+    Close,
+    ReadReplacement,
+    Move,
+    ReadTarget,
+    Matches,
+    Original,
+    Uncertain,
+    Install,
+    Force,
+    Restore,
+}
+
+fn truncate(
+    payload: i64, offset: i64, keep: i64, frame: i32, rate: i32, created: i64,
+    call: impl Fn(Truncate, i64) -> Option<i64>,
+) -> Option<i64> {
+    use Truncate::*;
+    let effect = |step| call(step, 0);
+    effect(PinAndDisarm)?;
+    effect(RequireUnreferenced)?;
+    let suffix = crate::capture_writer::reverb_writer_trim_suffix(payload, offset, keep, frame);
+    if suffix < 0 {
+        effect(InvalidSpan)?;
+        return None;
+    }
+    effect(Finalize)?;
+    if suffix != 0 {
+        effect(Markers)?;
+    }
+    let frames = offset / i64::from(frame);
+    let advance = frames.wrapping_mul(1000) / i64::from(rate.max(1));
+    let timestamp = if advance > 0 { created.saturating_add(advance) } else { created.wrapping_add(advance) };
+    call(Prepare, timestamp)?;
+    effect(Open)?;
+    call(Copy, suffix)?;
+    call(Seal, keep / i64::from(frame))?;
+    effect(Close)?;
+    effect(ReadReplacement)?;
+    if effect(Move)? == 0 {
+        effect(ReadTarget)?;
+        // When a rename throws, an exact digest of the new object wins,
+        // then an exact digest of the original. Anything else poisons writes.
+        if call(Matches, 1)? == 0 {
+            effect(if call(Matches, 0)? != 0 { Original } else { Uncertain })?;
+            return None;
+        }
+    }
+    // A successful rename changed the object even if the directory force
+    // fails. Readers must see the new geometry before observing that error.
+    effect(Install)?;
+    effect(Force)?;
+    if suffix == 0 {
+        effect(Restore)?;
+    }
+    Some(0)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_truncate"]
+unsafe extern "system" fn truncate_jni(
+    env: Env, _: Object, payload: i64, offset: i64, keep: i64, frame: i32, rate: i32, created: i64, owner: Object,
+) -> u8 {
+    let Some(io) = Effects::new(env, owner) else { return 0 };
+    u8::from(truncate(payload, offset, keep, frame, rate, created, |step, arg| io.send(step as i64, arg)).is_some())
+}

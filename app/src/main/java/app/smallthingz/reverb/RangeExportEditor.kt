@@ -76,27 +76,25 @@ internal class RangeInputGesture(
     }
 }
 
-private const val BOUNDARY_CURSOR_END_LEAD_IN_SECONDS = 3f
+// Discrete transport commands from reverb_ui::range. Unlike the live
+// sample clock, these are never dispatched on a pointer update or frame.
+private const val STOP = 64
+private const val PLAY = 128
+private const val HANDOFF = 256
+private const val PRIME = 512
+private const val RETIRE = 1024
+private const val AUDITION = 2048
+private const val EDIT = 4096
 
-internal data class BoundaryCursorPreviewWindow(
-    val startSeconds: Float,
-    val endSeconds: Float,
-)
+internal typealias BoundaryCursorPreviewWindow = RangeHandles
 
 internal fun boundaryCursorPreviewWindow(
     startSeconds: Float,
     endSeconds: Float,
     endBoundaryActive: Boolean,
-): BoundaryCursorPreviewWindow {
-    val start = startSeconds.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
-    val end = endSeconds.takeIf { it.isFinite() }?.coerceAtLeast(start) ?: start
-    val previewStart = if (endBoundaryActive) {
-        (end - BOUNDARY_CURSOR_END_LEAD_IN_SECONDS).coerceAtLeast(start)
-    } else {
-        start
-    }
-    return BoundaryCursorPreviewWindow(previewStart, end)
-}
+) = BoundaryCursorPreviewWindow(
+    LibraryRouter.seek(if (endBoundaryActive) 58 else 57, 0, startSeconds.toRawBits(), endSeconds.toRawBits(), 0, 0),
+)
 
 internal data class RangeEditValues(
     val startSeconds: Float,
@@ -358,10 +356,16 @@ internal class RangeExportEditorState(
     val selectionDurationEditing: Boolean
         get() = selectionDurationInteraction.active
 
-    private var playbackAllowed = true
-    private var previewStarting = false
-    private var resumeAfterScrub = false
-    private var fineAdjustShuttleActive = false
+    // Rust owns preview/scrub/shuttle transitions. Live audio and platform
+    // references stay here; observable writes below retain their released order.
+    private var transport = 1 or EDIT
+    private val playbackAllowed get() = transport and 1 != 0
+    private fun preview(event: Int, active: Boolean = false): Int {
+        val facts = (if (snapshotReady) 1 else 0) or (if (durationSeconds > 0f) 2 else 0) or
+            (if (active) 4 else 0)
+        transport = LibraryRouter.seek(56, transport, event, facts, 0, 0).toInt()
+        return transport
+    }
     private val fineSeekPosition = FineSeekPosition<RangeEditTarget>()
 
     val selectionDurationExactSeconds: Double
@@ -379,8 +383,7 @@ internal class RangeExportEditorState(
         )
 
     val durationActionAvailable: Boolean
-        get() = playbackAllowed && snapshotReady && !selectionDurationEditing &&
-            !isScrubbing && !fineAdjustShuttleActive
+        get() = transport and EDIT != 0 && snapshotReady && !selectionDurationEditing && !isScrubbing
 
     val snapshotReady: Boolean
         get() = snapshot != null
@@ -543,55 +546,39 @@ internal class RangeExportEditorState(
         auditionSelectedBoundary()
     }
 
-    private fun beginScrubPlaybackHandoff(silent: Boolean = false) {
+    fun beginBoundaryScrub(target: RangeEditTarget) {
+        selectTarget(target)
+        beginScrub(1, 0f)
+    }
+
+    fun updateBoundaryScrub(target: RangeEditTarget, requestedSeconds: Float) = setTarget(target, requestedSeconds)
+    fun endBoundaryScrub() = endScrub(3)
+    fun beginFineAdjust(shuttleRate: Float) = beginScrub(2, shuttleRate)
+
+    private fun beginScrub(event: Int, shuttleRate: Float) {
+        val plan = preview(event)
+        if (plan and HANDOFF == 0) return
+        if (event == 2) {
+            fineSeekPosition.reset()
+            invalidateSelectionDurationCommit()
+        }
         previewClockEpoch++
         playbackAnchor = null
-        resumeAfterScrub = isPlaying || previewStarting
-        if (resumeAfterScrub || silent) {
-            previewStarting = false
+        if (plan and STOP != 0) {
             previewController.stop()
             isPlaying = false
         }
         isScrubbing = true
-    }
-
-    fun beginBoundaryScrub(target: RangeEditTarget) {
-        selectTarget(target)
-        beginScrubPlaybackHandoff(silent = true)
-    }
-
-    fun updateBoundaryScrub(target: RangeEditTarget, requestedSeconds: Float) {
-        setTarget(target, requestedSeconds)
-    }
-
-    fun endBoundaryScrub() {
-        isScrubbing = false
-        if (resumeAfterScrub) {
-            resumeAfterScrub = false
-            startPreview()
-        }
-    }
-
-    fun beginFineAdjust(shuttleRate: Float) {
-        if (!playbackAllowed) return
-        fineSeekPosition.reset()
-        invalidateSelectionDurationCommit()
-        beginScrubPlaybackHandoff()
-        fineAdjustShuttleActive = true
-        snapshot?.let { readySnapshot ->
+        if (plan and PRIME != 0) {
+            val source = snapshot ?: return
             RecordingPlayback.pauseCurrent()
-            previewController.startShuttle(
-                snapshot = readySnapshot,
-                atSeconds = targetValue(lastTarget).toDouble(),
-                rate = shuttleRate,
-                fromSeconds = startSeconds.toDouble(),
-                untilSeconds = endSeconds.toDouble(),
-            )
+            previewController.startShuttle(source, targetValue(lastTarget).toDouble(), shuttleRate,
+                startSeconds.toDouble(), endSeconds.toDouble())
         }
     }
 
     fun updateFineAdjustShuttle(shuttleRate: Float, pendingDeltaSeconds: Float = 0f) {
-        if (!fineAdjustShuttleActive) return
+        if (transport and 8 == 0) return
         previewController.updateShuttle(
             atSeconds = projectRangeFineSeekPosition(
                 position = fineSeekPosition,
@@ -618,22 +605,23 @@ internal class RangeExportEditorState(
 
     fun endFineAdjust() {
         fineSeekPosition.reset()
-        if (fineAdjustShuttleActive) {
-            fineAdjustShuttleActive = false
-            previewController.stopShuttle()
-        }
+        endScrub(4)
+    }
+
+    private fun endScrub(event: Int) {
+        val plan = preview(event)
+        if (plan and RETIRE != 0) previewController.stopShuttle()
         isScrubbing = false
-        if (resumeAfterScrub) {
-            resumeAfterScrub = false
-            startPreview()
-        }
+        if (plan and PLAY != 0) startPreview()
     }
 
-    fun togglePreview() {
-        if ((isPlaying || previewStarting) && previewController.playbackActive) pausePreview() else startPreview()
-    }
+    fun togglePreview() = applyPlayback(preview(0, transport and 18 != 0 && previewController.playbackActive))
+    fun pausePreview() = applyPlayback(preview(5))
+    fun setPlaybackAllowed(allowed: Boolean) = applyPlayback(preview(if (allowed) 7 else 6))
 
-    fun pausePreview() {
+    private fun applyPlayback(plan: Int) {
+        if (plan and PLAY != 0) return startPreview()
+        if (plan and STOP == 0) return
         previewClockEpoch++
         val now = SystemClock.elapsedRealtime()
         playbackAnchor = playbackAnchor?.let { previous ->
@@ -641,31 +629,18 @@ internal class RangeExportEditorState(
                 playing = false, epoch = previewClockEpoch)
         }
         fineSeekPosition.reset()
-        previewStarting = false
-        resumeAfterScrub = false
         isScrubbing = false
-        if (fineAdjustShuttleActive) {
-            fineAdjustShuttleActive = false
-        }
         previewController.stop()
         isPlaying = false
     }
 
-    fun setPlaybackAllowed(allowed: Boolean) {
-        playbackAllowed = allowed
-        if (!allowed) pausePreview()
-    }
-
     fun close() {
-        playbackAllowed = false
-        pausePreview()
+        setPlaybackAllowed(false)
         previewController.close()
     }
 
     private fun startPreview() {
-        if (!playbackAllowed) return
         val readySnapshot = snapshot ?: return
-        if (durationSeconds <= 0f) return
         val window = boundaryCursorPreviewWindow(
             startSeconds = startSeconds,
             endSeconds = endSeconds,
@@ -676,26 +651,27 @@ internal class RangeExportEditorState(
         val endMillis = (window.endSeconds * 1_000.0).toInt()
         playbackAnchor = PlaybackPositionAnchor(startMillis, SystemClock.elapsedRealtime(), false,
             endMillis, epoch, previewClockIdentity, startMillis)
-        previewStarting = false
         isPlaying = false
         isScrubbing = false
         RecordingPlayback.pauseCurrent()
-        previewStarting = previewController.play(
+        val accepted = previewController.play(
             snapshot = readySnapshot,
             fromSeconds = window.startSeconds.toDouble(),
             untilSeconds = window.endSeconds.toDouble(),
-            onStarted = {
-                previewStarting = false
+            onStarted = started@{
+                if (epoch != previewClockEpoch) return@started
+                preview(9)
                 isPlaying = true
             },
-            onFinished = {
-                previewStarting = false
+            onFinished = finished@{
+                if (epoch != previewClockEpoch) return@finished
+                preview(10)
                 isPlaying = false
                 playbackAnchor = PlaybackPositionAnchor(endMillis, SystemClock.elapsedRealtime(), false,
                     endMillis, epoch, previewClockIdentity, startMillis)
             },
             onError = { error ->
-                previewStarting = false
+                preview(10)
                 isPlaying = false
                 val now = SystemClock.elapsedRealtime()
                 playbackAnchor = playbackAnchor?.let { previous ->
@@ -713,10 +689,11 @@ internal class RangeExportEditorState(
                 }
             },
         )
+        if (accepted && epoch == previewClockEpoch) preview(8)
     }
 
     private fun auditionSelectedBoundary() {
-        if (!playbackAllowed || fineAdjustShuttleActive) return
+        if (preview(11) and AUDITION == 0) return
         val readySnapshot = snapshot ?: return
         RecordingPlayback.pauseCurrent()
         previewController.audition(readySnapshot, targetValue(lastTarget).toDouble(),

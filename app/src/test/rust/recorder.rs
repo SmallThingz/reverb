@@ -489,3 +489,42 @@ fn foreground_timeout_drain_and_idle_protection() {
     idle(true, &[4], &[0, 1, 2, 3, 4]);
     idle(false, &[], &[3, 4, 5]);
 }
+
+#[test]
+fn stop_episode_releases_only_its_own_authority_and_preserves_throw_frontiers() {
+    let stop = |episode: i32, facts: &[i32], ops: &[i32], success: bool| {
+        trace(ops, success as i32, |op| facts.contains(&op), |run| {
+            recorder::stop_episode(episode, |op| run(op as i32)).map(i32::from)
+        });
+    };
+    // Existing/published marker excludes another reservation; no unarmed
+    // marker may be published without draining proof.
+    stop(0, &[0], &[0], true);
+    stop(0, &[2], &[0, 1, 2, 4], true);
+    stop(0, &[], &[0, 1, 2, 3], false);
+    // Seal may be only a partial prefix; failure keeps evidence.
+    stop(1, &[], &[5], true);
+    stop(1, &[5], &[5, 6, 8], false);
+    stop(1, &[5, 6], &[5, 6, 7], true);
+    // Pending native read gets a watchdog before the queue attempt, even on
+    // duplicates; an already-claimed drain never posts a second writer.
+    stop(2, &[9, 11, 12], &[9, 10, 11, 12], true);
+    stop(2, &[11], &[9, 11, 12, 13], true);
+    stop(2, &[], &[9, 11], true);
+    stop(3, &[14], &[14], true);
+    stop(3, &[], &[14, 15], true);
+    stop(3, &[15], &[14, 15, 16], true);
+    stop(3, &[15, 16], &[14, 15, 16, 17, 18, 19], true);
+    stop(3, &[15, 16, 17], &[14, 15, 16, 17, 19], true);
+    stop(4, &[], &[15], false);
+    stop(4, &[15], &[15, 20], true);
+    stop(5, &[14], &[14], false);
+    stop(5, &[], &[14, 21], false);
+    stop(5, &[21], &[14, 21, 22], true);
+    stop(5, &[21, 22], &[14, 21, 22, 23, 24], true);
+    // Shutdown revokes the sampled input; a timed-out Stop has to claim
+    // the exact old reader, not simply capture the currently open input.
+    stop(6, &[], &[25, 26, 28, 29], true);
+    stop(6, &[26], &[25, 26, 27], false);
+    stop(6, &[26, 27], &[25, 26, 27, 29], true);
+}
