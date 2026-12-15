@@ -277,6 +277,14 @@ unsafe extern "system" fn step(
     if (j.exception_check)(env) != 0 {
         return NO_SEEK;
     }
+    // Distinct inline row, never the service's asynchronous MediaPlayer queue.
+    if event & !255 == 0x4900 {
+        let result = reverb_ui::seek::inline::step(&mut words, event & 255, value, resume != 0, requested);
+        if event != 0x4914 {
+            (j.set_long_region)(env, state, 0, 7, words.as_ptr());
+        }
+        return result;
+    }
     // No platform operation may interleave either command pair. Cancellation,
     // foreground promotion, and the actual asynchronous seek keep their own boundaries.
     let event = match event {

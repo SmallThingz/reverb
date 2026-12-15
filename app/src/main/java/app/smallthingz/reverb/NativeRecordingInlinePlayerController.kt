@@ -15,7 +15,6 @@ import app.smallthingz.reverb.nativeui.LibraryPlayerUiState
 import smallthingz.ui.components.waveform.ProgressiveWaveformData
 import app.smallthingz.reverb.nativeui.SpringFineSeekBinding
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -200,42 +199,34 @@ internal class NativeRecordingInlinePlayerController(
         private var waveformStarted = false
         private var deferredRead: AtomicReference<WaveformReadAdmission>? = null
         val key = revisionKey(recording)
-        // Only RecordingPlaybackService issues asynchronous MediaPlayer seeks.
-        // This revision owns the gesture and the expansion grant, not a second queue.
-        private val fineSeekPosition = InlineFineSeekPosition()
-        private var resumeAfterScrub = false
-        private var released = false
-        private var fineSeekShuttleActive = false
+        // Distinct from RecordingPlaybackService's MediaPlayer queue. The
+        // entire revision has one fixed seven-word Rust transport and no
+        // per-move model allocation. Android retains the exact row and clock.
+        private val transport = recording.durationMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).let {
+            longArrayOf(0, 0, 0, it, 0, it, Double.NaN.toRawBits())
+        }
+        private val flags get() = transport[0].toInt()
+        private val prepared get() = flags and 1 != 0
+        val trimMode get() = flags and 2 != 0
+        private val released get() = flags and 8 != 0
+        private val isScrubbing get() = flags and 64 != 0
+        private val fineSeekShuttleActive get() = flags and 128 != 0
+        private val trimPlaybackStarting get() = flags and 512 != 0
+        private val isPlaying get() = flags and 1024 != 0
+        private val fineSeekTarget get() = InlineFineSeekTarget.entries[flags ushr 14 and 3]
+        private val trimStartGeneration get() = transport[1]
+        private val currentPosition get() = transport[2].toInt()
+        private val duration get() = transport[3].toInt()
+        private val trimStartMillis get() = transport[4].toInt()
+        private val trimEndMillis get() = transport[5].toInt()
         private var initialAutoStartPending = true
         private val revisionScope = CoroutineScope(rowScope.coroutineContext + Job(rowScope.coroutineContext[Job]))
         private var disposed = false
-        private var prepared = false
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var isPlaying = false
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var trimPlaybackStarting = false
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var trimStartGeneration = 0L
-        // Primitive fields avoid boxing every scrub and trim preview position.
-        private var currentPosition = 0
-            set(value) { if (field != value) { field = value; invalidate() } }
         private val trimClockIdentity = Any()
         private var trimClock: PlaybackPositionAnchor? = null
             set(value) { if (field != value) { field = value; invalidate() } }
-        private var duration = recording.durationMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var isScrubbing = false
-            set(value) { if (field != value) { field = value; invalidate() } }
         private var ordinaryScrubAuthority: RecordingScrubAuthority? = null
-        var trimMode = false
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var trimStartMillis = 0
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var trimEndMillis = duration
-            set(value) { if (field != value) { field = value; invalidate() } }
         var trimError: String? = null
-            set(value) { if (field != value) { field = value; invalidate() } }
-        private var fineSeekTarget = InlineFineSeekTarget.PLAYHEAD
             set(value) { if (field != value) { field = value; invalidate() } }
         private var coarseWaveform = EmptyInlineWaveform.coarse
             set(value) { if (field !== value) { field = value; invalidate() } }
@@ -300,19 +291,24 @@ internal class NativeRecordingInlinePlayerController(
             )
         }
 
+        private fun pair(a: Int, b: Int) = (a.toLong() shl 32) or (b.toLong() and 0xffffffffL)
+
+        // The generation changes before stop() can synchronously call back.
+        private fun step(event: Int, value: Long = 0, option: Boolean = false, arg: Int = 0): Int {
+            val work = PlaybackWire.step(transport, 0x4900 or event, value, option, arg).toInt()
+            if (work and 1 != 0) invalidate()
+            if (work and 8 != 0) trimError = null
+            if (work and 4 != 0) trimClock = stoppedTrimClock()
+            if (work and 2 != 0) fineSeekPreviewController.stop()
+            return work
+        }
+
         fun releasePlayer(exitingTrim: Boolean = false) {
             finishOrdinaryScrub()
-            cancelPendingTrimStart()
-            if (released) return
-            released = true
-            revokeResume()
+            val work = step(4, option = exitingTrim && !disposed)
+            if (work and 256 == 0) return
             fineSeekPreviewController.stopShuttle()
-            fineSeekShuttleActive = false
-            isScrubbing = false
-            fineSeekPreviewController.stop(discardTrimScratch = exitingTrim && prepared && !disposed)
-            prepared = false
-            isPlaying = false
-            if (trimMode) trimClock = stoppedTrimClock()
+            fineSeekPreviewController.stop(discardTrimScratch = work and 512 != 0)
         }
 
         private fun pauseStartedMediaPlayer(forGesture: Boolean = false) {
@@ -336,10 +332,7 @@ internal class NativeRecordingInlinePlayerController(
             pauseForLifecycle()
         }
 
-        fun revokeResume() {
-            fineSeekPosition.reset()
-            resumeAfterScrub = false
-        }
+        fun revokeResume() { step(7) }
 
         private fun tryAutoStart(owner: InlinePlaybackRowOwner?, ready: Boolean, resumed: Boolean, blocked: Boolean) {
             if (!inlinePlaybackShouldAutoStart(ready, initialAutoStartPending, resumed, blocked)) return
@@ -351,20 +344,11 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         fun pauseInlinePlayback() {
-            if (trimMode && !isScrubbing) {
-                // Freeze presentation without claiming a native stopped-head position. The next
-                // trim play/gesture replaces this cursor from its selected boundary before playback.
-                currentPosition = trimClock?.positionAt(SystemClock.elapsedRealtime()) ?: currentPosition
-            }
-            cancelPendingTrimStart()
-            revokeResume()
+            val sample = if (trimMode && !isScrubbing) trimClock?.positionAt(SystemClock.elapsedRealtime()) else null
+            step(6, arg = sample ?: currentPosition)
             fineSeekPreviewController.stopShuttle()
-            fineSeekShuttleActive = false
-            isScrubbing = false
-            runCatching { pauseStartedMediaPlayer() }
+            if (!trimMode) runCatching { pauseStartedMediaPlayer() }
             finishOrdinaryScrub()
-            isPlaying = false
-            if (trimMode) trimClock = stoppedTrimClock()
         }
 
         fun ownsPlaybackRow(): Boolean = input.playbackOwner?.let(input.isCurrentPlaybackOwner) == true
@@ -378,79 +362,46 @@ internal class NativeRecordingInlinePlayerController(
                 (if (input.trimRequested) 8192 else 0))
         }
 
-        private fun cancelPendingTrimStart() {
-            trimStartGeneration++
-            if (trimMode && prepared) fineSeekPreviewController.stop()
-            trimPlaybackStarting = false
-        }
-
         private fun stoppedTrimClock() = PlaybackPositionAnchor(currentPosition, SystemClock.elapsedRealtime(), false,
             trimEndMillis, trimStartGeneration, trimClockIdentity, trimStartMillis)
 
-        fun startCurrentRowPlayback(owner: InlinePlaybackRowOwner? = input.playbackOwner): Boolean {
-            cancelPendingTrimStart()
-            if (disposed || controls(owner) and PlayerControl.TRIM == 0) return false
+        private fun playPreview(work: Int) {
+            if (work and 64 == 0 || disposed) return
             val generation = trimStartGeneration
-            val start = currentPosition.coerceIn(trimStartMillis, trimEndMillis)
-                .takeIf { it < trimEndMillis } ?: trimPlaybackStartMillis()
+            val start = currentPosition
             val end = trimEndMillis
-            currentPosition = start
-            trimClock = stoppedTrimClock()
-            trimPlaybackStarting = true
             RecordingPlayback.pauseCurrent()
+            if (disposed || generation != trimStartGeneration) return
             val accepted = fineSeekPreviewController.playRecording(
                 appContext, recording, start, end,
                 onProgress = { sample ->
-                    if (!disposed && generation == trimStartGeneration && !isScrubbing) {
-                        currentPosition = (sample.positionSeconds * 1_000.0).toInt().coerceIn(start, end)
+                    if (!disposed && step(11, generation, arg = (sample.positionSeconds * 1_000.0).toInt()) and 256 != 0) {
                         trimClock = PlaybackPositionAnchor(currentPosition, sample.sampledAtElapsedRealtimeMillis, true,
                             (sample.queuedUntilSeconds * 1_000.0).toInt().coerceIn(currentPosition, end),
                             generation, trimClockIdentity, start)
                     }
                 },
-                onStarted = {
-                    if (!disposed && generation == trimStartGeneration) {
-                        trimPlaybackStarting = false
-                        isPlaying = true
-                    }
-                },
-                onFinished = {
-                    if (!disposed && generation == trimStartGeneration) {
-                        trimPlaybackStarting = false
-                        isPlaying = false
-                        currentPosition = end
-                        trimClock = stoppedTrimClock()
-                    }
-                },
-                onError = { error ->
-                    if (!disposed && generation == trimStartGeneration) {
-                        releasePlayer()
-                        input.callbacks.onPlaybackFailed(error)
-                    }
-                },
+                onStarted = { if (!disposed) step(12, generation) },
+                onFinished = { if (!disposed) step(13, generation) },
+                onError = { error -> previewFailure(14, generation, error) },
             )
-            if (!accepted) trimPlaybackStarting = false
-            return accepted
+            if (!accepted) step(15, generation)
+        }
+
+        private fun previewFailure(event: Int, generation: Long, error: Throwable) {
+            if (!disposed && step(event, generation) and 128 != 0) {
+                releasePlayer()
+                input.callbacks.onPlaybackFailed(error)
+            }
         }
 
         fun seekTo(positionMillis: Int, resume: Boolean = false) {
-            cancelPendingTrimStart()
-            fineSeekPosition.reset()
-            val bounded = positionMillis.coerceIn(0, duration.coerceAtLeast(1))
-            currentPosition = bounded
-            if (trimMode) trimClock = stoppedTrimClock()
-            if (!trimMode) {
-                val mayResume = resume && controls() and PlayerControl.ORDINARY != 0
-                if (RecordingPlayback.state.value.matches(recording)) {
-                    RecordingPlayback.seek(recording, bounded, mayResume)
-                } else if (mayResume) {
-                    RecordingPlayback.play(appContext, recording, bounded)
-                }
-                return
-            }
-            if (!prepared || released) return
-            isPlaying = false
-            if (resume) startCurrentRowPlayback()
+            val allowed = resume && !disposed && controls() and
+                (if (trimMode) PlayerControl.TRIM else PlayerControl.ORDINARY) != 0
+            val plan = step(9, option = allowed, arg = positionMillis)
+            if (trimMode) playPreview(plan)
+            else if (RecordingPlayback.state.value.matches(recording)) RecordingPlayback.seek(recording, currentPosition, allowed)
+            else if (allowed) RecordingPlayback.play(appContext, recording, currentPosition)
         }
 
         fun trimPlaybackStartMillis(): Int = inlineTrimPlaybackStartMillis(
@@ -473,12 +424,6 @@ internal class NativeRecordingInlinePlayerController(
             seekTo(trimPlaybackStartMillis(), resume = true)
         }
 
-        fun currentInlineFineSeekValues(): InlineFineSeekValues = InlineFineSeekValues(
-            cursorMillis = currentPosition,
-            startMillis = trimStartMillis,
-            endMillis = trimEndMillis,
-        )
-
         fun fineSeekTargetMillis(cursor: Int = currentPosition): Int =
             when (if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD) {
                 InlineFineSeekTarget.PLAYHEAD -> cursor
@@ -497,42 +442,25 @@ internal class NativeRecordingInlinePlayerController(
             gestureActive = isScrubbing || fineSeekShuttleActive || backActive,
         )
 
-        fun editTrimBoundary(target: InlineFineSeekTarget, requestedMillis: Double): Boolean =
-            runInlineTrimBoundaryAction(
-                values = currentInlineFineSeekValues(),
-                durationMillis = duration,
-                target = target,
-                requestedMillis = requestedMillis,
-                ready = trimBoundaryInputReady(),
-                pause = ::pauseInlinePlayback,
-                apply = { adjusted ->
-                    fineSeekTarget = target
-                    trimStartMillis = adjusted.startMillis
-                    trimEndMillis = adjusted.endMillis
-                    trimError = null
-                    // Discrete edits revoke scrub/seek resume and use the same serialized seek owner.
-                    seekTo(fineSeekTargetMillis(adjusted.cursorMillis), resume = false)
-                },
-            )
+        fun editTrimBoundary(target: InlineFineSeekTarget, requestedMillis: Double): Boolean {
+            if (!trimBoundaryInputReady() || target == InlineFineSeekTarget.PLAYHEAD || !requestedMillis.isFinite()) return false
+            pauseInlinePlayback()
+            return step(23, requestedMillis.toRawBits(), arg = target.ordinal) and 256 != 0
+        }
 
         fun beginInlineFineSeek(shuttleRate: Float) {
             if (controls() and PlayerControl.SHUTTLE == 0) return
             if (!trimMode && !beginOrdinaryScrub()) return
-            if (!trimMode) {
-                currentPosition = RecordingPlayback.state.value.playbackAnchor
-                    ?.positionAt(SystemClock.elapsedRealtime()) ?: if (ordinaryScrubAuthority?.key?.retainedIdle == true)
-                    RecordingPlayback.state.value.positionMillis else currentPosition
-            }
-            fineSeekPosition.reset()
-            val resume = if (trimMode) isPlaying || trimPlaybackStarting else ordinaryScrubAuthority?.resumePlayback == true
-            cancelPendingTrimStart()
-            resumeAfterScrub = resume
+            val source = RecordingPlayback.state.value
+            val position = if (trimMode) currentPosition else source.playbackAnchor
+                ?.positionAt(SystemClock.elapsedRealtime()) ?: if (ordinaryScrubAuthority?.key?.retainedIdle == true)
+                source.positionMillis else currentPosition
+            step(16, option = ordinaryScrubAuthority?.resumePlayback == true, arg = position)
             val scrubOwner = input.playbackOwner
+            val epoch = trimStartGeneration
             // MediaPlayer cannot reverse and repeated seekTo() calls produce silence/stutter.
             // Keep it sounding until the first AudioTrack grain is ready, then hand off. This avoids
             // a silent source-open gap while keeping logical playback state unchanged for release.
-            isScrubbing = true
-            fineSeekShuttleActive = true
             fineSeekPreviewController.startRecordingShuttle(
                 context = appContext,
                 recording = recording,
@@ -542,86 +470,50 @@ internal class NativeRecordingInlinePlayerController(
                 untilSeconds = if (trimMode) trimEndMillis / 1_000.0 else Double.POSITIVE_INFINITY,
                 ordinaryAuthority = if (trimMode) null else checkNotNull(ordinaryScrubAuthority),
                 onStarted = {
-                    if (!trimMode && !ordinaryScrubStillCurrent()) {
-                        fineSeekPreviewController.stopShuttle()
-                    } else if (!trimMode && fineSeekShuttleActive && resumeAfterScrub) {
-                        runCatching { pauseStartedMediaPlayer(forGesture = true) }
+                    when (step(24, epoch, ordinaryScrubStillCurrent())) {
+                        1024 -> fineSeekPreviewController.stopShuttle()
+                        32 -> runCatching { pauseStartedMediaPlayer(forGesture = true) }
                     }
                 },
                 onFailureAfterStart = {
-                    if (inlineShuttleFailureShouldResume(
-                            shuttleActive = fineSeekShuttleActive &&
-                                input.screenActive && scrubOwner != null &&
-                                input.isCurrentPlaybackOwner(scrubOwner),
-                            resumeAfterScrub = resumeAfterScrub,
-                            lifecycleResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
-                        )
-                    ) {
-                        if (!trimMode && ordinaryScrubStillCurrent()) {
-                            RecordingPlayback.seek(recording, currentPosition, true)
-                        } else if (trimMode) {
-                            runCatching { startCurrentRowPlayback(scrubOwner) }
-                                .onFailure { error ->
-                                    releasePlayer()
-                                    input.callbacks.onPlaybackFailed(error)
-                                }
-                        }
+                    when (step(25, epoch, ordinaryScrubStillCurrent(), controls(scrubOwner))) {
+                        16 -> RecordingPlayback.seek(recording, currentPosition, true)
+                        64 -> runCatching { playPreview(step(10, option = true)) }
+                            .onFailure { error -> releasePlayer(); input.callbacks.onPlaybackFailed(error) }
                     }
                 },
             )
         }
 
         fun applyInlineFineSeek(deltaSeconds: Float) {
-            if (!isScrubbing || !fineSeekShuttleActive || !ordinaryScrubStillCurrent()) return
-            if (trimMode && !prepared || !deltaSeconds.isFinite() || duration <= 0) return
-            val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
-            fineSeekPosition.advance(target, currentPosition, trimStartMillis,
-                trimEndMillis, duration, deltaSeconds) { cursor, start, end ->
-                trimStartMillis = start
-                trimEndMillis = end
-                if (target == InlineFineSeekTarget.PLAYHEAD) currentPosition = cursor
-                else {
-                    currentPosition = fineSeekTargetMillis()
-                    trimError = null
-                }
-            }
+            if (isScrubbing && fineSeekShuttleActive && ordinaryScrubStillCurrent())
+                step(19, arg = deltaSeconds.toRawBits())
         }
 
         fun updateInlineFineSeekShuttle(shuttleRate: Float, pendingDeltaSeconds: Float) {
-            if (!isScrubbing || !fineSeekShuttleActive || !ordinaryScrubStillCurrent() || duration <= 0) return
-            val target = if (trimMode) fineSeekTarget else InlineFineSeekTarget.PLAYHEAD
+            if (!isScrubbing || !fineSeekShuttleActive || !ordinaryScrubStillCurrent()) return
+            val sample = PlaybackWire.step(transport, 0x4914, requested = pendingDeltaSeconds.toRawBits())
             fineSeekPreviewController.updateShuttle(
-                atSeconds = fineSeekPosition.project(target, fineSeekTargetMillis(),
-                    duration, pendingDeltaSeconds, commit = false) / 1_000.0,
+                atSeconds = Double.fromBits(sample) / 1_000.0,
                 rate = shuttleRate,
                 fromSeconds = if (trimMode) trimStartMillis / 1_000.0 else 0.0,
                 untilSeconds = if (trimMode) trimEndMillis / 1_000.0 else Double.POSITIVE_INFINITY,
             )
         }
 
-        fun finishInlineSeek() {
-            fineSeekPosition.reset()
-            isScrubbing = false
-            val shouldResume = resumeAfterScrub
-            resumeAfterScrub = false
-            if (!ordinaryScrubStillCurrent()) {
-                finishOrdinaryScrub()
-                adoptOrdinaryState()
-                return
-            }
+        private fun finishInlineSeek(normal: Boolean) {
+            val work = step(21, option = normal)
+            if (work and 256 == 0) return
+            val current = ordinaryScrubStillCurrent()
             finishOrdinaryScrub()
-            if (trimMode) currentPosition = fineSeekTargetMillis()
-            seekTo(
-                if (trimMode && shouldResume) trimPlaybackStartMillis() else currentPosition,
-                resume = shouldResume,
-            )
+            if (!current) adoptOrdinaryState()
+            else seekTo(currentPosition, resume = work and 16 != 0)
         }
 
         fun endInlineFineSeek() {
             if (!isScrubbing && !fineSeekShuttleActive) return
             fineSeekPreviewController.stopShuttle()
-            fineSeekShuttleActive = false
-            finishInlineSeek()
+            finishInlineSeek(true)
         }
 
         fun enterTrimMode(): Boolean {
@@ -632,17 +524,9 @@ internal class NativeRecordingInlinePlayerController(
             input.playbackOwner?.consumeInitialAutoStart()
             initialAutoStartPending = false
             RecordingPlayback.pauseCurrent()
-            if (isPlaying) {
-                runCatching { pauseStartedMediaPlayer() }
-                isPlaying = false
-            }
-            trimStartMillis = 0
-            trimEndMillis = duration
-            fineSeekTarget = InlineFineSeekTarget.TRIM_START
-            currentPosition = 0
-            trimError = null
-            trimMode = true
-            prepared = false
+            if (isPlaying) runCatching { pauseStartedMediaPlayer() }
+            finishOrdinaryScrub()
+            step(1)
             startTrimPlayer()
             return true
         }
@@ -651,19 +535,15 @@ internal class NativeRecordingInlinePlayerController(
             if (!trimMode) return
             pauseInlinePlayback()
             releasePlayer(exitingTrim = true)
-            trimMode = false
-            trimError = null
-            released = false
+            step(5)
             adoptOrdinaryState()
         }
 
         fun preemptPreview() {
             // Retire gesture authority before a new transport command can publish playing state.
             // Accepted trim work and its terminal receiver remain owned by the outer controller.
-            revokeResume()
+            step(8)
             fineSeekPreviewController.stopShuttle()
-            fineSeekShuttleActive = false
-            isScrubbing = false
             finishOrdinaryScrub()
             if (trimMode) leaveTrimMode() else adoptOrdinaryState()
         }
@@ -687,18 +567,15 @@ internal class NativeRecordingInlinePlayerController(
             val previous = sourcePlan
             val plan = projectSource(playback.takeIf { it.matches(recording) },
                 lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-            prepared = plan and 1 != 0
-            isPlaying = plan and 2 != 0
-            if (plan and 8 != 0) {
-                currentPosition = playback.positionMillis
-                duration = playback.durationMillis.coerceAtLeast(1)
+            if (plan != previous || prepared != (plan and 1 != 0) || isPlaying != (plan and 2 != 0) ||
+                plan and 8 != 0 && (currentPosition != playback.positionMillis || duration != playback.durationMillis)) {
+                step(0, pair(playback.positionMillis, playback.durationMillis), arg = plan)
             }
             // A new match or preparing -> playing can retain every numeric position.
             if (previous != plan) invalidate()
         }
 
         fun start() {
-            released = false
             initialAutoStartPending = true
             adoptOrdinaryState()
             lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
@@ -709,10 +586,8 @@ internal class NativeRecordingInlinePlayerController(
                         if (trimSaving) pauseInlinePlayback() else leaveTrimMode()
                     }
                     if (!trimMode && ordinaryScrubAuthority != null && !ordinaryScrubStillCurrent()) {
-                        revokeResume()
+                        step(8)
                         fineSeekPreviewController.stopShuttle()
-                        fineSeekShuttleActive = false
-                        isScrubbing = false
                         finishOrdinaryScrub()
                     }
                     adoptOrdinaryState()
@@ -722,24 +597,11 @@ internal class NativeRecordingInlinePlayerController(
         }
 
         private fun startTrimPlayer() {
-            released = false
+            val generation = trimStartGeneration
             fineSeekPreviewController.prepareRecording(
                 appContext, recording,
-                onPrepared = { sourceDuration ->
-                    if (!disposed && trimMode && !released) {
-                        val previousDuration = duration
-                        duration = sourceDuration
-                        if (trimEndMillis >= previousDuration - 1) trimEndMillis = duration
-                        currentPosition = currentPosition.coerceIn(0, duration)
-                        prepared = true
-                    }
-                },
-                onError = { error ->
-                    if (!disposed && trimMode && !released) {
-                        releasePlayer()
-                        input.callbacks.onPlaybackFailed(error)
-                    }
-                },
+                onPrepared = { sourceDuration -> if (!disposed) step(2, generation, arg = sourceDuration) },
+                onError = { error -> previewFailure(3, generation, error) },
                 onSourceCloseFailure = ::reportPlaybackCleanupFailure,
             )
         }
@@ -918,7 +780,6 @@ internal class NativeRecordingInlinePlayerController(
             } else null
         }
 
-        private var waveformTarget = InlineFineSeekTarget.PLAYHEAD
         private fun beginOrdinaryScrub(): Boolean {
             val authority = RecordingPlayback.acquireScrub(recording) ?: return false
             ordinaryScrubAuthority = authority
@@ -938,41 +799,17 @@ internal class NativeRecordingInlinePlayerController(
 
         private fun beginWaveform(x: Float, width: Float) {
             if (!trimMode && !beginOrdinaryScrub()) return
-            fineSeekPosition.reset()
-            val resume = if (trimMode) isPlaying || trimPlaybackStarting else ordinaryScrubAuthority?.resumePlayback == true
-            cancelPendingTrimStart()
-            resumeAfterScrub = resume
-            if (if (trimMode) isPlaying else ordinaryScrubAuthority?.resumePlayback == true) {
-                runCatching { pauseStartedMediaPlayer(forGesture = true) }
-            }
-            isPlaying = false
-            isScrubbing = true
-            fineSeekTarget = if (trimMode) {
-                val initial = InlineSeek.project(InlineSeek.MOVE, InlineFineSeekTarget.PLAYHEAD,
-                    duration, value = x.toRawBits(), aux = width.toRawBits()).toInt()
-                val threshold = (duration.toFloat() * (24f * hostView.resources.displayMetrics.density) / width)
-                    .roundToInt().coerceAtLeast(1)
-                inlineTrimGestureTarget(initial, trimStartMillis, trimEndMillis, threshold, fineSeekTarget)
-            } else InlineFineSeekTarget.PLAYHEAD
-            waveformTarget = fineSeekTarget
-            moveWaveform(x, width)
+            val plan = step(17, pair(x.toRawBits(), width.toRawBits()),
+                ordinaryScrubAuthority?.resumePlayback == true, hostView.resources.displayMetrics.density.toRawBits())
+            if (!trimMode && plan and 32 != 0) runCatching { pauseStartedMediaPlayer(forGesture = true) }
         }
+
         private fun moveWaveform(x: Float, width: Float) {
-            if (!isScrubbing || !ordinaryScrubStillCurrent()) return
-            // One scalar projection: no temporary input/output model per pointer move.
-            val target = if (trimMode) waveformTarget else InlineFineSeekTarget.PLAYHEAD
-            val result = InlineSeek.project(InlineSeek.MOVE, target, duration, trimStartMillis, trimEndMillis,
-                x.toRawBits(), width.toRawBits())
-            if (target == InlineFineSeekTarget.PLAYHEAD) { currentPosition = result.toInt(); return }
-            trimStartMillis = (result shr 32).toInt()
-            trimEndMillis = result.toInt()
-            currentPosition = if (target == InlineFineSeekTarget.TRIM_START) trimStartMillis else trimEndMillis
-            trimError = null
+            if (isScrubbing && ordinaryScrubStillCurrent()) step(18, pair(x.toRawBits(), width.toRawBits()))
         }
+
         private fun finishWaveform(normal: Boolean) {
-            if (!isScrubbing) return
-            if (!normal) revokeResume()
-            finishInlineSeek()
+            if (isScrubbing) finishInlineSeek(normal)
         }
 
         private fun saveTrim() {
@@ -982,8 +819,6 @@ internal class NativeRecordingInlinePlayerController(
                 pauseInlinePlayback()
                 trimSaving = true
                 trimError = null
-                // Establish the Library's local lock before any queued row command can run.
-                acceptedInput.callbacks.onBusyChange(true)
                 // Keep only accepted operation values outside the detachable UI callback gate.
                 val trimContext = appContext
                 val saveCopy = saveTrimCopy
@@ -1023,7 +858,18 @@ internal class NativeRecordingInlinePlayerController(
                         receiverSlot.compareAndSet(completed, null)
                     },
                 )
+                // Install the accepted receiver before a busy callback can
+                // synchronously close the row. A failed lock is not a save.
                 receiverSlot.set(receiver)
+                try {
+                    acceptedInput.callbacks.onBusyChange(true)
+                } catch (failure: Throwable) {
+                    receiverSlot.compareAndSet(receiver, null)
+                    receiver.detachUi()
+                    trimSaving = false
+                    closePreservingPrimaryFailure(failure) { acceptedInput.callbacks.onBusyChange(false) }
+                    throw failure
+                }
                 rowScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     runCommittedInlineTrim(
                         save = { saveCopy(trimContext, targetRecording, startMillis, endMillis) },
@@ -1046,12 +892,12 @@ internal class NativeRecordingInlinePlayerController(
         // Progress/back publications change visual values, not the action owner or closures.
         private val presentationActions = LibraryPlayerActions(
             ::beginWaveform, ::moveWaveform, ::finishWaveform,
-            { target -> if (trimBoundaryInputReady()) fineSeekTarget = target }, ::editTrimBoundary,
+            { target -> if (trimBoundaryInputReady()) step(22, arg = target.ordinal) }, ::editTrimBoundary,
             { if (!trimSaving) leaveTrimMode() }, ::saveTrim,
         )
         private val fineSeekTogglePlayback: () -> Unit = ::toggleFineSeekPlayback
         private val fineSeekInteractionStart: () -> Unit = {
-            if (!trimMode) fineSeekTarget = InlineFineSeekTarget.PLAYHEAD
+            if (!trimMode && fineSeekTarget != InlineFineSeekTarget.PLAYHEAD) step(22)
         }
         private val fineSeekBeginAdjust: (Float) -> Unit = ::beginInlineFineSeek
         private val fineSeekAdjust: (Float, Float) -> Unit = { delta, _ -> applyInlineFineSeek(delta) }

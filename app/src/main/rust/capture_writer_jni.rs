@@ -40,7 +40,7 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_checkpoint(
     critical(env, bytes, false, |p| reverb_writer_checkpoint(&*p.cast())).unwrap_or(-1)
 }
 
-unsafe fn write_chunk_bytes<const N: usize>(env: Env, dest: Object, bytes: &[u8; N]) -> bool {
+pub(crate) unsafe fn write_chunk_bytes<const N: usize>(env: Env, dest: Object, bytes: &[u8; N]) -> bool {
     let table = &**env;
     if dest.is_null() || (table.get_array_length)(env, dest) != N as i32 {
         return false;

@@ -1,6 +1,8 @@
 //! Released RVIX v2 input. The platform owns the open descriptor, exact
 //! stream reads, CRC32 throughput and closing error. Validation does not
-//! authorize PCM membership before the Android reconciliation step.
+//! authorize PCM membership before reconciliation with opened RVCH records.
+#[path = "timeline.rs"]
+mod timeline;
 use crate::capture_writer::{index_span, reverb_writer_order, INDEX_CRC, INDEX_HEADER, INDEX_ROW};
 use crate::jni::{ByteStream, Env, Object, Value};
 use core::ptr;

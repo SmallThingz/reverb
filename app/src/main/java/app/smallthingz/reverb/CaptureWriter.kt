@@ -33,6 +33,31 @@ internal object CaptureWriter {
     external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
     external fun readIndex(input: ChunkIndexInput, length: Int, supersedeGeneration: Long): ByteArray?
+    const val TERMINAL = 4 // boundary flags only
+    enum class Boundary { CONFIGURE, CHECKPOINT, CLOSE, MAINTAIN, CLEAR, CLEAR_ONE }
+    enum class Effect {
+        CHANGED, ACTIVE, FINALIZE, APPLY, GRANT, INTERIOR, EXCEEDED, CLEAR_PENDING,
+        MARK_PENDING, TRIM_LOOP, TRIM_SINGLE, ACTIVE_HEADER, RETRY_RECORDS, RETRY_MARKERS, INDEX,
+        PRESERVATION, LOADED, CLOSE_ACCESS, CLOSED,
+        ELIGIBLE, NEEDS_MORE, LOOP_STEP, SINGLE_STEP, EMPTY, REMOVE_FIRST, FINISH_CLEAR,
+    }
+    enum class Partial { OBSERVE, COMMIT, PRESERVE, RESTORE, LENGTH, POSITION }
+    external fun limit(mode: Int, requested: Long, frame: Int): Long
+    external fun boundary(operation: Int, mode: Int, requested: Long, rate: Int, channels: Int, sampleBytes: Int,
+        defer: Boolean, effects: java.util.function.LongBinaryOperator): Int
+    external fun partial(start: Long, requested: Int, frame: Int, effects: java.util.function.LongBinaryOperator): Int
+    external fun advanceSlot(bytes: ByteArray, previous: Long, state: Int, checksum: Int, payload: Long, frames: Long): Int
+
+    enum class Retirement {
+        PINNED, DEFER, RECOVER, PENDING_MARKER, FORCE_MARKER, CLEAR_BARRIER,
+        EXISTING_CLAIM, FORCE_CHUNKS, SOURCE_STATE, REGULAR, PROOF, PRESERVE_SOURCE,
+        ACQUIRE, INVALIDATE, CLAIM_STATE, CLAIM_PROOF, UNLINK, PRESERVE_CLAIM,
+        FORGET_CLAIM, REMOVE_MARKER, RELEASE, REMEMBER, UNAVAILABLE, NOT_REGULAR,
+    }
+    external fun matchesRetirement(fields: LongArray, id: Long, created: Long, rate: Int, channels: Int,
+        format: Int, payload: Long, frames: Long, checksum: Int, generation: Long): Boolean
+    external fun retire(replayOnly: Boolean, effects: java.util.function.IntUnaryOperator): Boolean
+    external fun reconcile(projection: ByteArray?, chunks: ChunkRecovery): Boolean
     const val DUPLICATE_ID = -2
     /** With next = -1, order the full ring or report a repeated row ID. */
     external fun orderRecovered(ids: IntArray, next: Long): Int
@@ -53,4 +78,13 @@ internal object CaptureWriter {
         count: Int, mode: Int, retention: Long, used: Long, seconds: Double,
         rate: Int, frame: Int, payload: Long,
     ): Int
+}
+
+/** Invocation-local projection of the store under its existing monitor. */
+internal interface ChunkRecovery {
+    fun evidence(buffer: ByteArray, start: Int, length: Int)
+    fun partition(indexed: Boolean): IntArray
+    fun preserve(ids: IntArray, count: Int, gaps: Int)
+    fun retired(buffer: ByteArray): Int
+    fun publish(ids: IntArray, generation: Long, next: Int)
 }

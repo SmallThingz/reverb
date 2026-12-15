@@ -1884,6 +1884,7 @@ internal object CatalogWire {
     external fun digest(expected: String, bytes: ByteArray): Int
     external fun pinned(raw: String): Int
     external fun migration(old: Int, new: Int): Int
+    external fun sql(kind: Int): String
     external fun core(named: Boolean, started: Long, duration: Long, bytes: Long,
         created: Long, seen: Long, missing: Long): Boolean
     external fun storage(code: Int, legacy: String?): Int

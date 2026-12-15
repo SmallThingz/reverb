@@ -108,6 +108,33 @@ class NativeLibraryTrimSaveOwnershipTest {
         assertEquals(f.b.id, f.libraryState.list.expandedOwner?.recordingId)
     }
 
+    @Test fun thrownBusyAdmissionReleasesTheGateAndCanRetry() = Fixture().use { f ->
+        f.enterTrim()
+        val rejection = IllegalStateException("busy callback")
+        f.onBusy = { throw rejection }
+        assertSame(rejection, assertThrows(IllegalStateException::class.java) { f.playerState.actions.saveTrim() })
+        f.pump()
+        assertFalse(f.saveStarted.isCompleted)
+        assertTrue(f.libraryState.list.localOperationBusyIds.isEmpty())
+        f.onBusy = {}
+        f.startSave()
+        f.completeSave()
+        assertEquals(listOf(f.trimmed), f.inlineResults)
+    }
+
+    @Test fun synchronousDisposalDuringBusyAdmissionCannotRetainTheRow() = Fixture().use { f ->
+        f.enterTrim()
+        f.onBusy = { f.player.close() }
+        val priorFeedback = AppFeedbackCenter.events.value.mapTo(mutableSetOf()) { it.id }
+        f.startSave()
+        f.completeSave(IOException("detached while locking"))
+        assertTrue(f.inlineResults.isEmpty())
+        assertTrue(f.libraryState.list.localOperationBusyIds.isEmpty())
+        val event = AppFeedbackCenter.events.value.filterNot { it.id in priorFeedback }.single()
+        assertEquals(FeedbackTone.ERROR, event.tone)
+        AppFeedbackCenter.acknowledge(event.id)
+    }
+
     private class Fixture : LifecycleOwner, AutoCloseable {
         override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
         val app = RuntimeEnvironment.getApplication()
@@ -134,6 +161,7 @@ class NativeLibraryTrimSaveOwnershipTest {
         private val writerResult = CompletableDeferred<Result<RecordingEntity>>()
         val inlineResults = mutableListOf<RecordingEntity>()
         var onInlineSaved: () -> Unit = {}
+        var onBusy: () -> Unit = {}
         lateinit var libraryState: NativeLibraryPresentation
         lateinit var playerState: NativeInlinePlayerPresentation
         val library = NativeLibraryController(app, host, this, libraryScope,
@@ -153,7 +181,7 @@ class NativeLibraryTrimSaveOwnershipTest {
                 onWaveformCached = {},
                 onCollapse = library::collapse,
                 onPlaybackFailed = { throw AssertionError("Trim preview failed to prepare", it) },
-                onBusyChange = { library.localBusy(a.id, it, busyLease) },
+                onBusyChange = { library.localBusy(a.id, it, busyLease); if (it) onBusy() },
             )
             val input = NativeInlinePlayerInput(a, true, true, owner, library::isCurrentPlaybackOwner,
                 callbacks, waveformReadAllowed = false)

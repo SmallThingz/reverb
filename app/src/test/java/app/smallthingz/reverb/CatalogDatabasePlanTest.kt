@@ -18,6 +18,36 @@ class CatalogDatabasePlanTest {
         }
     }
 
+    @Test fun nativeSqlRetainsColumnAliasesIndexesAndWaveformAuthority() {
+        val full = recordingCatalogProjection()
+        val metadata = recordingCatalogProjection(includeWaveforms = false)
+        assertEquals(16, full.size)
+        assertEquals(full.toList(), recordingCatalogProjection().toList())
+        assertEquals(listOf(11, 12), full.indices.filter { full[it] != metadata[it] })
+        assertEquals("NULL AS waveformData", metadata[11])
+        assertEquals("NULL AS waveformRevision", metadata[12])
+        full[0] = "not a column"
+        assertTrue(recordingCatalogProjection()[0].endsWith(" AS id"))
+
+        val order = recordingCatalogOrderBy()
+        assertEquals(listOf(
+            "CREATE INDEX IF NOT EXISTS recordings_catalog_order_idx ON recordings ($order)",
+            "CREATE INDEX IF NOT EXISTS recordings_directory_catalog_order_idx ON recordings (directoryId, $order)",
+            "DROP INDEX IF EXISTS recordings_started_created_idx",
+            "DROP INDEX IF EXISTS recordings_directory_started_created_idx",
+        ), recordingCatalogIndexSql())
+        assertTrue(recordingCatalogSchemaSql().contains("storageType TEXT NOT NULL DEFAULT '',"))
+        assertEquals(
+            "id = ? AND storageTypeCode = ? AND fileIdentity = ? AND sizeBytes = ? AND durationMillis = ? " +
+                "AND missingSinceMillis IS NULL",
+            recordingCatalogWaveformSelection(),
+        )
+        assertEquals(
+            listOf(2, 1, 1, 2, 2),
+            RecordingDatabaseMigrationStep.entries.map { recordingDatabaseMigrationSql(it).size },
+        )
+    }
+
     @Test fun everyLegalDirectoryCountHasExactlyTheOriginalSqlAndNoValues() {
         for (count in 1..MAX_RECORDING_CATALOG_DIRECTORY_QUERY_ARGS) {
             assertEquals(RecordingDatabase.COLUMN_DIRECTORY_ID + " NOT IN (" + "?, ".repeat(count - 1) + "?)",

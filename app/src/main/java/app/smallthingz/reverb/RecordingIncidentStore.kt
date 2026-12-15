@@ -175,13 +175,7 @@ internal fun appendRecordingIncidentPreservingDeletions(
     limit: Int,
 ): List<RecordingIncident> {
     require(limit > 0)
-    val updated = (existing + incident).sortedBy { it.occurredAtMillis }.toMutableList()
-    var visibleCount = updated.count { !it.deleted }
-    while (visibleCount > limit) {
-        updated.removeAt(updated.indexOfFirst { !it.deleted })
-        visibleCount--
-    }
-    return updated
+    return checkNotNull(existing.admit(incident, History.APPEND, limit = limit))
 }
 
 internal data class RecordingIncidentReplayOwners(
@@ -192,44 +186,99 @@ internal data class RecordingIncidentReplayOwners(
     val pendingAppProcesses: List<AppProcessMarker> = emptyList(),
 )
 
-/** Missing owner proof never authorizes pruning; the caller supplies only a complete snapshot. */
-internal fun retainRecordingIncidentDeletions(
-    incidents: List<RecordingIncident>,
-    owners: RecordingIncidentReplayOwners,
-    incoming: RecordingIncident,
-): List<RecordingIncident> = incidents.filter { incident ->
-    if (!incident.deleted) true
-    else if (recordingIncidentReferenceMatches(incident, incoming) ||
-        owners.exactIncidents.any { recordingIncidentReferenceMatches(incident, it) }) true
-    else when (incident.kind) {
-        RecordingIncidentKind.UNEXPECTED_SHUTDOWN -> owners.captureSessions.any { session ->
-            if (recordingIncidentHasSessionIdentity(incident)) {
-                recordingIncidentsShareCaptureSession(incident, session)
-            } else {
-                // Legacy cards can be matched only by occurrence time. Any still-owned session
-                // armed before that time could supply delayed evidence with that exact timestamp.
-                incident.occurredAtMillis >= session.captureArmedAtMillis
-            }
+/** One bounded request per history operation. Keep actual rows, descriptions,
+ * ongoing handles and replay capabilities here, never in the Rust reducer. */
+private object History {
+    const val APPEND = 0
+    const val UPSERT = 1
+    const val EXISTING_ONLY = 2
+    const val MERGE = 3
+    const val RETAIN = 4
+    const val MUTATE = 5
+    const val RESUME = 6
+    const val OPEN = 7
+    const val DUPLICATE = 8
+    const val OBSERVATION = 9
+    const val ALL_RECOVERIES = 10
+    const val COMBINE = 1 shl 16
+    const val NEW_BASE = 2 shl 16
+    const val KEEP_TIME = 4 shl 16
+    const val KEEP_RESUME = 8 shl 16
+    const val KEEP_ACK = 16 shl 16
+    const val NEW_TEXT = 32 shl 16
+}
+
+private fun List<RecordingIncident>.select(
+    action: Int, arg: Long = 0, target: RecordingIncident? = null,
+    exact: List<RecordingIncident> = emptyList(), sessions: List<RecordingIncident> = emptyList(),
+    owners: RecordingIncidentReplayOwners? = null, observed: Boolean = false,
+): IntArray {
+    val count = size + exact.size + sessions.size + (if (target == null) 0 else 1) +
+        (owners?.let { it.pendingAppProcesses.size + 1 } ?: 0)
+    val data = LongArray(Math.multiplyExact(count, 9))
+    var i = 0
+    fun row(value: RecordingIncident, role: Int = 0, exitObserved: Boolean = false) {
+        data[i++] = value.kind.storageCode.toLong() + role
+        data[i++] = value.pid.toLong()
+        data[i++] = value.processStartedAtMillis
+        data[i++] = value.captureArmedAtMillis
+        data[i++] = value.occurredAtMillis
+        data[i++] = value.observationId
+        data[i++] = value.acknowledgedAtMillis
+        data[i++] = value.resumedAtMillis
+        if (action > History.RETAIN && action != History.DUPLICATE) {
+            i++
+            return
         }
-        RecordingIncidentKind.CAPTURE_INPUT_OBSERVATION -> false // Only the exact incoming/pending facts above can replay.
-        RecordingIncidentKind.UNEXPECTED_ERROR -> owners.pendingAppProcesses.any { marker ->
-            (incident.pid <= 0 || incident.pid == marker.pid) &&
-                (incident.processStartedAtMillis <= 0L ||
-                    incident.processStartedAtMillis == marker.processStartedAtMillis)
-        } || owners.appProcessPid > 0 &&
-            (incident.pid <= 0 || incident.pid == owners.appProcessPid) && when {
-                incident.pid <= 0 -> incident.occurredAtMillis >= owners.appProcessStartedAtMillis
-                incident.exitReason != ApplicationExitInfo.REASON_UNKNOWN ->
-                    incident.processStartedAtMillis <= 0L || owners.appProcessStartedAtMillis <= 0L ||
-                        incident.processStartedAtMillis == owners.appProcessStartedAtMillis
-                incident.description?.startsWith("Uncaught exception on ") == true ->
-                    // The uncaught-handler timestamp uses the live clock, whereas the process
-                    // marker was sampled at startup. Keep the same tolerance as exit deduplication.
-                    incident.occurredAtMillis >= (owners.appProcessStartedAtMillis - 10_000L).coerceAtLeast(0L)
-                else -> false
-            }
+        data[i++] = (if (value.exitReason != ApplicationExitInfo.REASON_UNKNOWN) 1L else 0L) or
+            (if (exitObserved || recordingIncidentHasObservedExitEvidence(value)) 2L else 0L) or
+            (if (value.description?.startsWith("Uncaught exception on ") == true) 4L else 0L) or
+            (if (value.description != null) 8L else 0L)
+    }
+    fun process(role: Long, pid: Int, started: Long) {
+        data[i] = role
+        data[i + 1] = pid.toLong()
+        data[i + 2] = started
+        i += 9
+    }
+    for (current in this) row(current)
+    if (target != null) row(target, exitObserved = observed)
+    for (current in exact) row(current)
+    for (current in sessions) row(current, 8)
+    if (owners != null) {
+        for (marker in owners.pendingAppProcesses) process(16, marker.pid, marker.processStartedAtMillis)
+        process(17, owners.appProcessPid, owners.appProcessStartedAtMillis)
+    }
+    check(i == data.size)
+    return RecordingMarkerWire.history(data, size, action, arg)
+        ?: throw IOException("Invalid recording incident ownership plan")
+}
+
+private fun List<RecordingIncident>.admit(
+    incoming: RecordingIncident, mode: Int, observed: Boolean = false, limit: Int = MAX_VISIBLE_RECORDING_INCIDENTS,
+): List<RecordingIncident>? {
+    val order = select(mode, limit.toLong(), incoming, observed = observed)
+    if (mode == History.EXISTING_ONLY && order.isEmpty()) return null
+    return order.map { code ->
+        val index = code and 0xffff
+        if (index == size) return@map incoming
+        val old = this[index]
+        if (code and History.COMBINE == 0) return@map old
+        val base = if (code and History.NEW_BASE != 0) incoming else old
+        base.copy(
+            occurredAtMillis = if (code and History.KEEP_TIME != 0) old.occurredAtMillis else incoming.occurredAtMillis,
+            resumedAtMillis = if (code and History.KEEP_RESUME != 0) old.resumedAtMillis else incoming.resumedAtMillis,
+            acknowledgedAtMillis = if (code and History.KEEP_ACK != 0) old.acknowledgedAtMillis else incoming.acknowledgedAtMillis,
+            description = if (code and History.NEW_TEXT != 0) incoming.description else old.description,
+        )
     }
 }
+
+/** Missing owner proof never authorizes pruning; the caller supplies only a complete snapshot. */
+internal fun retainRecordingIncidentDeletions(
+    incidents: List<RecordingIncident>, owners: RecordingIncidentReplayOwners, incoming: RecordingIncident,
+): List<RecordingIncident> = incidents.select(History.RETAIN, target = incoming, exact = owners.exactIncidents,
+    sessions = owners.captureSessions, owners = owners).map { incidents[it] }
 
 internal fun compactRecordingIncidentDeletions(
     incidents: List<RecordingIncident>,
@@ -256,22 +305,32 @@ internal fun validateRecordingIncidentHistorySize(incidents: List<RecordingIncid
 /** Owns an exact history payload across an uncertain AtomicFile publication, never a toggle. */
 internal class IncidentHistoryPublication {
     private data class Pending(val file: File, val incidents: List<RecordingIncident>)
-    private val pending = mutableMapOf<File, Pending>()
-    private val refreshPending = mutableSetOf<File>()
+    private class Episode(var state: Int = 0, var target: Pending? = null)
+    private val episodes = mutableMapOf<File, Episode>()
 
     fun confirmPending(
         file: File,
         publish: (File, List<RecordingIncident>, () -> Unit) -> Unit,
     ) {
         val owner = file.absoluteFile
-        val target = pending[owner] ?: return
+        val episode = episodes[owner] ?: return
+        val target = episode.target ?: return
         // Retain the same target and wake-up obligation through repeated failures. The history
         // reader already owns bounded backoff; another signal here would reset that backoff.
         publish(target.file, target.incidents) {}
-        pending.remove(owner)
+        episode.state = RecordingMarkerWire.barrier(RecordingMarkerWire.PUBLISHED, episode.state)
+        episode.target = null
+        if (episode.state == 0) episodes.remove(owner)
     }
 
-    fun completeHistoryRead(file: File): Boolean = refreshPending.remove(file.absoluteFile)
+    fun completeHistoryRead(file: File): Boolean {
+        val owner = file.absoluteFile
+        val episode = episodes[owner] ?: return false
+        val effect = RecordingMarkerWire.barrier(RecordingMarkerWire.READ, episode.state)
+        episode.state = effect and RecordingMarkerWire.WAKE.inv()
+        if (episode.state == 0) episodes.remove(owner)
+        return effect and RecordingMarkerWire.WAKE != 0
+    }
 
     fun write(
         file: File,
@@ -288,10 +347,12 @@ internal class IncidentHistoryPublication {
         } catch (error: Throwable) {
             // A pre-publication failure must not acquire authority to replay over rollback
             // artifacts. Wake the strict reader, but retain a target only past publication.
-            if (publicationStarted) pending[owner] = Pending(file, target)
-            if (refreshPending.add(owner)) {
-                onHistoryChanged()
-            }
+            val episode = episodes.getOrPut(owner) { Episode() }
+            val effect = RecordingMarkerWire.barrier(RecordingMarkerWire.WRITE_FAILED, episode.state,
+                if (publicationStarted) 1 else 0)
+            episode.state = effect and RecordingMarkerWire.WAKE.inv()
+            if (effect and RecordingMarkerWire.REPLAY_TARGET != 0) episode.target = Pending(file, target)
+            if (effect and RecordingMarkerWire.WAKE != 0) onHistoryChanged()
             throw error
         }
     }
@@ -338,17 +399,7 @@ internal fun recordingIncidentMutationIndex(
     existing: List<RecordingIncident>,
     target: RecordingIncident,
 ): Int? {
-    var unique = -1
-    var exact = -1
-    for ((index, candidate) in existing.withIndex()) {
-        val match = incidentIdentityMatch(candidate, target)
-        if (match and RecordingMarkerWire.REFERENCE == 0) continue
-        unique = if (unique == -1) index else -2
-        if (match and RecordingMarkerWire.EXACT != 0) {
-            exact = if (exact == -1) index else -2
-        }
-    }
-    return (if (unique >= 0) unique else exact).takeIf { it >= 0 }
+    return existing.select(History.MUTATE, target = target).singleOrNull()
 }
 
 internal fun toggleRecordingIncidentAcknowledgementInHistory(
@@ -368,12 +419,10 @@ internal fun markRecordingIncidentsDeleted(
     existing: List<RecordingIncident>,
     targets: List<RecordingIncident>,
 ): List<RecordingIncident>? {
-    val indices = targets.mapNotNullTo(mutableSetOf()) { target ->
-        recordingIncidentMutationIndex(existing, target)
-    }
+    val indices = existing.select(History.MUTATE, exact = targets)
     if (indices.isEmpty()) return null
-    return existing.mapIndexed { index, incident ->
-        if (index in indices) incident.copy(acknowledgedAtMillis = Long.MIN_VALUE) else incident
+    return existing.toMutableList().apply {
+        for (i in indices) this[i] = this[i].copy(acknowledgedAtMillis = Long.MIN_VALUE)
     }
 }
 
@@ -393,29 +442,7 @@ internal fun mergeRecordingIncidentEvidence(
     existing: RecordingIncident,
     incoming: RecordingIncident,
     incomingExitObserved: Boolean = false,
-): RecordingIncident {
-    val incomingHasKnownReason = incoming.exitReason != ApplicationExitInfo.REASON_UNKNOWN
-    val existingHasKnownReason = existing.exitReason != ApplicationExitInfo.REASON_UNKNOWN
-    val incomingHasExitEvidence = incomingExitObserved || recordingIncidentHasObservedExitEvidence(incoming)
-    val existingHasExitEvidence = recordingIncidentHasObservedExitEvidence(existing)
-    val useIncoming = incomingHasKnownReason && !existingHasKnownReason ||
-        incomingHasExitEvidence && !existingHasExitEvidence
-    val base = if (useIncoming) incoming else existing
-    val baseHasExitEvidence = if (useIncoming) incomingHasExitEvidence else existingHasExitEvidence
-    return base.copy(
-        // Android process death can occur after capture already stopped. Preserve the earliest
-        // observed interruption boundary while enriching it with later process-exit evidence.
-        occurredAtMillis = minOf(existing.occurredAtMillis, incoming.occurredAtMillis),
-        resumedAtMillis = existing.resumedAtMillis.takeIf { it > 0L }
-            ?: incoming.resumedAtMillis,
-        acknowledgedAtMillis = existing.acknowledgedAtMillis.takeIf { it > 0L || existing.deleted }
-            ?: incoming.acknowledgedAtMillis,
-        // An observed null description is resolved evidence too. Never revive a provisional
-        // "evidence pending" description on this merge or after a history codec round-trip.
-        description = if (baseHasExitEvidence) base.description
-            else base.description ?: existing.description ?: incoming.description,
-    )
-}
+): RecordingIncident = checkNotNull(listOf(existing).admit(incoming, History.MERGE, incomingExitObserved)).single()
 
 internal data class AppProcessMarker(
     val pid: Int,
@@ -441,9 +468,6 @@ internal data class AppProcessRecoveryState(
 // Optional crash diagnostics favor recent exits, which Android may still expose. Four passes
 // of eight owners cover the whole retained queue. Armed capture has separate fail-closed storage.
 internal const val MAX_PENDING_APP_PROCESSES = 32
-private val appExitAge = compareBy<PendingAppProcessExit>(
-    { it.endedByMillis }, { it.marker.processStartedAtMillis }, { it.marker.pid },
-)
 
 internal class AppProcessInspectionCursor {
     var nextIndex = 0
@@ -470,7 +494,8 @@ internal class AppProcessStatePublication {
         republish: (AppProcessRecoveryState) -> Unit,
     ): AppProcessRecoveryState? {
         val attempt = uncertain[file] ?: return observed
-        if (observed != attempt.prior && observed != attempt.target) {
+        val proof = if (observed == attempt.prior) 1 else if (observed == attempt.target) 2 else 0
+        if (RecordingMarkerWire.barrier(RecordingMarkerWire.PROCESS_READ, proof = proof) == 0) {
             throw IOException("App process state changed during publication recovery: ${file.path}")
         }
         // Strict decoding preceded this check. Re-publish the exact target with the normal
@@ -505,12 +530,17 @@ internal fun recoverAppProcessExits(
     if (pending.size > MAX_PENDING_APP_PROCESSES) throw IOException("Unbounded pending app process state")
     if (previous != null && previous.current != current) {
         val owner = PendingAppProcessExit(previous.current, current.processStartedAtMillis)
-        if (owner !in pending) {
-            pending = if (pending.size < MAX_PENDING_APP_PROCESSES) pending + owner else {
-                // Legacy inspection rotated the stored order. Use exit boundaries to evict the oldest.
-                val oldest = pending.minWith(appExitAge)
-                if (appExitAge.compare(owner, oldest) > 0) pending - oldest + owner else pending
-            }
+        val data = LongArray(pending.size * 3)
+        for ((i, item) in pending.withIndex()) {
+            data[i * 3] = item.marker.pid.toLong()
+            data[i * 3 + 1] = item.marker.processStartedAtMillis
+            data[i * 3 + 2] = item.endedByMillis
+        }
+        val plan = RecordingMarkerWire.offer(0, data, owner.marker.pid, owner.marker.processStartedAtMillis, owner.endedByMillis)
+        if (plan < 0) throw IOException("Invalid app process queue")
+        if (plan > 0) pending = pending.toMutableList().apply {
+            if (plan > 1) removeAt(plan - 2)
+            add(owner)
         }
     }
     val state = if (previous != null && previous.current == current && !previous.needsCompaction) previous else {
@@ -547,21 +577,8 @@ internal fun unexpectedProcessExitAlreadyRecorded(
     toleranceMillis: Long = 10_000L,
     processStartedAtMillis: Long = -1L,
 ): Boolean {
-    val tolerance = toleranceMillis.coerceAtLeast(0L)
-    val lowerBound = (exitTimestampMillis - tolerance).coerceAtLeast(0L)
-    val upperBound = if (Long.MAX_VALUE - exitTimestampMillis < tolerance) {
-        Long.MAX_VALUE
-    } else {
-        exitTimestampMillis + tolerance
-    }
-    return incidents.any { incident ->
-        incident.kind == RecordingIncidentKind.UNEXPECTED_ERROR &&
-            incident.pid == pid &&
-            (processStartedAtMillis <= 0L || incident.processStartedAtMillis <= 0L ||
-                incident.processStartedAtMillis == processStartedAtMillis) &&
-            incident.description?.startsWith("Uncaught exception on ") == true &&
-            incident.occurredAtMillis in lowerBound..upperBound
-    }
+    return incidents.select(History.DUPLICATE, toleranceMillis,
+        RecordingIncident(exitTimestampMillis, pid = pid, processStartedAtMillis = processStartedAtMillis)).isNotEmpty()
 }
 
 internal fun confirmAlreadyRecordedAppExit(
@@ -619,17 +636,19 @@ internal fun appendPendingRecordingSession(
     marker: ActiveRecordingSessionMarker,
     endedByMillis: Long,
 ): List<PendingRecordingSession> {
-    if (existing.any { session ->
-            session.marker.pid == marker.pid &&
-                session.marker.processStartElapsedRealtimeMillis == marker.processStartElapsedRealtimeMillis &&
-                session.marker.armedAtMillis == marker.armedAtMillis
-        }
-    ) return existing // Never replace an earlier bound, including an unknown legacy bound.
-    if (!pendingIncidentQueueCanAppend(existing.size)) {
-        throw IOException("Pending recording incident queue is full; refusing to discard interruption evidence")
+    val data = LongArray(Math.multiplyExact(existing.size, 3))
+    for ((i, session) in existing.withIndex()) {
+        data[i * 3] = session.marker.pid.toLong()
+        data[i * 3 + 1] = session.marker.processStartElapsedRealtimeMillis
+        data[i * 3 + 2] = session.marker.armedAtMillis
     }
-    if (endedByMillis <= 0L) throw IOException("Missing pending capture process-exit boundary")
-    return existing + PendingRecordingSession(marker = marker, endedByMillis = endedByMillis)
+    return when (RecordingMarkerWire.offer(1, data, marker.pid, marker.processStartElapsedRealtimeMillis,
+        marker.armedAtMillis, endedByMillis)) {
+        0 -> existing
+        1 -> existing + PendingRecordingSession(marker = marker, endedByMillis = endedByMillis)
+        -2 -> throw IOException("Missing pending capture process-exit boundary")
+        else -> throw IOException("Pending recording incident queue is full; refusing to discard interruption evidence")
+    }
 }
 
 internal fun pendingCaptureExitTimestampMatches(
@@ -670,13 +689,19 @@ internal class PendingProcessIncidentRetries {
     private val pending = mutableListOf<PendingProcessIncidentRetry>()
 
     fun enqueue(retry: PendingProcessIncidentRetry) {
-        if (pending.none {
-                it.root == retry.root && it.expectedPid == retry.expectedPid &&
-                    it.expectedProcessStartElapsedRealtimeMillis == retry.expectedProcessStartElapsedRealtimeMillis &&
-                    it.stopToken?.marker == retry.stopToken?.marker &&
-                    it.publicationEpoch === retry.publicationEpoch
+        if (pending.isNotEmpty()) {
+            val data = LongArray(Math.multiplyExact(pending.size, 3))
+            for ((i, owner) in pending.withIndex()) {
+                data[i * 3] = owner.expectedPid.toLong()
+                data[i * 3 + 1] = owner.expectedProcessStartElapsedRealtimeMillis
+                if (owner.root == retry.root && owner.publicationEpoch === retry.publicationEpoch &&
+                    owner.stopToken?.marker == retry.stopToken?.marker) data[i * 3 + 2] = 1L
             }
-        ) pending += retry
+            val plan = RecordingMarkerWire.offer(2, data, retry.expectedPid, retry.expectedProcessStartElapsedRealtimeMillis, 1)
+            check(plan >= 0)
+            if (plan == 0) return
+        }
+        pending += retry
     }
 
     fun retryOwned(root: File, retry: (PendingProcessIncidentRetry) -> Unit) {
@@ -788,30 +813,27 @@ internal fun <Marker : Any> completeKnownCaptureStop(
     // Evidence retries may change the marker. Check deferred ownership after those callbacks,
     // before even the absent-marker deletion fallback can obtain mutation authority.
     if (!ownsMarker(existing)) return KnownCaptureStopResult.FAILED_UNCERTAIN
-    if (existing == null) {
-        // Confirm durable absence, including an earlier unlink whose directory sync failed.
-        return if (runCatching(remove).isSuccess) KnownCaptureStopResult.DURABLE
-        else KnownCaptureStopResult.FAILED_UNCERTAIN
+    val proof = when {
+        existing == null -> 0
+        !isArmed(existing) -> 1
+        belongsToCurrentProcess(existing) -> 3
+        else -> 2
     }
-    if (!isArmed(existing)) {
-        // A failed publication barrier can leave a readable disarmed marker. Reading it alone
-        // does not turn the earlier uncertain Stop into a durability acknowledgement.
-        return if (runCatching { confirmDisarmed(existing) }.isSuccess) KnownCaptureStopResult.DURABLE
-        else KnownCaptureStopResult.FAILED_UNCERTAIN
+    var steps = RecordingMarkerWire.barrier(RecordingMarkerWire.KNOWN_STOP, proof = proof)
+    while (steps != 0) {
+        when (steps and 15) {
+            1 -> if (runCatching(remove).isSuccess) return KnownCaptureStopResult.DURABLE
+            2 -> if (runCatching { confirmDisarmed(checkNotNull(existing)) }.isSuccess) return KnownCaptureStopResult.DURABLE
+            3 -> if (runCatching { disarm(checkNotNull(existing)) }.isSuccess) return KnownCaptureStopResult.DURABLE
+            4 -> {
+                val original = checkNotNull(existing)
+                if (runCatching { restore(original) }.isSuccess) return KnownCaptureStopResult.FAILED_REARMED
+                retainUncertainEvidence(original)
+            }
+        }
+        steps = steps ushr 4
     }
-    // Recovery must retire the old owner before this Stop can grant any disarm/delete authority.
-    if (!belongsToCurrentProcess(existing)) return KnownCaptureStopResult.FAILED_UNCERTAIN
-    if (runCatching { disarm(existing) }.isSuccess) return KnownCaptureStopResult.DURABLE
-    if (runCatching(remove).isSuccess) return KnownCaptureStopResult.DURABLE
-    return if (runCatching { restore(existing) }.isSuccess) {
-        KnownCaptureStopResult.FAILED_REARMED
-    } else {
-        // finishWrite may have exposed a disarmed marker before its directory barrier failed.
-        // Keep the original armed identity before the caller's interrupted-session lookup can
-        // see that changed marker (or an unlink whose barrier failed).
-        retainUncertainEvidence(existing)
-        KnownCaptureStopResult.FAILED_UNCERTAIN
-    }
+    return KnownCaptureStopResult.FAILED_UNCERTAIN
 }
 
 internal fun captureSessionStartDisposition(
@@ -832,11 +854,9 @@ internal fun processLocalIncidentMarkerMatches(
     expectedPid: Int,
     expectedProcessStartElapsedRealtimeMillis: Long,
     stopOccurredAtElapsedRealtimeMillis: Long,
-): Boolean = armed &&
-    markerPid == expectedPid &&
-    markerProcessStartElapsedRealtimeMillis == expectedProcessStartElapsedRealtimeMillis &&
-    markerArmedElapsedRealtimeMillis >= markerProcessStartElapsedRealtimeMillis &&
-    markerArmedElapsedRealtimeMillis <= stopOccurredAtElapsedRealtimeMillis
+): Boolean = RecordingMarkerWire.outage(if (armed) 8 or 16 or 32 else 8 or 32, markerPid,
+    markerProcessStartElapsedRealtimeMillis, markerArmedElapsedRealtimeMillis,
+    expectedPid, expectedProcessStartElapsedRealtimeMillis, stopOccurredAtElapsedRealtimeMillis) != 0
 
 
 internal fun unexpectedErrorIncidentDescription(
@@ -913,17 +933,11 @@ internal fun completeRecordingIncidentDowntimes(
     resumedAtMillis: Long,
     targetIndices: Set<Int>? = null,
 ): List<RecordingIncident> {
-    var updated: MutableList<RecordingIncident>? = null
-    incidents.forEachIndexed { index, incident ->
-        if (
-            incident.recoveryPending && (targetIndices == null || index in targetIndices) &&
-            resumedAtMillis >= incident.occurredAtMillis
-        ) {
-            val result = updated ?: incidents.toMutableList().also { updated = it }
-            result[index] = incident.copy(resumedAtMillis = resumedAtMillis)
-        }
+    val selected = incidents.select(History.ALL_RECOVERIES, resumedAtMillis)
+    if (selected.none { targetIndices == null || it in targetIndices }) return incidents
+    return incidents.toMutableList().apply {
+        for (i in selected) if (targetIndices == null || i in targetIndices) this[i] = this[i].copy(resumedAtMillis = resumedAtMillis)
     }
-    return updated ?: incidents
 }
 
 /** Never retain a Throwable across startup sleeps. A skipped lane does no I/O. */
@@ -1026,16 +1040,13 @@ internal object RecordingIncidentStore {
     private fun finishCaptureInputObservation(context: Context, incident: RecordingIncident, end: Long) {
         val file = historyFile(context)
         val existing = readHistory(file)
-        val index = existing.indexOfFirst { !it.deleted && recordingIncidentReferenceMatches(it, incident) }
-        if (index < 0) return
+        val index = existing.select(History.OBSERVATION, end, incident).singleOrNull() ?: return
         val row = existing[index]
-        if (row.resumedAtMillis == end) {
-            writeHistory(file, existing) // Re-prove a potentially failed publication barrier.
-            signalHistoryChanged()
-        } else if (row.resumedAtMillis == 0L) {
-            writeHistory(file, existing.toMutableList().apply { this[index] = row.copy(resumedAtMillis = end) })
-            signalHistoryChanged()
-        }
+        // Re-prove the publication barrier even when the target is already visible.
+        writeHistory(file, if (row.resumedAtMillis == end) existing else existing.toMutableList().apply {
+            this[index] = row.copy(resumedAtMillis = end)
+        })
+        signalHistoryChanged()
     }
 
     private fun reportCaptureObservationWriteFailure(context: Context, error: Exception) {
@@ -1265,10 +1276,9 @@ internal object RecordingIncidentStore {
         val pending = readPendingSessions(pendingSessionFile(context))
             .filter { it.resumedAtMillis <= 0L }.mapTo(mutableSetOf()) { it.marker }
         val current = continuing?.let { incidentWithoutExitEvidence(it, it.armedAtMillis) }
-        val history = readHistory(historyFile(context)).filter {
-            it.recoveryPending && (current == null || !recordingIncidentsShareCaptureSession(it, current))
-        }
-        return CaptureResumeTargets(context, pending, history)
+        val history = readHistory(historyFile(context))
+        val targets = history.select(History.OPEN, target = current).map { history[it] }
+        return CaptureResumeTargets(context, pending, targets)
     }
 
     fun discardUnadmittedCapture(token: KnownCaptureStopToken) {
@@ -1317,110 +1327,42 @@ internal object RecordingIncidentStore {
         val file = historyFile(context)
         // readHistory first republishes any visible history whose directory barrier failed.
         val existing = readHistory(file)
-        val indices = resume.targets.historyTargets.mapNotNullTo(mutableSetOf()) {
-            recordingIncidentMutationIndex(existing, it)
-        }
-        // Exit evidence may replace a provisional row (or restore an evicted one) after arm.
-        for (marker in resume.targets.pendingMarkers) {
-            val session = incidentWithoutExitEvidence(marker, marker.armedAtMillis)
-            for (index in existing.indices) {
-                if (recordingIncidentsShareCaptureSession(existing[index], session)) indices.add(index)
-            }
-        }
-        val updated = completeRecordingIncidentDowntimes(existing, time, indices)
-        if (updated !== existing) {
-            writeHistory(file, updated)
+        // A pending capture may now have enriched or replaced the provisional row.
+        val sessions = resume.targets.pendingMarkers.map { incidentWithoutExitEvidence(it, it.armedAtMillis) }
+        val indices = existing.select(History.RESUME, time, exact = resume.targets.historyTargets, sessions = sessions)
+        if (indices.isNotEmpty()) {
+            writeHistory(file, existing.toMutableList().apply {
+                for (i in indices) this[i] = this[i].copy(resumedAtMillis = time)
+            })
             signalHistoryChanged()
         }
         synchronized(admittedResumes) { admittedResumes.remove(root) }
     }
 
     @Synchronized
-    fun recordCaptureServiceStopped(context: Context, description: String) {
-        val appContext = context.applicationContext
-        // Earlier terminal evidence owns this arm until its publication and retirement settle.
-        if (runCatching { retryPendingCaptureInterruptions(appContext) }.isFailure) return
-        val stoppedAtMillis = System.currentTimeMillis()
-        val stoppedAtElapsedRealtimeMillis = SystemClock.elapsedRealtime()
-        val retry = PendingProcessIncidentRetry(
-            root = incidentRoot(appContext),
-            occurredAtMillis = stoppedAtMillis,
-            description = description,
-            expectedPid = Process.myPid(),
-            expectedProcessStartElapsedRealtimeMillis = Process.getStartElapsedRealtime(),
-            occurredAtElapsedRealtimeMillis = stoppedAtElapsedRealtimeMillis,
-            publicationEpoch = captureSessionPublicationEpoch,
-        )
-        val markerFile = sessionFile(appContext)
-        val marker = try {
-            readSession(markerFile)
-        } catch (_: IOException) {
-            // The marker itself remains durable evidence. Remember that this live process did
-            // cross a Service-stop boundary and retry once the marker becomes readable.
-            enqueueServiceStopIncidentRetry(retry)
-            return
-        } ?: return
-        if (!marker.matches(retry)) {
-            // A prior-process armed marker belongs to startup recovery, not this Service lifetime.
-            return
-        }
-
-        // Service-only teardown may not produce ApplicationExitInfo. Record the outage now but
-        // keep the marker armed so a subsequent process death can enrich this same session.
-        val incident = incidentWithoutExitEvidence(
-            marker = marker,
-            occurredAtMillis = stoppedAtMillis,
-            description = description,
-        )
-        if (runCatching { appendIncident(appContext, incident) }.isFailure) {
-            enqueueServiceStopIncidentRetry(retry.copy(incident = incident))
-        }
-    }
+    fun recordCaptureServiceStopped(context: Context, description: String) =
+        recordOutage(context.applicationContext, description, interrupt = false)
 
     @Synchronized
-    fun recordCaptureInterrupted(context: Context, description: String) {
-        val appContext = context.applicationContext
-        // Earlier terminal evidence owns this arm until its publication and retirement settle.
-        if (runCatching { retryPendingCaptureInterruptions(appContext) }.isFailure) return
-        val interruptedAtMillis = System.currentTimeMillis()
-        val interruptedAtElapsedRealtimeMillis = SystemClock.elapsedRealtime()
-        val retry = PendingProcessIncidentRetry(
-            root = incidentRoot(appContext),
-            occurredAtMillis = interruptedAtMillis,
-            description = description,
-            expectedPid = Process.myPid(),
-            expectedProcessStartElapsedRealtimeMillis = Process.getStartElapsedRealtime(),
-            occurredAtElapsedRealtimeMillis = interruptedAtElapsedRealtimeMillis,
-            publicationEpoch = captureSessionPublicationEpoch,
-        )
-        val file = sessionFile(appContext)
+    fun recordCaptureInterrupted(context: Context, description: String) =
+        recordOutage(context.applicationContext, description, interrupt = true)
+
+    private fun recordOutage(context: Context, description: String, interrupt: Boolean) {
+        // Earlier terminal evidence owns this arm until publication and retirement settle.
+        if (runCatching { retryPendingCaptureInterruptions(context) }.isFailure) return
+        val time = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        val retry = PendingProcessIncidentRetry(incidentRoot(context), time, description,
+            Process.myPid(), Process.getStartElapsedRealtime(), elapsed, captureSessionPublicationEpoch)
+        val file = sessionFile(context)
         val marker = try {
             readSession(file)
         } catch (_: IOException) {
-            // The marker itself remains durable evidence, but a same-process outage has no
-            // ApplicationExitInfo to make this incident visible later. Keep a process-local retry
-            // bound to this process lifetime and wake the history reader so transient I/O can
-            // recover without waiting for capture to restart or the process to die.
-            enqueueCaptureInterruptionRetry(retry)
-            return
-        } ?: return
-        if (!marker.matches(retry)) return
-
-        val incident = incidentWithoutExitEvidence(
-            marker = marker,
-            occurredAtMillis = interruptedAtMillis,
-            description = description,
-        )
-        // Persist the incident before disarming the session. If either history publication or
-        // marker retirement is transiently unavailable, retain a process-local retry. Leaving an
-        // armed marker forever after the incident is already durable can otherwise misattribute a
-        // much later process exit to capture that had already stopped.
-        if (runCatching { appendIncident(appContext, incident) }.isFailure) {
-            enqueueCaptureInterruptionRetry(retry.copy(incident = incident))
+            enqueueOutage(retry, interrupt)
             return
         }
-        if (!disarmInterruptedSession(file, marker)) {
-            enqueueCaptureInterruptionRetry(retry.copy(incident = incident))
+        if (runCatching { persistOutage(context, retry, interrupt, file, marker, replay = false) }.isFailure) {
+            enqueueOutage(retry, interrupt)
         }
     }
 
@@ -1589,16 +1531,17 @@ internal object RecordingIncidentStore {
         if (incidents.isEmpty()) return
         val appContext = context.applicationContext
         val targets = incidents.toList()
+        enqueueHistoryMutation(appContext) { deleteIncidents(appContext, targets) }
+    }
+
+    private fun enqueueHistoryMutation(context: Context, mutation: () -> Unit) {
         historyMutationScope.launch {
-            runIncidentHistoryMutation(
-                mutation = { deleteIncidents(appContext, targets) },
-                onFailure = {
-                    AppFeedbackCenter.post(
-                        actionableErrorMessage(appContext, appContext.getString(R.string.incident_update_failed), it),
-                        FeedbackTone.ERROR,
-                    )
-                },
-            )
+            runIncidentHistoryMutation(mutation) { failure ->
+                AppFeedbackCenter.post(
+                    actionableErrorMessage(context, context.getString(R.string.incident_update_failed), failure),
+                    FeedbackTone.ERROR,
+                )
+            }
         }
     }
 
@@ -1617,17 +1560,7 @@ internal object RecordingIncidentStore {
         // The card tap has already committed a durable-history mutation from the user's
         // perspective. Transfer it to process lifetime before returning to the UI; Activity or
         // Compose disposal may cancel presentation work but must not revoke this accepted toggle.
-        historyMutationScope.launch {
-            runIncidentHistoryMutation(
-                mutation = { toggleIncidentAcknowledged(appContext, incident) },
-                onFailure = {
-                    AppFeedbackCenter.post(
-                        actionableErrorMessage(appContext, appContext.getString(R.string.incident_update_failed), it),
-                        FeedbackTone.ERROR,
-                    )
-                },
-            )
-        }
+        enqueueHistoryMutation(appContext) { toggleIncidentAcknowledged(appContext, incident) }
     }
 
     @Synchronized
@@ -1647,31 +1580,17 @@ internal object RecordingIncidentStore {
         marker.pid == Process.myPid() &&
             marker.processStartElapsedRealtimeMillis == Process.getStartElapsedRealtime()
 
-    private fun ActiveRecordingSessionMarker.matches(retry: PendingProcessIncidentRetry): Boolean =
-        retry.publicationEpoch === captureSessionPublicationEpoch && processLocalIncidentMarkerMatches(
-            armed = armed,
-            markerPid = pid,
-            markerProcessStartElapsedRealtimeMillis = processStartElapsedRealtimeMillis,
-            markerArmedElapsedRealtimeMillis = armedElapsedRealtimeMillis,
-            expectedPid = retry.expectedPid,
-            expectedProcessStartElapsedRealtimeMillis = retry.expectedProcessStartElapsedRealtimeMillis,
-            stopOccurredAtElapsedRealtimeMillis = retry.occurredAtElapsedRealtimeMillis,
-        )
+    private fun enqueueOutage(retry: PendingProcessIncidentRetry, interrupt: Boolean) {
+        if (interrupt) enqueueCaptureInterruptionRetry(retry) else enqueueServiceStopIncidentRetry(retry)
+    }
 
     private fun enqueueServiceStopIncidentRetry(retry: PendingProcessIncidentRetry) {
         pendingServiceStopIncidentRetries.enqueue(retry)
-        // StateFlow retains the latest revision even with no active UI. A live UI immediately
-        // enters its existing read/backoff loop; a later UI load also sees the incremented value.
         signalHistoryChanged()
     }
 
     private fun enqueueCaptureInterruptionRetry(retry: PendingProcessIncidentRetry) {
-        // A pending interruption blocks fresh capture before marker replacement, so another retry
-        // from the same process lifetime still refers to that unresolved armed session. Keep the
-        // first outage boundary instead of growing an unbounded in-memory queue while I/O is sick.
         pendingCaptureInterruptionRetries.enqueue(retry)
-        // Reuse the history revision as a process-local retry trigger. The UI collector already
-        // performs bounded backoff, and recordCaptureStarted retries again before marker replacement.
         signalHistoryChanged()
     }
 
@@ -1683,52 +1602,52 @@ internal object RecordingIncidentStore {
         return runCatching { deleteAtomicDurablyIfPresent(file) }.isSuccess
     }
 
-    private fun retryPendingCaptureInterruptions(context: Context) {
-        pendingCaptureInterruptionRetries.retryOwned(incidentRoot(context)) { retry ->
-            val stopToken = retry.stopToken
-            if (stopToken != null) {
-                persistTokenInterruption(context, retry, stopToken)
-                return@retryOwned
-            }
-            val markerFile = sessionFile(context)
-            val marker = readSession(markerFile)
-            if (marker == null) {
-                when (atomicFileRegularBackingState(markerFile.baseFile)) {
-                    StoragePathState.MISSING -> {
-                        // If history was already built before marker retirement failed, keep that
-                        // incident. With no marker left there is no exact session identity from
-                        // which an earlier read failure can safely synthesize one.
-                        completeMissingIncidentMarkerRetry(
-                            baseFile = markerFile.baseFile,
-                            preserveIncident = { retry.incident?.let { appendIncident(context, it) } },
-                            retireRetry = {}, // The queue retires only after this barrier succeeds.
-                        )
-                        return@retryOwned
-                    }
-                    StoragePathState.PRESENT,
-                    StoragePathState.UNAVAILABLE,
-                    -> throw IOException(
-                        "Unable to resolve armed session for pending capture interruption",
-                    )
-                }
-            }
-            val resolvedMarker = requireNotNull(marker)
-            val markerMatches = resolvedMarker.matches(retry)
-            val incident = retry.incident ?: if (markerMatches) {
-                incidentWithoutExitEvidence(
-                    marker = resolvedMarker,
-                    occurredAtMillis = retry.occurredAtMillis,
-                    description = retry.description,
-                )
-            } else {
-                // Never retarget a retry whose session identity could not be read originally at a
-                // newer/prior marker from the same process lifetime.
-                return@retryOwned
-            }
-            appendIncident(context, incident)
-            if (markerMatches && !disarmInterruptedSession(markerFile, resolvedMarker)) {
-                throw IOException("Unable to retire session after pending capture interruption")
-            }
+    private fun retryPendingCaptureInterruptions(context: Context) =
+        retryOutages(context, pendingCaptureInterruptionRetries, interrupt = true)
+
+    private fun retryPendingServiceStopIncidents(context: Context) =
+        retryOutages(context, pendingServiceStopIncidentRetries, interrupt = false)
+
+    private fun retryOutages(context: Context, queue: PendingProcessIncidentRetries, interrupt: Boolean) {
+        queue.retryOwned(incidentRoot(context)) { retry ->
+            val token = retry.stopToken
+            if (token != null) return@retryOwned persistTokenInterruption(context, retry, token)
+            val file = sessionFile(context)
+            // A saved service-only card owns no marker effects, including reads.
+            val marker = if (!interrupt && retry.incident != null) null else readSession(file)
+            persistOutage(context, retry, interrupt, file, marker, replay = true)
+        }
+    }
+
+    private fun persistOutage(
+        context: Context, retry: PendingProcessIncidentRetry, interrupt: Boolean,
+        file: AtomicFile, marker: ActiveRecordingSessionMarker?, replay: Boolean,
+    ) {
+        var facts = if (interrupt) 1 else 0
+        if (replay) facts = facts or 2
+        if (retry.incident != null) facts = facts or 4
+        if (marker != null) facts = facts or 8
+        if (marker?.armed == true) facts = facts or 16
+        if (retry.publicationEpoch === captureSessionPublicationEpoch) facts = facts or 32
+        if (replay && marker == null && (interrupt || retry.incident == null) &&
+            atomicFileRegularBackingState(file.baseFile) == StoragePathState.MISSING) facts = facts or 64
+        val action = RecordingMarkerWire.outage(facts, marker?.pid ?: 0,
+            marker?.processStartElapsedRealtimeMillis ?: 0L, marker?.armedElapsedRealtimeMillis ?: 0L,
+            retry.expectedPid, retry.expectedProcessStartElapsedRealtimeMillis, retry.occurredAtElapsedRealtimeMillis)
+        when (action) {
+            0 -> return
+            8 -> return completeMissingIncidentMarkerRetry(file.baseFile,
+                preserveIncident = { retry.incident?.let { appendIncident(context, it) } }, retireRetry = {})
+            16 -> throw IOException(if (interrupt) "Unable to resolve armed session for pending capture interruption"
+                else "Unable to resolve armed session for pending Service-stop incident")
+        }
+        // Bind the exact incident before publication. Even a failed barrier
+        // after an initial marker-read failure must not retarget the next retry.
+        if (action and 1 != 0) retry.incident =
+            incidentWithoutExitEvidence(checkNotNull(marker), retry.occurredAtMillis, retry.description)
+        if (action and 2 != 0) appendIncident(context, checkNotNull(retry.incident))
+        if (action and 4 != 0 && !disarmInterruptedSession(file, checkNotNull(marker))) {
+            throw IOException("Unable to retire session after pending capture interruption")
         }
     }
 
@@ -1754,40 +1673,6 @@ internal object RecordingIncidentStore {
             deleteAtomicDurablyIfPresent(file)
         } else if (!disarmInterruptedSession(file, current)) {
             throw IOException("Unable to retire session after failed Stop drain")
-        }
-    }
-
-    private fun retryPendingServiceStopIncidents(context: Context) {
-        pendingServiceStopIncidentRetries.retryOwned(incidentRoot(context)) { retry ->
-            var incident = retry.incident
-            if (incident == null) {
-                val markerFile = sessionFile(context)
-                val marker = readSession(markerFile)
-                if (marker == null) {
-                    when (atomicFileRegularBackingState(markerFile.baseFile)) {
-                        StoragePathState.MISSING -> {
-                            return@retryOwned
-                        }
-                        StoragePathState.PRESENT,
-                        StoragePathState.UNAVAILABLE,
-                        -> throw IOException(
-                            "Unable to resolve armed session for pending Service-stop incident",
-                        )
-                    }
-                }
-                val resolvedMarker = requireNotNull(marker)
-                if (!resolvedMarker.matches(retry)) {
-                    // The only matching durable marker is gone or no longer armed. Never retarget
-                    // this old stop at a newer/prior capture session.
-                    return@retryOwned
-                }
-                incident = incidentWithoutExitEvidence(
-                    marker = resolvedMarker,
-                    occurredAtMillis = retry.occurredAtMillis,
-                    description = retry.description,
-                )
-            }
-            appendIncident(context, requireNotNull(incident))
         }
     }
 
@@ -1980,23 +1865,8 @@ internal object RecordingIncidentStore {
         val file = historyFile(context)
         val previous = readHistory(file)
         val existing = historyRetainingReplayableDeletions(context, previous, incident)
-        val sessionIndex = existing.indexOfFirst { candidate ->
-            candidate.kind == incident.kind &&
-                recordingIncidentsShareCaptureSession(candidate, incident)
-        }
-        val index = if (sessionIndex >= 0) sessionIndex else existing.indexOfFirst { candidate ->
-            recordingIncidentReferenceMatches(candidate, incident)
-        }
-        // An uncertain publication is resolved by readHistory before retry. A record evicted
-        // since that publication is no longer a candidate for reinsertion.
-        if (existingOnly && index < 0) return
-        val updated = if (index >= 0) {
-            existing.toMutableList().apply {
-                this[index] = mergeRecordingIncidentEvidence(this[index], incident, incomingExitObserved)
-            }.sortedBy { it.occurredAtMillis }
-        } else {
-            appendRecordingIncidentPreservingDeletions(existing, incident, MAX_VISIBLE_RECORDING_INCIDENTS)
-        }
+        val mode = if (existingOnly) History.EXISTING_ONLY else History.UPSERT
+        val updated = existing.admit(incident, mode, incomingExitObserved) ?: return
         if (updated == previous) {
             // A retried append may find bytes published before a failed directory barrier,
             // including after process replacement. Re-establish write-ahead proof before its

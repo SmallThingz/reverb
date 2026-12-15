@@ -15,6 +15,10 @@ name = "grain"
 path = "../../test/rust/grain.rs"
 
 [[test]]
+name = "incident"
+path = "../../test/rust/incident.rs"
+
+[[test]]
 name = "jni"
 path = "../../test/rust/jni.rs"
 

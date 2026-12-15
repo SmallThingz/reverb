@@ -40,7 +40,9 @@ pub(crate) struct Table {
     pub call_boolean_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> u8,
     _slots_40_to_50: [*const c_void; 11],
     pub call_int_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> i32,
-    _slots_52_to_62: [*const c_void; 11],
+    _slots_52_to_53: [*const c_void; 2],
+    pub call_long_a: unsafe extern "system" fn(Env, Object, Object, *const Value) -> i64,
+    _slots_55_to_62: [*const c_void; 8],
     pub call_void_a: unsafe extern "system" fn(Env, Object, Object, *const Value),
     _slots_64_to_93: [*const c_void; 30],
     pub get_field_id: unsafe extern "system" fn(Env, Object, *const c_char, *const c_char) -> Object,
@@ -123,6 +125,7 @@ const _: () = {
     assert!(offset_of!(Table, call_object_method_a) == 36 * pointer);
     assert!(offset_of!(Table, call_boolean_a) == 39 * pointer);
     assert!(offset_of!(Table, call_int_a) == 51 * pointer);
+    assert!(offset_of!(Table, call_long_a) == 54 * pointer);
     assert!(offset_of!(Table, call_void_a) == 63 * pointer);
     assert!(offset_of!(Table, get_field_id) == 94 * pointer);
     assert!(offset_of!(Table, get_object_field) == 95 * pointer);

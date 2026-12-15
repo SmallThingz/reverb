@@ -333,3 +333,116 @@ unsafe extern "system" fn digest(env: Env, _: Object, expected: Object, bytes: O
     }
     1
 }
+
+// Keep SQLite in the Android framework. These are the exact legacy SQL expressions;
+// a NUL separator is only an internal JNI framing byte, never passed to SQLite.
+macro_rules! catalog_text {
+    ($col:literal, $limit:literal) => {
+        concat!("CASE WHEN typeof(", $col, ") = 'text' THEN substr(",
+            $col, ", 1, ", $limit, ") ELSE NULL END AS ", $col)
+    };
+}
+macro_rules! catalog_integer {
+    ($col:literal, $invalid:literal) => {
+        concat!("CASE WHEN typeof(", $col, ") = 'integer' THEN ", $col,
+            " ELSE ", $invalid, " END AS ", $col)
+    };
+}
+macro_rules! catalog_projection {
+    ($wave:expr, $rev:expr) => {
+        concat!(
+            catalog_text!("id", "32769"), "\0",
+            catalog_text!("displayName", "32769"), "\0",
+            catalog_text!("mimeType", "32769"), "\0",
+            catalog_integer!("startedAtMillis", "-1"), "\0",
+            catalog_integer!("durationMillis", "-1"), "\0",
+            catalog_integer!("sizeBytes", "-1"), "\0",
+            catalog_text!("codecSummary", "32769"), "\0",
+            "CASE WHEN typeof(storageType) = 'null' THEN NULL ",
+            "WHEN typeof(storageType) = 'text' THEN substr(storageType, 1, 32769) ",
+            "ELSE '__invalid_storage_type__' END AS storageType", "\0",
+            catalog_integer!("storageTypeCode", "9223372036854775807"), "\0",
+            catalog_text!("directoryId", "32769"), "\0",
+            catalog_text!("fileIdentity", "32769"), "\0",
+            $wave, "\0", $rev, "\0",
+            catalog_integer!("createdAtMillis", "-1"), "\0",
+            catalog_integer!("lastSeenAtMillis", "-1"), "\0",
+            "CASE WHEN typeof(missingSinceMillis) = 'null' THEN NULL ",
+            "WHEN typeof(missingSinceMillis) = 'integer' THEN missingSinceMillis ",
+            "ELSE -1 END AS missingSinceMillis")
+    };
+}
+
+macro_rules! catalog_order {
+    () => {
+        concat!(
+            "CASE WHEN typeof(startedAtMillis) = 'integer' THEN startedAtMillis ELSE -1 END DESC, ",
+            "CASE WHEN typeof(createdAtMillis) = 'integer' THEN createdAtMillis ELSE -1 END DESC")
+    };
+}
+
+const CATALOG_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS recordings (
+    id TEXT PRIMARY KEY NOT NULL,
+    displayName TEXT NOT NULL,
+    mimeType TEXT NOT NULL,
+    startedAtMillis INTEGER NOT NULL,
+    durationMillis INTEGER NOT NULL,
+    sizeBytes INTEGER NOT NULL,
+    codecSummary TEXT NOT NULL,
+    storageType TEXT NOT NULL DEFAULT '',
+    storageTypeCode INTEGER NOT NULL,
+    directoryId TEXT NOT NULL,
+    fileIdentity TEXT NOT NULL,
+    waveformData TEXT NOT NULL,
+    waveformRevision TEXT NOT NULL,
+    createdAtMillis INTEGER NOT NULL,
+    lastSeenAtMillis INTEGER NOT NULL,
+    missingSinceMillis INTEGER
+)";
+
+const CATALOG_SQL: [&str; 11] = [
+    CATALOG_SCHEMA,
+    // Publish both type-guarded index replacements before retiring raw-order indexes.
+    concat!("CREATE INDEX IF NOT EXISTS recordings_catalog_order_idx ON recordings (",
+        catalog_order!(), ")\0",
+        "CREATE INDEX IF NOT EXISTS recordings_directory_catalog_order_idx ON recordings (directoryId, ",
+        catalog_order!(), ")\0",
+        "DROP INDEX IF EXISTS recordings_started_created_idx\0",
+        "DROP INDEX IF EXISTS recordings_directory_started_created_idx"),
+    catalog_projection!(catalog_text!("waveformData", "4097"), catalog_text!("waveformRevision", "32769")),
+    catalog_projection!("NULL AS waveformData", "NULL AS waveformRevision"),
+    "ALTER TABLE recordings ADD COLUMN lastSeenAtMillis INTEGER NOT NULL DEFAULT 0\0UPDATE recordings SET lastSeenAtMillis = createdAtMillis",
+    "ALTER TABLE recordings ADD COLUMN missingSinceMillis INTEGER",
+    "ALTER TABLE recordings ADD COLUMN fileIdentity TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE recordings ADD COLUMN waveformData TEXT NOT NULL DEFAULT ''\0ALTER TABLE recordings ADD COLUMN waveformRevision TEXT NOT NULL DEFAULT ''",
+    concat!("ALTER TABLE recordings ADD COLUMN storageTypeCode INTEGER NOT NULL DEFAULT 0\0",
+        "UPDATE recordings SET storageTypeCode = CASE storageType WHEN 'FILE' THEN 1 ",
+        "WHEN 'DOCUMENT' THEN 2 WHEN 'MEDIASTORE' THEN 3 ELSE CAST(storageType AS INTEGER) END"),
+    catalog_order!(),
+    concat!("id = ? AND storageTypeCode = ? AND fileIdentity = ? AND sizeBytes = ? AND durationMillis = ?",
+        " AND missingSinceMillis IS NULL"),
+];
+
+const fn longest_catalog_sql() -> usize {
+    let mut longest = 0;
+    let mut i = 0;
+    while i < CATALOG_SQL.len() {
+        if CATALOG_SQL[i].len() > longest {
+            longest = CATALOG_SQL[i].len();
+        }
+        i += 1;
+    }
+    longest
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_sql"]
+unsafe extern "system" fn sql(env: Env, _: Object, kind: i32) -> Object {
+    let Some(text) = CATALOG_SQL.get(kind as usize) else {
+        return core::ptr::null_mut();
+    };
+    let mut units = [0u16; longest_catalog_sql()];
+    for (unit, byte) in units.iter_mut().zip(text.bytes()) {
+        *unit = u16::from(byte);
+    }
+    ((**env).new_string)(env, units.as_ptr(), text.len() as i32)
+}

@@ -171,9 +171,7 @@ class RecordingDatabase private constructor(context: Context) : SQLiteOpenHelper
             return writableDatabase.update(
                 TABLE_RECORDINGS,
                 values,
-                "$COLUMN_ID = ? AND $COLUMN_STORAGE_TYPE_CODE = ? AND $COLUMN_FILE_IDENTITY = ? AND " +
-                    "$COLUMN_SIZE_BYTES = ? AND $COLUMN_DURATION_MILLIS = ? AND " +
-                    "$COLUMN_MISSING_SINCE_MILLIS IS NULL",
+                recordingCatalogWaveformSelection(),
                 arrayOf(
                     recording.id,
                     recording.storageType.storageCode.toInt().toString(),
@@ -522,51 +520,22 @@ private fun SQLiteDatabase.deleteIds(ids: List<String>) {
 }
 
 private fun SQLiteDatabase.createSchema() {
-    execSQL(
-        """
-        CREATE TABLE IF NOT EXISTS ${RecordingDatabase.TABLE_RECORDINGS} (
-            ${RecordingDatabase.COLUMN_ID} TEXT PRIMARY KEY NOT NULL,
-            ${RecordingDatabase.COLUMN_DISPLAY_NAME} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_MIME_TYPE} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_STARTED_AT_MILLIS} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_DURATION_MILLIS} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_SIZE_BYTES} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_CODEC_SUMMARY} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_STORAGE_TYPE} TEXT NOT NULL DEFAULT '',
-            ${RecordingDatabase.COLUMN_STORAGE_TYPE_CODE} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_DIRECTORY_ID} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_FILE_IDENTITY} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_WAVEFORM_DATA} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_WAVEFORM_REVISION} TEXT NOT NULL,
-            ${RecordingDatabase.COLUMN_CREATED_AT_MILLIS} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS} INTEGER NOT NULL,
-            ${RecordingDatabase.COLUMN_MISSING_SINCE_MILLIS} INTEGER
-        )
-        """.trimIndent(),
-    )
+    execSQL(recordingCatalogSchemaSql())
     createIndexes()
 }
 
-private fun SQLiteDatabase.createIndexes() {
-    // Raw timestamp indexes cannot satisfy the type-guarded catalog order. Keep the
-    // same expressions in both queries and indexes, including corrupt-row isolation.
-    val orderBy = recordingCatalogOrderBy()
-    transaction {
-        execSQL(
-            "CREATE INDEX IF NOT EXISTS recordings_catalog_order_idx ON " +
-                "${RecordingDatabase.TABLE_RECORDINGS} ($orderBy)",
-        )
-        execSQL(
-            "CREATE INDEX IF NOT EXISTS recordings_directory_catalog_order_idx ON " +
-                "${RecordingDatabase.TABLE_RECORDINGS} (" +
-                "${RecordingDatabase.COLUMN_DIRECTORY_ID}, $orderBy)",
-        )
-        // onOpen upgrades existing catalogs without changing their rows or version.
-        // Publish both replacements before retiring the unused raw-order indexes.
-        execSQL("DROP INDEX IF EXISTS recordings_started_created_idx")
-        execSQL("DROP INDEX IF EXISTS recordings_directory_started_created_idx")
-    }
+private fun SQLiteDatabase.createIndexes() = transaction {
+    // The platform owns the SQLite transaction; Rust supplies the ordered schema statements.
+    CatalogIndexSql.statements.forEach { statement -> execSQL(statement) }
 }
+
+internal fun recordingCatalogSchemaSql(): String = CatalogWire.sql(0)
+
+private object CatalogIndexSql {
+    val statements = CatalogWire.sql(1).split('\u0000')
+}
+
+internal fun recordingCatalogIndexSql(): List<String> = CatalogIndexSql.statements.toList()
 
 internal enum class RecordingDatabaseMigrationStep {
     ADD_LAST_SEEN,
@@ -592,40 +561,8 @@ internal fun recordingDatabaseMigrationSteps(
     return RecordingDatabaseMigrationStep.entries.filterIndexed { index, _ -> steps and (1 shl index) != 0 }
 }
 
-internal fun recordingDatabaseMigrationSql(
-    step: RecordingDatabaseMigrationStep,
-): List<String> = when (step) {
-    RecordingDatabaseMigrationStep.ADD_LAST_SEEN -> listOf(
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS} INTEGER NOT NULL DEFAULT 0",
-        "UPDATE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "SET ${RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS} = ${RecordingDatabase.COLUMN_CREATED_AT_MILLIS}",
-    )
-    RecordingDatabaseMigrationStep.ADD_MISSING_SINCE -> listOf(
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_MISSING_SINCE_MILLIS} INTEGER",
-    )
-    RecordingDatabaseMigrationStep.ADD_FILE_IDENTITY -> listOf(
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_FILE_IDENTITY} TEXT NOT NULL DEFAULT ''",
-    )
-    RecordingDatabaseMigrationStep.ADD_WAVEFORM_CACHE -> listOf(
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_WAVEFORM_DATA} TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_WAVEFORM_REVISION} TEXT NOT NULL DEFAULT ''",
-    )
-    RecordingDatabaseMigrationStep.ADD_STORAGE_TYPE_CODE -> listOf(
-        "ALTER TABLE ${RecordingDatabase.TABLE_RECORDINGS} " +
-            "ADD COLUMN ${RecordingDatabase.COLUMN_STORAGE_TYPE_CODE} INTEGER NOT NULL DEFAULT 0",
-        "UPDATE ${RecordingDatabase.TABLE_RECORDINGS} SET ${RecordingDatabase.COLUMN_STORAGE_TYPE_CODE} = " +
-            "CASE ${RecordingDatabase.COLUMN_STORAGE_TYPE} " +
-            "WHEN 'FILE' THEN ${RecordingStorageType.FILE.storageCode.toInt()} " +
-            "WHEN 'DOCUMENT' THEN ${RecordingStorageType.DOCUMENT.storageCode.toInt()} " +
-            "WHEN 'MEDIASTORE' THEN ${RecordingStorageType.MEDIASTORE.storageCode.toInt()} " +
-            "ELSE CAST(${RecordingDatabase.COLUMN_STORAGE_TYPE} AS INTEGER) END",
-    )
-}
+internal fun recordingDatabaseMigrationSql(step: RecordingDatabaseMigrationStep): List<String> =
+    CatalogWire.sql(4 + step.ordinal).split('\u0000')
 
 private fun RecordingEntity.toContentValues(): ContentValues {
     return ContentValues(16).apply {
@@ -675,82 +612,26 @@ internal const val MAX_RECORDING_CATALOG_INITIAL_CAPACITY = 1_024
 internal const val MAX_RECORDING_CATALOG_TEXT_CHARS = 32 * 1_024
 internal const val MAX_RECORDING_CATALOG_WAVEFORM_CHARS = 4 * 1_024
 
-private const val INVALID_LEGACY_STORAGE_TYPE_SENTINEL = "__invalid_storage_type__"
-
-private fun recordingCatalogBoundedTextProjection(
-    column: String,
-    maxChars: Int = MAX_RECORDING_CATALOG_TEXT_CHARS,
-): String = "CASE WHEN typeof(" + column + ") = 'text' THEN substr(" + column + ", 1, " +
-    (maxChars + 1) + ") ELSE NULL END AS " + column
-
-private fun recordingCatalogIntegerProjection(
-    column: String,
-    invalidSql: String = "-1",
-): String = "CASE WHEN typeof(" + column + ") = 'integer' THEN " + column +
-    " ELSE " + invalidSql + " END AS " + column
-
-private fun recordingCatalogLegacyStorageProjection(): String {
-    val column = RecordingDatabase.COLUMN_STORAGE_TYPE
-    return "CASE WHEN typeof(" + column + ") = 'null' THEN NULL " +
-        "WHEN typeof(" + column + ") = 'text' THEN substr(" + column + ", 1, " +
-        (MAX_RECORDING_CATALOG_TEXT_CHARS + 1) + ") ELSE '" +
-        INVALID_LEGACY_STORAGE_TYPE_SENTINEL + "' END AS " + column
-}
-
-private fun recordingCatalogNullableIntegerProjection(column: String): String =
-    "CASE WHEN typeof(" + column + ") = 'null' THEN NULL " +
-        "WHEN typeof(" + column + ") = 'integer' THEN " + column +
-        " ELSE -1 END AS " + column
-
-private fun recordingCatalogDescendingIntegerOrder(column: String): String =
-    "CASE WHEN typeof(" + column + ") = 'integer' THEN " + column + " ELSE -1 END DESC"
-
-// Initialize the fixed SQL only when a catalog query first needs it.
+// Decode once, and keep both caller-mutable projection arrays private.
 private object RecordingCatalogSql {
-    private val waveformData = recordingCatalogBoundedTextProjection(
-        RecordingDatabase.COLUMN_WAVEFORM_DATA,
-        MAX_RECORDING_CATALOG_WAVEFORM_CHARS,
-    )
-    private val waveformRevision = recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_WAVEFORM_REVISION)
-
-    val projection = arrayOf(
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_ID),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DISPLAY_NAME),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_MIME_TYPE),
-        recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_STARTED_AT_MILLIS),
-        recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_DURATION_MILLIS),
-        recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_SIZE_BYTES),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_CODEC_SUMMARY),
-        recordingCatalogLegacyStorageProjection(),
-        recordingCatalogIntegerProjection(
-            RecordingDatabase.COLUMN_STORAGE_TYPE_CODE,
-            invalidSql = Long.MAX_VALUE.toString(),
-        ),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_DIRECTORY_ID),
-        recordingCatalogBoundedTextProjection(RecordingDatabase.COLUMN_FILE_IDENTITY),
-        waveformData,
-        waveformRevision,
-        recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_CREATED_AT_MILLIS),
-        recordingCatalogIntegerProjection(RecordingDatabase.COLUMN_LAST_SEEN_AT_MILLIS),
-        recordingCatalogNullableIntegerProjection(RecordingDatabase.COLUMN_MISSING_SINCE_MILLIS),
-    )
-
-    val metadataProjection = Array(projection.size) { index ->
-        when (val expression = projection[index]) {
-            waveformData -> "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_DATA}"
-            waveformRevision -> "NULL AS ${RecordingDatabase.COLUMN_WAVEFORM_REVISION}"
-            else -> expression
-        }
-    }
-
-    val orderBy = recordingCatalogDescendingIntegerOrder(RecordingDatabase.COLUMN_STARTED_AT_MILLIS) + ", " +
-        recordingCatalogDescendingIntegerOrder(RecordingDatabase.COLUMN_CREATED_AT_MILLIS)
+    val projection = CatalogWire.sql(2).split('\u0000').toTypedArray()
+    val metadataProjection = CatalogWire.sql(3).split('\u0000').toTypedArray()
 }
 
 internal fun recordingCatalogProjection(includeWaveforms: Boolean = true): Array<String> =
     (if (includeWaveforms) RecordingCatalogSql.projection else RecordingCatalogSql.metadataProjection).copyOf()
 
-internal fun recordingCatalogOrderBy(): String = RecordingCatalogSql.orderBy
+private object CatalogWaveformSql {
+    val selection = CatalogWire.sql(10)
+}
+
+internal fun recordingCatalogWaveformSelection(): String = CatalogWaveformSql.selection
+
+internal fun recordingCatalogOrderBy(): String = CatalogOrderSql.orderBy
+
+private object CatalogOrderSql {
+    val orderBy = CatalogWire.sql(9)
+}
 
 internal fun recordingCatalogInitialCapacity(rowCount: Int): Int =
     rowCount.coerceIn(0, MAX_RECORDING_CATALOG_INITIAL_CAPACITY)

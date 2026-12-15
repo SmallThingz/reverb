@@ -1,5 +1,9 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.CaptureWriter.Boundary
+import app.smallthingz.reverb.CaptureWriter.Effect
+import app.smallthingz.reverb.CaptureWriter.Partial
+import app.smallthingz.reverb.CaptureWriter.Retirement
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import android.content.Context
@@ -68,10 +72,7 @@ internal fun normalizeRetentionValue(
     requestedRetentionValue: Long,
     frameBytes: Int,
 ): Long {
-    val nonNegative = requestedRetentionValue.coerceAtLeast(0L)
-    if (retentionMode != RetentionMode.SIZE) return nonNegative
-    if (frameBytes <= 0) return 0L
-    return nonNegative - nonNegative % frameBytes.toLong()
+    return CaptureWriter.limit(retentionMode.storageCode.toInt(), requestedRetentionValue, frameBytes)
 }
 
 internal fun oneShotWritableBytes(
@@ -366,71 +367,8 @@ internal class PersistentAudioChunkStore internal constructor(
         if (!loaded) deferredRetentionCleanup = deferRetentionCleanup
         ensureLoadedLocked()
 
-        val validFormat = requestedSampleRate > 0 && requestedChannelCount in 1..MAX_CHANNEL_COUNT
-        val normalizedSampleRate = if (validFormat) requestedSampleRate else 0
-        val normalizedChannelCount = if (validFormat) requestedChannelCount else 0
-        val normalizedFrameBytes = if (validFormat) {
-            normalizedChannelCount * sampleFormat.bytesPerSample
-        } else {
-            0
-        }
-        val normalizedRetention = normalizeRetentionValue(
-            requestedRetentionMode,
-            requestedRetentionValue,
-            normalizedFrameBytes,
-        )
-        val formatChanged =
-            configuredSampleRate != normalizedSampleRate ||
-                configuredChannelCount != normalizedChannelCount ||
-                configuredSampleFormat != sampleFormat
-
-        var finalizedForConfiguration = false
-        if (formatChanged || normalizedRetention == 0L) {
-            finalizedForConfiguration = activeRecord != null
-            finalizeActiveLocked()
-        }
-
-        // A resize can leave a chunk open. Never carry its previous ceiling across configuration.
-        writerGrant = 0L
-        oneShotInterior = 0L
-        retentionMode = requestedRetentionMode
-        retentionValue = normalizedRetention
-        deferredRetentionCleanup = deferRetentionCleanup
-        configuredSampleRate = normalizedSampleRate
-        configuredChannelCount = normalizedChannelCount
-        configuredSampleFormat = sampleFormat
-        writerGrant = CaptureWriter.grant(writerMode or CaptureWriter.PROBE_BOUND,
-            retentionValue, configuredSampleRate, normalizedFrameBytes)
-
-        if (writerGrant < 0L) {
-            oneShotInterior = CaptureWriter.grant(writerMode or CaptureWriter.INTERIOR,
-                retentionValue, configuredSampleRate, normalizedFrameBytes)
-        }
-
-        if (overwriteOldest && activeRecord != null && retentionExceededLocked()) {
-            finalizeActiveLocked()
-            finalizedForConfiguration = true
-        }
-        val cleaned = when {
-            normalizedRetention == 0L -> {
-                // Retention zero means this capture buffer is disabled, not cleared. History
-                // remains exportable until an explicit Clear or a later non-zero shrink.
-                pendingOneShotRetentionTruncation = false
-                pendingLoopingRetentionTruncation = false
-                false
-            }
-            deferRetentionCleanup -> {
-                markRetentionMaintenancePendingLocked()
-                false
-            }
-            overwriteOldest -> cleanupRetentionLocked(exactBoundary = true)
-            else -> truncateOneShotRetentionLocked()
-        }
-        // The index stores chunk geometry, not capture settings. Loading already checkpointed
-        // recovery; changing an idle format or leaving a buffer Off does not change that index.
-        if (cleaned || finalizedForConfiguration) {
-            writeIndexLocked()
-        }
+        boundary(Boundary.CONFIGURE, requestedRetentionMode, requestedRetentionValue, requestedSampleRate,
+            requestedChannelCount, sampleFormat, deferRetentionCleanup)
     }
 
     @Synchronized
@@ -574,64 +512,51 @@ internal class PersistentAudioChunkStore internal constructor(
         frameBytes: Int,
     ): IOException? {
         val writeStart = record.payloadOffsetBytes + record.payloadBytes
-        val observedEnd = try {
-            access.filePointer
-        } catch (error: Exception) {
-            return markActiveAppendBoundaryFailureLocked(
-                IOException("Unable to inspect active chunk after failed append", error),
-            )
-        }
-        val completeBytes = CaptureWriter.prefix(writeStart, observedEnd, requestedBytes, frameBytes)
-        if (completeBytes < 0) {
-            return markActiveAppendBoundaryFailureLocked(
-                IOException(
-                    "Active chunk position is outside failed append bounds: " +
-                        "start=$writeStart end=$observedEnd requested=$requestedBytes",
-                ),
-            )
-        }
-
-        if (completeBytes > 0) {
-            commitAppendedFramesLocked(
-                record = record,
-                array = array,
-                sourceOffset = sourceOffset,
-                count = completeBytes,
-                frameBytes = frameBytes,
-            )
-        }
-
-        val accountedEnd = writeStart + completeBytes
-        if (observedEnd != accountedEnd) {
-            try {
-                // Preserve even an undecodable torn frame before trimming it, matching crash
-                // recovery's no-silent-destruction rule. Chunks are capped at 1 MiB.
-                preserveTornFrameLocked(record.file, access, accountedEnd, observedEnd, frameBytes, "partial-append")
-            } catch (error: Exception) {
-                return markActiveAppendBoundaryFailureLocked(
-                    IOException("Unable to preserve torn partial append", error),
-                )
+        var phase = Partial.OBSERVE
+        var observed = 0L
+        var length = 0L
+        var position = 0L
+        var expected = 0L
+        val result = try {
+            CaptureWriter.partial(writeStart, requestedBytes, frameBytes) { step, value ->
+                phase = Partial.entries[step.toInt()]
+                when (phase) {
+                    Partial.OBSERVE -> access.filePointer.also { observed = it }
+                    Partial.COMMIT -> {
+                        commitAppendedFramesLocked(record, array, sourceOffset, value.toInt(), frameBytes)
+                        0L
+                    }
+                    Partial.PRESERVE -> {
+                        preserveTornFrameLocked(record.file, access, value, observed, frameBytes, "partial-append")
+                        0L
+                    }
+                    Partial.RESTORE -> {
+                        expected = value
+                        requireUnpinnedMutationLocked(record.file)
+                        access.setLength(value)
+                        access.seek(value)
+                        0L
+                    }
+                    Partial.LENGTH -> access.length().also { length = it }
+                    Partial.POSITION -> access.filePointer.also { position = it }
+                }
             }
-        }
-
-        return try {
-            requireUnpinnedMutationLocked(record.file)
-            access.setLength(accountedEnd)
-            access.seek(accountedEnd)
-            val restoredLength = access.length()
-            val restoredPosition = access.filePointer
-            if (restoredLength != accountedEnd || restoredPosition != accountedEnd) {
-                throw IOException(
-                    "Unable to restore active chunk append boundary: " +
-                        "expected=$accountedEnd length=$restoredLength position=$restoredPosition",
-                )
-            }
-            null
         } catch (error: Exception) {
-            markActiveAppendBoundaryFailureLocked(
-                IOException("Unable to restore active chunk after failed append", error),
-            )
+            val message = when (phase) {
+                Partial.OBSERVE -> "Unable to inspect active chunk after failed append"
+                Partial.COMMIT -> throw error
+                Partial.PRESERVE -> "Unable to preserve torn partial append"
+                else -> "Unable to restore active chunk after failed append"
+            }
+            return markActiveAppendBoundaryFailureLocked(IOException(message, error))
         }
+        if (result == 1) return null
+        val error = if (result == 0) IOException("Active chunk position is outside failed append bounds: " +
+            "start=$writeStart end=$observed requested=$requestedBytes")
+        else IOException("Unable to restore active chunk after failed append",
+            IOException("Unable to restore active chunk append boundary: " +
+                "expected=$expected length=$length position=$position"))
+        return markActiveAppendBoundaryFailureLocked(error)
     }
 
     private fun markActiveAppendBoundaryFailureLocked(error: IOException): IOException {
@@ -1006,10 +931,7 @@ internal class PersistentAudioChunkStore internal constructor(
     @Synchronized
     fun checkpoint() {
         ensureLoadedLocked()
-        writeActiveHeaderLocked()
-        retryRetiredDeletesLocked()
-        retryRetirementTombstoneRemovalDurabilityLocked()
-        writeIndexLocked()
+        boundary(Boundary.CHECKPOINT)
     }
 
     /**
@@ -1086,90 +1008,40 @@ internal class PersistentAudioChunkStore internal constructor(
     @Synchronized
     fun performRetentionMaintenanceStep(): RetentionMaintenanceStep {
         ensureLoadedLocked()
-        if (deferredRetentionCleanup) {
-            // Pinned retirements must not starve unrelated cleanup or visible retention.
-            val iterator = eligibleRetiredById.values.iterator()
-            var eligible: ChunkRecord? = null
-            while (iterator.hasNext()) {
-                val candidate = iterator.next()
-                if (!durableSaveProtectsLocked(candidate.file)) {
-                    eligible = candidate
-                    break
-                }
-                iterator.remove()
-                durablePinBlockedRetiredIds += candidate.id
-            }
-            eligible?.let { record ->
-                val progressed = tryDeleteRetiredRecordLocked(record, failOnCleanupError = true)
-                return RetentionMaintenanceStep(progressed, retentionMaintenanceNeededLocked(), !progressed)
-            }
-        }
-        if (!retentionMaintenanceNeededLocked()) {
-            pendingOneShotRetentionTruncation = false
-            pendingLoopingRetentionTruncation = false
-            return RetentionMaintenanceStep(progressed = false, needsMore = false, blocked = false)
-        }
+        val flags = boundary(Boundary.MAINTAIN)
+        return RetentionMaintenanceStep(flags and 1 != 0, flags and 2 != 0, flags and 4 != 0, flags and 8 != 0)
+    }
 
-        val outcome = if (overwriteOldest) {
-            applyLoopingRetentionLocked(exact = true, deferred = true)
-        } else {
-            applyOneShotRetentionLocked(deferred = true)
+    // Keep eligibility iteration under the store monitor. Pinned items are
+    // parked without starving unrelated cleanup or visible retention.
+    private fun cleanupEligible(): Long {
+        val iterator = eligibleRetiredById.values.iterator()
+        while (iterator.hasNext()) {
+            val record = iterator.next()
+            if (!durableSaveProtectsLocked(record.file)) {
+                return if (tryDeleteRetiredRecordLocked(record, failOnCleanupError = true)) 1 else 0
+            }
+            iterator.remove()
+            durablePinBlockedRetiredIds += record.id
         }
-        val progressed = outcome == RetentionStepOutcome.PROGRESSED
-        val needsMore = retentionMaintenanceNeededLocked()
-        if (needsMore) {
-            markRetentionMaintenancePendingLocked()
-        } else {
-            pendingOneShotRetentionTruncation = false
-            pendingLoopingRetentionTruncation = false
-            if (progressed) writeIndexLocked()
-        }
-        return RetentionMaintenanceStep(
-            progressed = progressed,
-            needsMore = needsMore,
-            blocked = needsMore && !progressed,
-            blockedOnLease = needsMore && outcome == RetentionStepOutcome.LEASE_BLOCKED,
-        )
+        return -1
     }
 
     @Synchronized
     fun clear() {
         pendingCaptureContinuationId = null
         ensureLoadedLocked()
-        while (chunks.isNotEmpty()) {
-            removeFirstChunkAndRetireLocked()
-        }
-        finishClearStateLocked()
-        writeIndexLocked()
+        boundary(Boundary.CLEAR)
     }
 
     @Synchronized
     fun clearOneChunk(): ClearStep {
         pendingCaptureContinuationId = null
         ensureLoadedLocked()
-        if (chunks.isEmpty()) {
-            finishClearStateLocked()
-            return ClearStep(0L, 0L, 0, complete = true)
-        }
-        val beforeBytes = retainedPayloadBytes
-        removeFirstChunkAndRetireLocked()
-        val complete = chunks.isEmpty()
-        if (complete) {
-            finishClearStateLocked()
-            writeIndexLocked()
-        }
-        return ClearStep(
-            removedPayloadBytes = (beforeBytes - retainedPayloadBytes).coerceAtLeast(0L),
-            remainingPayloadBytes = retainedPayloadBytes,
-            remainingChunkCount = chunks.size,
-            complete = complete,
-        )
-    }
-
-    private fun finishClearStateLocked() {
-        pendingOneShotRetentionTruncation = false
-        pendingLoopingRetentionTruncation = false
-        lastWriteAtMillis = 0L
+        val before = retainedPayloadBytes
+        val step = boundary(Boundary.CLEAR_ONE)
+        return if (step == 2) ClearStep(0, 0, 0, complete = true)
+        else ClearStep((before - retainedPayloadBytes).coerceAtLeast(0), retainedPayloadBytes, chunks.size, step == 1)
     }
 
     @Synchronized
@@ -1177,51 +1049,83 @@ internal class PersistentAudioChunkStore internal constructor(
         pendingCaptureContinuationId = null
         if (closed) return
         try {
-            terminalStorageFailure?.let { terminal ->
-                closeActiveAccessLocked()?.let { closeError ->
-                    if (closeError !== terminal) terminal.addSuppressed(closeError)
-                }
-                closed = true
-                throw terminal
-            }
-            var failure: Exception? = null
-            fun recordFailure(error: Exception) {
-                val previous = failure
-                if (previous == null) failure = error else if (previous !== error) previous.addSuppressed(error)
-            }
-            try {
-                retryRecoveryPreservationCommitLocked()
-            } catch (error: Exception) {
-                recordFailure(error)
-            }
-            if (loaded) {
-                try {
-                    writeActiveHeaderLocked()
-                } catch (error: Exception) {
-                    recordFailure(error)
-                }
-                try {
-                    retryRetiredDeletesLocked(force = true)
-                } catch (error: Exception) {
-                    recordFailure(error)
-                }
-                try {
-                    retryRetirementTombstoneRemovalDurabilityLocked(force = true)
-                } catch (error: Exception) {
-                    recordFailure(error)
-                }
-                try {
-                    writeIndexLocked()
-                } catch (error: Exception) {
-                    recordFailure(error)
-                }
-                closeActiveAccessLocked()?.let(::recordFailure)
-            }
-            closed = true
-            failure?.let { throw it }
+            boundary(Boundary.CLOSE)
         } finally {
             releaseDirectoryAfterTerminalLocked()
         }
+    }
+
+    /** Only store transitions enter this adapter, not packet admission or payload writes.
+     * Ordinary operations stop at the first thrown effect. Close must try all remaining
+     * barriers and keep the first failure as primary, including a pre-existing poison. */
+    private fun boundary(
+        kind: Boundary, mode: RetentionMode = retentionMode, requested: Long = retentionValue,
+        rate: Int = configuredSampleRate, channels: Int = configuredChannelCount,
+        format: PcmSampleFormat = configuredSampleFormat, defer: Boolean = deferredRetentionCleanup,
+    ): Int {
+        val closing = kind == Boundary.CLOSE
+        var geometry = 0L
+        var failure: Exception? = if (closing) terminalStorageFailure else null
+        val flags = mode.storageCode.toInt() or (if (overwriteOldest) CaptureWriter.LOOPING else 0) or
+            (if (failure != null) CaptureWriter.TERMINAL else 0)
+        fun Boolean.bit() = if (this) 1L else 0L
+        val result = CaptureWriter.boundary(kind.ordinal, flags, requested, rate, channels,
+            format.bytesPerSample, defer) effect@{ step, value ->
+            try {
+                when (Effect.entries[step.toInt()]) {
+                    Effect.CHANGED -> {
+                        geometry = value
+                        return@effect (configuredSampleRate != (value ushr 32).toInt() ||
+                            configuredChannelCount != value.toInt() || configuredSampleFormat != format).bit()
+                    }
+                    Effect.ACTIVE -> return@effect (activeRecord != null).bit()
+                    Effect.FINALIZE -> finalizeActiveLocked()
+                    Effect.APPLY -> {
+                        writerGrant = 0L
+                        oneShotInterior = 0L
+                        retentionMode = mode
+                        retentionValue = value
+                        deferredRetentionCleanup = defer
+                        configuredSampleRate = (geometry ushr 32).toInt()
+                        configuredChannelCount = geometry.toInt()
+                        configuredSampleFormat = format
+                    }
+                    Effect.GRANT -> writerGrant = value
+                    Effect.INTERIOR -> oneShotInterior = value
+                    Effect.EXCEEDED -> return@effect retentionExceededLocked().bit()
+                    Effect.CLEAR_PENDING -> {
+                        pendingOneShotRetentionTruncation = false
+                        pendingLoopingRetentionTruncation = false
+                    }
+                    Effect.MARK_PENDING -> markRetentionMaintenancePendingLocked()
+                    Effect.TRIM_LOOP -> return@effect cleanupRetentionLocked(exactBoundary = true).bit()
+                    Effect.TRIM_SINGLE -> return@effect truncateOneShotRetentionLocked().bit()
+                    Effect.ACTIVE_HEADER -> writeActiveHeaderLocked()
+                    Effect.RETRY_RECORDS -> retryRetiredDeletesLocked(force = closing)
+                    Effect.RETRY_MARKERS -> retryRetirementTombstoneRemovalDurabilityLocked(force = closing)
+                    Effect.INDEX -> writeIndexLocked()
+                    Effect.PRESERVATION -> retryRecoveryPreservationCommitLocked()
+                    Effect.LOADED -> return@effect loaded.bit()
+                    Effect.CLOSE_ACCESS -> closeActiveAccessLocked()?.let { throw it }
+                    Effect.CLOSED -> closed = true
+                    Effect.ELIGIBLE -> return@effect cleanupEligible()
+                    Effect.NEEDS_MORE -> return@effect retentionMaintenanceNeededLocked().bit()
+                    Effect.LOOP_STEP -> return@effect applyLoopingRetentionLocked(exact = true, deferred = true).ordinal.toLong()
+                    Effect.SINGLE_STEP -> return@effect applyOneShotRetentionLocked(deferred = true).ordinal.toLong()
+                    Effect.EMPTY -> return@effect chunks.isEmpty().bit()
+                    Effect.REMOVE_FIRST -> removeFirstChunkAndRetireLocked()
+                    Effect.FINISH_CLEAR -> lastWriteAtMillis = 0L
+                }
+            } catch (error: Exception) {
+                if (!closing) throw error
+                val primary = failure
+                if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
+            }
+            0L
+        }
+        failure?.let { throw it }
+        if (result < 0) throw IOException("Unable to settle audio store transition")
+        return result
     }
 
     internal inner class RangeLease internal constructor(
@@ -1574,42 +1478,12 @@ internal class PersistentAudioChunkStore internal constructor(
         }
     }
 
-    private data class RetiredChunkIdentity(
-        val id: UInt,
-        val createdAtMillis: Long,
-        val sampleRate: Int,
-        val channelCount: Int,
-        val sampleFormat: PcmSampleFormat,
-        val payloadBytes: Long? = null,
-        val sampleFrames: Long? = null,
-        val payloadChecksum: Int? = null,
-        val headerGeneration: Long? = null,
-        val fileIdentity: String? = null,
-    ) {
-        fun matches(record: ChunkRecord): Boolean =
-            id == record.id &&
-                createdAtMillis == record.createdAtMillis &&
-                sampleRate == record.sampleRate &&
-                channelCount == record.channelCount &&
-                sampleFormat == record.sampleFormat &&
-                (payloadBytes == null || payloadBytes == record.payloadBytes) &&
-                (sampleFrames == null || sampleFrames == record.sampleFrames) &&
-                (payloadChecksum == null || payloadChecksum == record.payloadChecksum) &&
-                (headerGeneration == null || headerGeneration == record.headerGeneration)
-    }
-
-    // Only validated reconciliation facts; the opened RVCH owns actual payload geometry.
-    private class LoadedIndex(private val packed: ByteArray) {
-        val generation = readLongLE(packed, 0)
-        val nextChunkId = readIntLE(packed, 8).toUInt()
-
-        inline fun forEachRow(visit: (ByteArray, Int, UInt) -> Unit) {
-            var offset = 12
-            while (offset < packed.size) {
-                visit(packed, offset, readIntLE(packed, offset).toUInt())
-                offset += 20
-            }
-        }
+    // Keep the projection returned by the v3 decoder; no boxed nullable
+    // geometry or extra field copies survive a startup scan.
+    private class RetiredChunkIdentity(private val fields: LongArray, val fileIdentity: String) {
+        fun matches(r: ChunkRecord) = CaptureWriter.matchesRetirement(fields, r.id.toLong(), r.createdAtMillis,
+            r.sampleRate, r.channelCount, r.sampleFormat.storageCode.toInt(), r.payloadBytes,
+            r.sampleFrames, r.payloadChecksum, r.headerGeneration)
     }
 
     // Detached metadata only: neither the lane scratch nor a descriptor escapes the read.
@@ -1694,7 +1568,7 @@ internal class PersistentAudioChunkStore internal constructor(
         runCatching { File(rootDirectory, indexB.name + ".tmp").delete() }
 
         val firstIndex = readIndex(indexA)
-        val restoredIndex = readIndex(indexB, firstIndex?.generation) ?: firstIndex
+        val restoredIndex = readIndex(indexB, firstIndex?.let { readLongLE(it, 0) }) ?: firstIndex
         recoveredTornBatches = DurablePcmPins.recoverTornBatches(rootDirectory)
         val retirementTombstones = readRetirementTombstonesLocked()
         // Cleanup can consume the marker before index reconciliation.
@@ -1702,22 +1576,9 @@ internal class PersistentAudioChunkStore internal constructor(
         val scanned = scanChunkFilesLocked(retirementTombstones, explainedMissingIds)
         cleanupAbsentRetirementTombstonesLocked(retirementTombstones)
 
-        if (restoredIndex != null) {
-            restoreFromIndexLocked(restoredIndex, scanned, explainedMissingIds)
-        } else {
-            restoreWithoutIndexLocked(scanned)
+        if (!CaptureWriter.reconcile(restoredIndex, StartupChunks(restoredIndex, scanned, explainedMissingIds))) {
+            throw IOException("Unable to reconcile recovered audio chunks")
         }
-
-        // Deferred recovery still owns these IDs even though they are not live audio.
-        // A lost/stale index must not restart allocation on an abandoned lease's ID and
-        // block fresh capture until cleanup finishes. Preserve the modulo sequence while
-        // advancing only past the recovered, journal-owned retirement tail.
-        var furthestRetired = -1L
-        for (id in retiredById.keys) {
-            val distance = unsignedDistance(nextChunkId, id)
-            if (distance < UINT32_HALF_RANGE && distance > furthestRetired) furthestRetired = distance
-        }
-        if (furthestRetired >= 0L) nextChunkId += (furthestRetired + 1L).toUInt()
 
         lastWriteAtMillis = chunks.peekLast()?.let { newest ->
             safeAdd(newest.createdAtMillis, (newest.durationSeconds * 1000.0).toLong())
@@ -1813,8 +1674,9 @@ internal class PersistentAudioChunkStore internal constructor(
             } catch (error: SecurityException) {
                 throw IOException("Unable to read retirement marker: ${file.absolutePath}", error)
             }
-            val identity = parseRetirementTombstone(raw)
-            result[filenameId] = identity?.takeIf { it.id == filenameId }
+            // The key alone still explains a missing row and prevents resurrection.
+            // Only a matching v3 entry can prove the original object.
+            result[filenameId] = parseRetirementTombstone(raw, filenameId)
         }
         return result
     }
@@ -1841,19 +1703,14 @@ internal class PersistentAudioChunkStore internal constructor(
         return String(bytes, 0, offset, Charsets.UTF_8)
     }
 
-    private fun parseRetirementTombstone(raw: String): RetiredChunkIdentity? {
+    private fun parseRetirementTombstone(raw: String, id: UInt): RetiredChunkIdentity? {
         val text = raw.trim()
         val fields = CapturePolicy.readRetirementMarker(text) ?: return null
-        val format = PcmSampleFormat.fromStorageCode(fields[4].toInt()) ?: return null
-        val id = fields[0].toUInt()
-        val rate = fields[2].toInt()
-        val channels = fields[3].toInt()
-        if (fields.size == 5) return RetiredChunkIdentity(id, fields[1], rate, channels, format)
+        if (fields.size != 10 || fields[0] != id.toLong()) return null
         val encoded = text.substring((fields[9] ushr 32).toInt(), fields[9].toInt())
         val identity = runCatching { String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8) }
             .getOrNull()?.takeIf { sameFileObjectAcrossRename(it, it) } ?: return null
-        return RetiredChunkIdentity(id, fields[1], rate, channels, format,
-            fields[5], fields[6], fields[7].toInt(), fields[8], identity)
+        return RetiredChunkIdentity(fields, identity)
     }
 
     private fun cleanupAbsentRetirementTombstonesLocked(
@@ -2190,7 +2047,7 @@ internal class PersistentAudioChunkStore internal constructor(
         if (runCatching { UUID.fromString(token).toString() }.getOrNull() != token) return false
         val header = readChunkHeader(file)?.takeIf { it.state == ChunkState.FINALIZED } ?: return false
         val retirement = tombstones[header.id] ?: return false
-        val identity = retirement.fileIdentity ?: return false // Legacy markers have no claim-object authority.
+        val identity = retirement.fileIdentity
         if (storagePathState(File(chunksDirectory, header.id.toString())) != StoragePathState.MISSING) return false
         val record = readChunkRecord(file, header.id) ?: return false
         if (!retirement.matches(record)) return false
@@ -2215,7 +2072,7 @@ internal class PersistentAudioChunkStore internal constructor(
         if (!sameFileObjectAcrossRename(identity, verifiedIdentity)) return false
         // The durable v3 marker, complete PCM checksum and original object jointly own this
         // old process's hidden claim. Never authorize cleanup from its age or name alone.
-        if (!finishRetiredDeletionClaimLocked(record, PendingRetiredDeletionClaim(file, verifiedIdentity))) {
+        if (!CaptureWriter.retire(true, RetirementIo(record, false, PendingRetiredDeletionClaim(file, verifiedIdentity)))) {
             throw IOException("Unable to complete recovered retired-chunk claim")
         }
         tombstones.remove(record.id)
@@ -2491,83 +2348,73 @@ internal class PersistentAudioChunkStore internal constructor(
         return deleteClaimedChunkDurablyLocked(claim, original = source)
     }
 
-    private fun restoreFromIndexLocked(
-        index: LoadedIndex,
-        scanned: MutableMap<UInt, ChunkRecord>,
-        explainedMissingIds: Set<UInt>,
-    ) {
-        index.forEachRow { bytes, offset, id ->
-            val record = scanned[id] ?: return@forEachRow
-            if (
-                record.id != id || record.createdAtMillis != readLongLE(bytes, offset + 4) ||
-                record.sampleRate != readIntLE(bytes, offset + 12) ||
-                (record.channelCount or (sampleFormatCode(record.sampleFormat) shl 8)) != readIntLE(bytes, offset + 16)
-            ) {
-                restoreWithoutIndexLocked(scanned)
-                return
+    /** The map and ordered prefix are private to this load. Even a late
+     * preservation failure must not expose a partial live deque on retry. */
+    private inner class StartupChunks(
+        private val projection: ByteArray?,
+        private val scanned: MutableMap<UInt, ChunkRecord>,
+        private val explained: Set<UInt>,
+    ) : ChunkRecovery {
+        private var offset = 12
+        private var ordered: ArrayList<ChunkRecord>? = null
+        private var retiring: Iterator<UInt>? = null
+
+        override fun evidence(buffer: ByteArray, start: Int, length: Int) {
+            val index = checkNotNull(projection)
+            for (at in start until start + length step 21) {
+                val id = readIntLE(index, offset).toUInt()
+                offset += 20
+                val r = scanned[id]
+                if (r == null) {
+                    buffer[at] = if (id in explained) 1 else 0
+                    continue
+                }
+                buffer[at] = 2
+                writeIntLE(buffer, at + 1, r.id.toInt())
+                writeIntLE(buffer, at + 5, r.createdAtMillis.toInt())
+                writeIntLE(buffer, at + 9, (r.createdAtMillis ushr 32).toInt())
+                writeIntLE(buffer, at + 13, r.sampleRate)
+                writeIntLE(buffer, at + 17, r.channelCount or (sampleFormatCode(r.sampleFormat) shl 8))
             }
         }
 
-        // A late preservation failure must leave live bookkeeping unpublished. The same store
-        // can retry loading after I/O recovers; already preserved files stay on disk independently.
-        val restored = ArrayList<ChunkRecord>()
-        var restoredNextChunkId = index.nextChunkId
-        var pendingMissing = 0
-        var interiorMissing = 0
-        index.forEachRow { _, _, id ->
-            val record = scanned.remove(id)
-            if (record == null) {
-                if (restored.isNotEmpty() && id !in explainedMissingIds) pendingMissing++
-                return@forEachRow
+        override fun partition(indexed: Boolean): IntArray {
+            if (indexed) {
+                val index = checkNotNull(projection)
+                val live = ArrayList<ChunkRecord>(minOf(scanned.size, (index.size - 12) / 20))
+                for (at in 12 until index.size step 20) scanned.remove(readIntLE(index, at).toUInt())?.let(live::add)
+                ordered = live
             }
-            // Only another matching indexed row closes the gap. An orphan tail cannot.
-            interiorMissing += pendingMissing
-            pendingMissing = 0
-            restored += record
+            val ids = IntArray(scanned.size)
+            var i = 0
+            for (id in scanned.keys) ids[i++] = id.toInt()
+            return ids
         }
 
-        if (scanned.isNotEmpty()) {
-            forEachRecoveredId(scanned, index.nextChunkId.toLong()) { id ->
-                restored += checkNotNull(scanned.remove(id))
-                restoredNextChunkId = id + 1u
+        override fun preserve(ids: IntArray, count: Int, gaps: Int) {
+            val live = checkNotNull(ordered)
+            for (i in 0 until count) live += checkNotNull(scanned.remove(ids[i].toUInt()))
+            for (stale in scanned.values) {
+                preserveUnrecognizedChunkLocked(stale.file, "stale-index")
+                onUnexpectedRecovery("Recovered index-excluded audio chunk ${stale.id}")
             }
+            if (gaps > 0) onUnexpectedRecovery("Missing indexed audio chunks between recovered chunks: $gaps")
         }
 
-        // The index says these chunks are no longer in the live timeline, but a crash can
-        // make that metadata newer than the user's last recoverable audio. Preserve rather
-        // than delete; intentional retention cleanup only destroys chunks while the store is live.
-        for (stale in scanned.values) {
-            preserveUnrecognizedChunkLocked(stale.file, "stale-index")
-            onUnexpectedRecovery("Recovered index-excluded audio chunk ${stale.id}")
+        override fun retired(buffer: ByteArray): Int {
+            val ids = retiring ?: retiredById.keys.iterator().also { retiring = it }
+            var count = 0
+            while (count < buffer.size / 4 && ids.hasNext()) writeIntLE(buffer, 4 * count++, ids.next().toInt())
+            return count
         }
 
-        if (interiorMissing > 0) {
-            onUnexpectedRecovery("Missing indexed audio chunks between recovered chunks: $interiorMissing")
+        override fun publish(ids: IntArray, generation: Long, next: Int) {
+            indexGeneration = generation
+            nextChunkId = next.toUInt()
+            val live = ordered
+            if (live != null) live.forEach(::addChunkLastLocked)
+            else for (id in ids) addChunkLastLocked(scanned.getValue(id.toUInt()))
         }
-
-        // Preservation is complete before publishing the timeline and its counters.
-        indexGeneration = index.generation
-        nextChunkId = restoredNextChunkId
-        restored.forEach(::addChunkLastLocked)
-    }
-
-    private fun restoreWithoutIndexLocked(scanned: Map<UInt, ChunkRecord>) {
-        indexGeneration = 0L
-        nextChunkId = 0u
-        forEachRecoveredId(scanned, -1L) { id ->
-            addChunkLastLocked(scanned.getValue(id))
-            nextChunkId = id + 1u
-        }
-    }
-
-    private inline fun forEachRecoveredId(scanned: Map<UInt, ChunkRecord>, next: Long, visit: (UInt) -> Unit) {
-        if (scanned.isEmpty()) return
-        val ids = IntArray(scanned.size)
-        var i = 0
-        for (id in scanned.keys) ids[i++] = id.toInt()
-        val live = CaptureWriter.orderRecovered(ids, next)
-        if (live !in 0..ids.size) throw IOException("Unable to order recovered chunks")
-        for (row in 0 until live) visit(ids[row].toUInt())
     }
 
     private fun readChunkRecord(
@@ -2640,7 +2487,7 @@ internal class PersistentAudioChunkStore internal constructor(
             continuesPreviousChunk = header.continuesPreviousChunk,
         )
         if (header.state == ChunkState.ACTIVE) {
-            writeMutableChunkSlot(record, forceToDisk = true)
+            writeMutableChunkSlot(record)
         }
         return record
     }
@@ -2791,7 +2638,7 @@ internal class PersistentAudioChunkStore internal constructor(
         record.state = ChunkState.FINALIZED
         record.payloadChecksum = activePayloadCrc.value.toInt()
         try {
-            writeMutableChunkSlot(record, access = activeAccess, forceToDisk = true)
+            writeMutableChunkSlot(record, access = activeAccess)
         } catch (error: Exception) {
             // Once finalization has started, do not append to this file again. The on-disk
             // header may be complete, partial, or merely unsynced depending on the failure.
@@ -2831,7 +2678,7 @@ internal class PersistentAudioChunkStore internal constructor(
             throw IOException("Cannot checkpoint active chunk with an uncertain append boundary", failure)
         }
         record.payloadChecksum = activePayloadCrc.value.toInt()
-        writeMutableChunkSlot(record, access = activeAccess, forceToDisk = true)
+        writeMutableChunkSlot(record, access = activeAccess)
         activeDurablePayloadBytes = record.payloadBytes
     }
 
@@ -3057,7 +2904,7 @@ internal class PersistentAudioChunkStore internal constructor(
             replacement.sampleFrames = payloadBytes / replacement.frameBytes.toLong()
             replacement.payloadChecksum = checksum.value.toInt()
             replacement.state = ChunkState.FINALIZED
-            writeMutableChunkSlot(replacement, access = output, forceToDisk = true)
+            writeMutableChunkSlot(replacement, access = output)
             val closing = output
             output = null
             closing.close()
@@ -3377,169 +3224,94 @@ internal class PersistentAudioChunkStore internal constructor(
         return false
     }
 
-    private fun deleteRetiredRecordLocked(record: ChunkRecord, failOnCleanupError: Boolean): Boolean {
-        return synchronized(DurablePcmPins.mutationLock) {
-            deleteRetiredRecordWithoutPinMutationLocked(record, failOnCleanupError)
+    private fun deleteRetiredRecordLocked(record: ChunkRecord, failOnCleanupError: Boolean): Boolean =
+        synchronized(DurablePcmPins.mutationLock) {
+            CaptureWriter.retire(false, RetirementIo(record, failOnCleanupError))
         }
-    }
 
-    private fun deleteRetiredRecordWithoutPinMutationLocked(record: ChunkRecord, failOnCleanupError: Boolean): Boolean {
-        if (durableSaveProtectsLocked(File(chunksDirectory, record.id.toString()))) {
-            deferDurablyPinnedRetirementLocked(record)
-            return false
+    /** Invocation-local effects under both store and DurablePcmPins monitors.
+     * A visible claim belongs in the persistent owner map even if its sync failed. */
+    private inner class RetirementIo(
+        private val record: ChunkRecord,
+        private val strict: Boolean,
+        private var pending: PendingRetiredDeletionClaim? = null,
+    ) : java.util.function.IntUnaryOperator {
+        private val original = File(chunksDirectory, record.id.toString())
+        private var verified: String? = null
+        private val claim get() = checkNotNull(pending).file
+        private fun Boolean.code() = if (this) 1 else 0
+        private fun force(directory: File): Int = try {
+            forceDirectoryDurable(directory)
+            1
+        } catch (error: Exception) {
+            retiredCleanupFailed(error, strict).code()
         }
-        // Lease release and close can enter without ensureLoadedLocked(), including after close.
-        retryRecoveryPreservationCommitLocked()
-        if (record.id in retirementTombstoneDurabilityPending) {
-            val markerDurable = try {
-                forceDirectoryDurable(retiredDirectory)
-                true
+
+        private fun proof(file: File, claimed: Boolean): Int {
+            verified = try {
+                verifiedRetiredChunkIdentityLocked(record, file)
             } catch (error: Exception) {
-                retiredCleanupFailed(error, failOnCleanupError)
+                if (error !is IOException && error !is SecurityException) throw error
+                if (!claimed) rememberRetiredRecordLocked(record)
+                if (strict) throw error
+                return -1
             }
-            if (!markerDurable) {
-                rememberRetiredRecordLocked(record)
-                return false
-            }
-            retirementTombstoneDurabilityPending.remove(record.id)
+            val current = verified ?: return 0
+            val expected = (if (claimed) checkNotNull(pending).expectedIdentity else record.retirementFileIdentity)
+                ?: return 0
+            return sameFileObjectAcrossRename(expected, current).code()
         }
 
-        retiredDeletionClaims[record.id]?.let { pendingClaim ->
-            val claimDurable = try {
-                forceDirectoryDurable(chunksDirectory)
-                true
-            } catch (error: Exception) {
-                retiredCleanupFailed(error, failOnCleanupError)
-            }
-            if (!claimDurable) {
-                rememberRetiredRecordLocked(record)
-                return false
-            }
-            return finishRetiredDeletionClaimLocked(record, pendingClaim, failOnCleanupError)
+        private fun acquire(): Int {
+            val moved = claimChunkPathForDeletionLocked(record.file, "retired-delete", failOnCleanupError = strict)
+                ?: return 0
+            pending = PendingRetiredDeletionClaim(moved.file, checkNotNull(verified))
+            retiredDeletionClaims[record.id] = checkNotNull(pending)
+            moved.durabilityFailure?.let { rememberRetiredRecordLocked(record); throw it }
+            return 1
         }
 
-        when (storagePathState(record.file)) {
-            StoragePathState.MISSING -> {
-                val absenceDurable = try {
-                    forceDirectoryDurable(chunksDirectory)
-                    true
-                } catch (error: Exception) {
-                    retiredCleanupFailed(error, failOnCleanupError)
-                }
-                if (!absenceDurable) {
-                    rememberRetiredRecordLocked(record)
-                    return false
-                }
-                return finishRetiredRecordMarkerLocked(record, failOnCleanupError)
-            }
-            StoragePathState.UNAVAILABLE -> {
-                rememberRetiredRecordLocked(record)
-                return retiredCleanupFailed(IOException("Unable to inspect retired chunk ${record.id}"), failOnCleanupError)
-            }
-            StoragePathState.PRESENT -> Unit
-        }
-        if (!record.file.isFile) {
+        private fun preserveSource(): Int = try {
+            preserveUnrecognizedChunkLocked(record.file, "retired-changed")
+            1
+        } catch (error: Exception) {
             rememberRetiredRecordLocked(record)
-            return retiredCleanupFailed(IOException("Retired chunk is not a regular file: ${record.id}"), failOnCleanupError)
+            if (strict || rootDirectoryDurabilityPending || pendingRecoveryPreservationCommit != null) throw error
+            0
         }
 
-        val verifiedIdentity = try {
-            verifiedRetiredChunkIdentityLocked(record)
-        } catch (error: IOException) {
-            rememberRetiredRecordLocked(record)
-            return retiredCleanupFailed(error, failOnCleanupError)
-        } catch (error: SecurityException) {
-            rememberRetiredRecordLocked(record)
-            return retiredCleanupFailed(error, failOnCleanupError)
-        }
-        val retirementIdentity = record.retirementFileIdentity
-        if (verifiedIdentity == null || retirementIdentity == null ||
-            !sameFileObjectAcrossRename(retirementIdentity, verifiedIdentity)
-        ) {
-            return preserveChangedRetiredChunkLocked(record, failOnCleanupError)
-        }
-        val claimed = claimChunkPathForDeletionLocked(
-            record.file, "retired-delete", failOnCleanupError = failOnCleanupError,
-        ) ?: run {
-            rememberRetiredRecordLocked(record)
-            return false
-        }
-        val pendingClaim = PendingRetiredDeletionClaim(
-            file = claimed.file,
-            expectedIdentity = verifiedIdentity,
-        )
-        // Own the claimed path before any verification/unlink/barrier can fail. A retry must
-        // finish this exact claim rather than mistake the absent numeric path for completed cleanup.
-        retiredDeletionClaims[record.id] = pendingClaim
-        if (claimed.durabilityFailure != null) {
-            rememberRetiredRecordLocked(record)
-            throw claimed.durabilityFailure
-        }
-        return finishRetiredDeletionClaimLocked(record, pendingClaim, failOnCleanupError)
-    }
-
-    private fun finishRetiredDeletionClaimLocked(
-        record: ChunkRecord,
-        pendingClaim: PendingRetiredDeletionClaim,
-        failOnCleanupError: Boolean = false,
-    ): Boolean {
-        if (durableSaveProtectsLocked(File(chunksDirectory, record.id.toString()))) {
-            deferDurablyPinnedRetirementLocked(record)
-            return false
-        }
-        val claim = pendingClaim.file
-        invalidateChunkHeaderCache(claim)
-        invalidateChunkHeaderCache(File(chunksDirectory, record.id.toString()))
-        when (storagePathState(claim)) {
-            StoragePathState.MISSING -> {
-                val absenceDurable = try {
-                    forceDirectoryDurable(chunksDirectory)
-                    true
-                } catch (error: Exception) {
-                    retiredCleanupFailed(error, failOnCleanupError)
-                }
-                if (!absenceDurable) {
-                    rememberRetiredRecordLocked(record)
-                    return false
-                }
-                retiredDeletionClaims.remove(record.id)
-                return finishRetiredRecordMarkerLocked(record, failOnCleanupError)
+        override fun applyAsInt(step: Int): Int = when (Retirement.entries[step]) {
+            Retirement.PINNED -> durableSaveProtectsLocked(original).code()
+            Retirement.DEFER -> { deferDurablyPinnedRetirementLocked(record); 1 }
+            Retirement.RECOVER -> { retryRecoveryPreservationCommitLocked(); 1 }
+            Retirement.PENDING_MARKER -> (record.id in retirementTombstoneDurabilityPending).code()
+            Retirement.FORCE_MARKER -> force(retiredDirectory)
+            Retirement.CLEAR_BARRIER -> { retirementTombstoneDurabilityPending.remove(record.id); 1 }
+            Retirement.EXISTING_CLAIM -> { pending = retiredDeletionClaims[record.id]; (pending != null).code() }
+            Retirement.FORCE_CHUNKS -> force(chunksDirectory)
+            Retirement.SOURCE_STATE -> storagePathState(record.file).ordinal
+            Retirement.REGULAR -> record.file.isFile.code()
+            Retirement.PROOF -> proof(record.file, false)
+            Retirement.PRESERVE_SOURCE -> preserveSource()
+            Retirement.ACQUIRE -> acquire()
+            Retirement.INVALIDATE -> { invalidateChunkHeaderCache(claim); invalidateChunkHeaderCache(original); 1 }
+            Retirement.CLAIM_STATE -> storagePathState(claim).ordinal
+            Retirement.CLAIM_PROOF -> proof(claim, true)
+            Retirement.UNLINK -> deleteClaimedChunkDurablyLocked(claim, strict, original).code()
+            Retirement.PRESERVE_CLAIM -> moveClaimedChunkToPreservedLocked(claim, record.file.name,
+                "retired-delete-race", strict).code()
+            Retirement.FORGET_CLAIM -> { retiredDeletionClaims.remove(record.id); 1 }
+            Retirement.REMOVE_MARKER -> deleteRetirementTombstoneLocked(record.id, strict).code()
+            Retirement.RELEASE -> {
+                retiredById.remove(record.id)
+                eligibleRetiredById.remove(record.id)
+                durablePinBlockedRetiredIds.remove(record.id)
+                1
             }
-            StoragePathState.UNAVAILABLE -> {
-                rememberRetiredRecordLocked(record)
-                return retiredCleanupFailed(IOException("Unable to inspect retired chunk ${record.id}"), failOnCleanupError)
-            }
-            StoragePathState.PRESENT -> Unit
+            Retirement.REMEMBER -> { rememberRetiredRecordLocked(record); 1 }
+            Retirement.UNAVAILABLE -> retiredCleanupFailed(IOException("Unable to inspect retired chunk ${record.id}"), strict).code()
+            Retirement.NOT_REGULAR -> retiredCleanupFailed(IOException("Retired chunk is not a regular file: ${record.id}"), strict).code()
         }
-
-        val claimedIdentity = try {
-            verifiedRetiredChunkIdentityLocked(record, claim)
-        } catch (error: IOException) {
-            if (failOnCleanupError) throw error
-            null
-        } catch (error: SecurityException) {
-            if (failOnCleanupError) throw error
-            null
-        }
-        val removedSafely = if (
-            claimedIdentity != null &&
-            sameFileObjectAcrossRename(pendingClaim.expectedIdentity, claimedIdentity)
-        ) {
-            deleteClaimedChunkDurablyLocked(claim, failOnCleanupError, File(chunksDirectory, record.id.toString()))
-        } else {
-            moveClaimedChunkToPreservedLocked(
-                claim = claim,
-                originalName = record.file.name,
-                reason = "retired-delete-race",
-                failOnCleanupError = failOnCleanupError,
-            )
-        }
-        if (!removedSafely) {
-            rememberRetiredRecordLocked(record)
-            return false
-        }
-        retiredDeletionClaims.remove(record.id)
-        return finishRetiredRecordMarkerLocked(record, failOnCleanupError)
     }
 
     private fun verifiedRetiredChunkIdentityLocked(
@@ -3576,37 +3348,6 @@ internal class PersistentAudioChunkStore internal constructor(
         val afterIdentity = resolveFileIdentity(file)
         if (afterIdentity.isBlank() || !fileIdentityMatches(beforeIdentity, afterIdentity)) return null
         return afterIdentity
-    }
-
-    private fun preserveChangedRetiredChunkLocked(record: ChunkRecord, failOnCleanupError: Boolean): Boolean {
-        val preserved = try {
-            preserveUnrecognizedChunkLocked(record.file, "retired-changed")
-            true
-        } catch (error: Exception) {
-            rememberRetiredRecordLocked(record)
-            if (failOnCleanupError || rootDirectoryDurabilityPending || pendingRecoveryPreservationCommit != null) throw error
-            false
-        }
-        if (!preserved) {
-            rememberRetiredRecordLocked(record)
-            return false
-        }
-        return finishRetiredRecordMarkerLocked(record, failOnCleanupError)
-    }
-
-    private fun finishRetiredRecordMarkerLocked(record: ChunkRecord, failOnCleanupError: Boolean): Boolean {
-        val markerDeletedDurably = deleteRetirementTombstoneLocked(record.id, failOnCleanupError)
-        if (markerDeletedDurably) {
-            retiredById.remove(record.id)
-            eligibleRetiredById.remove(record.id)
-            durablePinBlockedRetiredIds.remove(record.id)
-        } else {
-            // The PCM is already durably absent, but the marker-removal barrier is not. Keep
-            // owning this retired id so checkpoint/close retries the marker cleanup and chunk-id
-            // reuse cannot race an old tombstone that may reappear after a crash.
-            rememberRetiredRecordLocked(record)
-        }
-        return markerDeletedDurably
     }
 
     private fun retryRetiredDeletesLocked(force: Boolean = false) {
@@ -3712,32 +3453,23 @@ internal class PersistentAudioChunkStore internal constructor(
     private fun writeMutableChunkSlot(
         record: ChunkRecord,
         access: RandomAccessFile? = null,
-        forceToDisk: Boolean,
     ) {
         requireUnpinnedMutationLocked(record.file)
-        val previousGeneration = record.headerGeneration
-        val nextGeneration = if (previousGeneration == Long.MAX_VALUE) 1L else previousGeneration + 1L
-        val bytes = chunkSlotBytes
-        val slotOffset = CaptureWriter.encodeChunkSlot(
-            bytes, nextGeneration, record.state.code.toInt(), record.payloadChecksum, record.payloadBytes, record.sampleFrames,
-        )
-        if (slotOffset < 0) throw IOException("Unable to encode chunk checkpoint")
-        record.headerGeneration = nextGeneration
+        val previous = record.headerGeneration
+        val slot = CaptureWriter.advanceSlot(chunkSlotBytes, previous, record.state.code.toInt(),
+            record.payloadChecksum, record.payloadBytes, record.sampleFrames)
+        if (slot < 0) throw IOException("Unable to encode chunk checkpoint")
+        record.headerGeneration = readLongLE(chunkSlotBytes, 0)
+        fun write(file: RandomAccessFile) {
+            file.seek(slot.toLong())
+            file.write(chunkSlotBytes)
+            if (access != null) file.seek(record.payloadOffsetBytes + record.payloadBytes)
+            mutableSlotSync(file.fd)
+        }
         try {
-            if (access != null) {
-                access.seek(slotOffset.toLong())
-                access.write(bytes)
-                access.seek(record.payloadOffsetBytes + record.payloadBytes)
-                if (forceToDisk) mutableSlotSync(access.fd)
-            } else {
-                RandomAccessFile(record.file, "rw").use { opened ->
-                    opened.seek(slotOffset.toLong())
-                    opened.write(bytes)
-                    if (forceToDisk) mutableSlotSync(opened.fd)
-                }
-            }
+            if (access != null) write(access) else RandomAccessFile(record.file, "rw").use { write(it) }
         } catch (error: Exception) {
-            record.headerGeneration = previousGeneration
+            record.headerGeneration = previous
             throw error
         }
     }
@@ -3898,7 +3630,7 @@ internal class PersistentAudioChunkStore internal constructor(
         } while (first < recordCount)
     }
 
-    private fun readIndex(file: File, supersedeGeneration: Long? = null): LoadedIndex? {
+    private fun readIndex(file: File, supersedeGeneration: Long? = null): ByteArray? {
         val observation = observeStoragePath(file)
         when (observation.state) {
             StoragePathState.MISSING -> return null
@@ -3925,7 +3657,6 @@ internal class PersistentAudioChunkStore internal constructor(
         return try {
             FileInputStream(file).use { input ->
                 CaptureWriter.readIndex(ChunkIndexInput(input, file.name), fileLength.toInt(), supersedeGeneration ?: -1L)
-                    ?.let(::LoadedIndex)
             }
         } catch (error: FileNotFoundException) {
             if (storagePathState(file) == StoragePathState.MISSING) return null
@@ -4031,7 +3762,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val CHUNK_SLOT_BYTES = 40
         private const val CHUNK_PAYLOAD_BYTES = 1024 * 1024
         private const val MAX_CHANNEL_COUNT = 2
-        private const val UINT32_HALF_RANGE = 0x8000_0000L
         private const val MAX_RETIREMENT_TOMBSTONE_BYTES = 256
 
         private const val INDEX_WRITE_BLOCK_BYTES = 64 * 1024
@@ -4043,10 +3773,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private fun sampleFormatCode(format: PcmSampleFormat): Int = format.storageCode.toInt()
 
         private fun sampleFormatFromCode(code: Int): PcmSampleFormat? = PcmSampleFormat.fromStorageCode(code)
-
-        private fun unsignedDistance(from: UInt, to: UInt): Long {
-            return (to.toLong() - from.toLong()) and 0xffff_ffffL
-        }
 
         private fun safeAdd(a: Long, b: Long): Long {
             return if (b > 0L && a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b

@@ -26,6 +26,7 @@ JNI_SLOT(GetMethodID, 33);
 JNI_SLOT(CallObjectMethodA, 36);
 JNI_SLOT(CallBooleanMethodA, 39);
 JNI_SLOT(CallIntMethodA, 51);
+JNI_SLOT(CallLongMethodA, 54);
 JNI_SLOT(CallVoidMethodA, 63);
 JNI_SLOT(GetFieldID, 94);
 JNI_SLOT(GetObjectField, 95);

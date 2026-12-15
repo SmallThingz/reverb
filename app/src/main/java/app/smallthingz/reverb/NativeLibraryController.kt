@@ -103,9 +103,10 @@ internal class NativeLibraryController(
     private val localTrimBusyOwners = mutableMapOf<Any, String>()
     private var localTrimBusyIds = emptySet<String>()
     private val deletionState = LibraryDeletionState()
-    private var checkingDeletionConsent by observed(false)
-    private var leftDuringDeletionCheck = false
-    private var awaitingDeletionPrompt by observed(false)
+    private var consent = 0
+    private val checkingDeletionConsent get() = consent and 1 != 0
+    private val leftDuringDeletionCheck get() = consent and 2 != 0
+    private val awaitingDeletionPrompt get() = consent and 4 != 0
     private var deletionPlaybackTargets = emptyList<RecordingEntity>()
     private var renameRecording by observed<RecordingEntity?>(null)
     private var infoRecording by observed<RecordingEntity?>(null)
@@ -270,72 +271,58 @@ internal class NativeLibraryController(
     private fun launchInitialEffect(initialRecordings: List<RecordingEntity>) {
         initialEffect?.cancel()
         initialEffect = scope.launch {
-        val safeInitialRecordings = librarySnapshotWithoutWaveformTrust(initialRecordings)
-        if (pendingDeletions.isEmpty() &&
-            safeInitialRecordings != librarySnapshotWithoutWaveformTrust(recordings)
-        ) {
-            // Parent snapshots are catalog-only until this Library session itself has completed
-            // storage reconciliation. Keep metadata for the fast first paint, but do not trust a
-            // derived waveform cache merely because its stored revision matches stale metadata.
+            if (pendingDeletions.isNotEmpty()) return@launch
+            val rows = librarySnapshotWithoutWaveformTrust(initialRecordings)
             val previous = recordings
-            // An empty catalog snapshot cannot erase rows while its storage is unavailable.
-            if (safeInitialRecordings.isNotEmpty() || recordings.isEmpty()) {
-                recordings = safeInitialRecordings
-            }
+            val plan = metadataPlan(rows, rows == librarySnapshotWithoutWaveformTrust(previous))
+            if (plan == 0) return@launch
+            if (plan and 1 != 0) recordings = rows
             stepCatalog(2)
             reconcileCatalog(previous, recordings)
             if (input.active) refresh(showSpinner = false)
         }
-    
-        }
     }
+
+    private fun metadataPlan(rows: List<RecordingEntity>, unchanged: Boolean = false) =
+        LibraryRouter.route(0x4c420023, (if (rows.isEmpty()) 1 else 0) or
+            (if (recordings.isEmpty()) 2 else 0) or (if (unchanged) 4 else 0))
+
     private fun launchActiveEffect(active: Boolean) {
         activeEffect?.cancel()
         activeEffect = scope.launch {
-        if (!active) {
-            // A hidden retained Library no longer has current storage proof. Preserve cheap
-            // catalog metadata, but revoke waveform-cache trust before the next visible session.
-            recordings = librarySnapshotWithoutWaveformTrust(recordings)
-            stepCatalog(3)
-            refreshQueue.dropPending()
-            // The Library stays composed behind the home screen. Invalidate any storage refresh
-            // launched by the previous visible session so it cannot mutate retained UI state
-            // after close or leave a spinner owned by an obsolete generation stuck on reopen.
-            refreshGeneration.invalidate()
-            retireShareRequest()
-            contextMenuRecordingId = null
-            selectedIds.clear()
-            syncSelectionActive()
-            renameRecording = null
-            infoRecording = null
-            setExpandedRecording(null)
-            clearUndoNotice()
-            return@launch
-        }
-        if (!hasLoaded) {
-            try {
-                val known = RecordingRepository.listKnownMetadata(context)
-                if (known.isNotEmpty() || recordings.isEmpty()) recordings = known
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // A local catalog read failure is not an authoritative empty Library. Keep the
-                // last known rows and leave first-load pending; the scheduled reconciliation
-                // below owns user-visible failure reporting if storage is still unavailable.
+            val work = LibraryRouter.route(0x4c420024, (if (active) 1 else 0) or (if (hasLoaded) 2 else 0))
+            if (work and 1 != 0) {
+                // A retained hidden screen loses storage proof, not catalog rows.
+                recordings = librarySnapshotWithoutWaveformTrust(recordings)
+                stepCatalog(3)
+                refreshQueue.dropPending()
+                refreshGeneration.invalidate()
+                retireShareRequest()
+                dismissMenu()
+                clearSelection()
+                dismissRename()
+                dismissInfo()
+                setExpandedRecording(null)
+                clearUndoNotice()
+                return@launch
             }
-        }
-
-        stepCatalog(4)
-
-        // Guarantee a first frame from the local DB before any SAF/filesystem work.
-        // Parent snapshots and pull-to-refresh requests wait here too, so they cannot start
-        // an eager scan followed by a duplicate first-entry scan.
-        frames.withFrameNanos { }
-        delay(250L)
-        refresh(showSpinner = admitFirstRefresh())
-    
+            if (work and 2 != 0) {
+                try {
+                    val known = RecordingRepository.listKnownMetadata(context)
+                    if (metadataPlan(known) and 1 != 0) recordings = known
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A catalog read failure is not an authoritative empty Library.
+                }
+            }
+            stepCatalog(4)
+            frames.withFrameNanos { }
+            delay((work ushr 2).toLong())
+            refresh(showSpinner = admitFirstRefresh())
         }
     }
+
     private fun installLifecycle(active: Boolean) {
         if (closed) return
         var observerInstalled = false
@@ -347,7 +334,7 @@ internal class NativeLibraryController(
             }
             if (event == Lifecycle.Event.ON_RESUME) shareDelivery[0]?.foregroundChanged()
             if (active && observerInstalled && event == Lifecycle.Event.ON_RESUME) refresh(showSpinner = false)
-            if (event == Lifecycle.Event.ON_STOP && !awaitingDeletionPrompt && (checkingDeletionConsent || pendingDeletions.isNotEmpty())) {
+            if (event == Lifecycle.Event.ON_STOP && consentStep(16, pendingDeletions.isNotEmpty()) and 512 != 0) {
                 val failure = closePreservingPrimaryFailure(null) { clearUndoNotice() }
                 closePreservingPrimaryFailure(failure, ::commitPendingDeletionsInBackground)?.let { throw it }
             }
@@ -466,79 +453,65 @@ internal class NativeLibraryController(
         expandedRecordingOwner?.recordingId?.let(::isLocallyBusy) == true
 
     fun isCurrentPlaybackOwner(owner: InlinePlaybackRowOwner) = !closed && input.active && expandedRecordingOwner === owner
-    private fun pendingSaveOwns(recording: RecordingEntity): Boolean =
-        recordingOwnedByPendingSave(recording, pendingSaveOutputIdentities(DurableSaveJobs.state.value))
+    // Reuse the published index only for that exact StateFlow value. A batch
+    // reads a live index even if the main-thread collector is still queued.
+    private fun liveOutputs(jobs: List<PendingSave> = DurableSaveJobs.state.value) =
+        if (jobs === pendingSaves) pendingOutputIdentities else pendingSaveOutputIdentities(jobs)
+
+    private fun pendingSaveOwns(recording: RecordingEntity) = recordingOwnedByPendingSave(recording, liveOutputs())
+
     private fun actionableCatalogRows(rows: List<RecordingEntity>): List<RecordingEntity> {
-        val outputs = pendingSaveOutputIdentities(DurableSaveJobs.state.value)
+        val outputs = liveOutputs()
         return rows.filterNot { it.id in pendingDeletions || recordingOwnedByPendingSave(it, outputs) }
     }
     fun fallbackExpandedBack() = finishLibraryExpandedBack(expandedRecordingOwner,
         { input.active && selectedIds.isEmpty() && expandedRecordingOwner === it },
         { isLocallyBusy(it) || recordingMutations.isActive(it) }, { setExpandedRecording(null) })
 
-    // Row ownership stays on the UI thread; toggleSelection
-    // rechecks save ownership after callbacks.
+    // Synchronous Android effect adapter. Row identity never crosses JNI. A
+    // collapse may call back into selection, so TOGGLE obtains fresh facts.
     private fun routeGesture(recording: RecordingEntity, gesture: Int) {
+        val id = recording.id
         var flags = 0
         if (expandedTrimSaveInFlight()) flags = flags or 1
         if (renameRecording != null) flags = flags or 2
         if (infoRecording != null) flags = flags or 4
         if (pendingSaveOwns(recording)) flags = flags or 8
-        if (isLocallyBusy(recording.id)) flags = flags or 16
+        if (isLocallyBusy(id)) flags = flags or 16
         if (selectedIds.isNotEmpty()) flags = flags or 32
-        if (expandedRecordingOwner?.recordingId == recording.id) flags = flags or 64
-        when (val action = LibraryRouter.route(gesture, flags)) {
-            LibraryRouter.IGNORE -> return
-            LibraryRouter.DISMISS_INFO -> dismissInfo()
-            LibraryRouter.OPEN_MENU -> contextMenuRecordingId = recording.id
-            LibraryRouter.TOGGLE -> toggleSelection(recording)
-            LibraryRouter.CLOSE_EXPAND -> { dismissMenu(); setExpandedRecording(recording.id) }
-            LibraryRouter.CLOSE_COLLAPSE -> { dismissMenu(); setExpandedRecording(null) }
-            LibraryRouter.CLOSE_TOGGLE -> { dismissMenu(); toggleSelection(recording) }
-            LibraryRouter.CLOSE_COLLAPSE_TOGGLE -> { dismissMenu(); setExpandedRecording(null); toggleSelection(recording) }
-            LibraryRouter.CLOSE_COLLAPSE_SELECT -> {
-                dismissMenu()
-                setExpandedRecording(null)
-                selectedIds[recording.id] = recording
-                syncSelectionActive()
-            }
-            else -> error("Unknown Library action $action")
+        if (expandedRecordingOwner?.recordingId == id) flags = flags or 64
+        if (gesture == 5 && recordingMutations.isActive(id)) flags = flags or 128
+        if (gesture == 6 && recordingHasStableTrimIdentity(recording)) flags = flags or 256
+        if (id in selectedIds) flags = flags or 512
+        val work = LibraryRouter.route(0x4c420000 or gesture, flags)
+        if (work and 8 != 0) retireShareRequest(reportUndeliveredFailure = false)
+        if (work and 1 != 0) dismissMenu()
+        if (work and 2 != 0) contextMenuRecordingId = id
+        if (work and 4 != 0) dismissInfo()
+        if (work and 8 != 0) renameRecording = recording
+        if (work and 16 != 0) infoRecording = recording
+        if (work and 32 != 0) setExpandedRecording(null)
+        if (work and 64 != 0) setExpandedRecording(id)
+        if (work and 128 != 0) return toggleSelection(recording)
+        if (work and 768 != 0) {
+            if (work and 4096 != 0) cancelPlaybackRestore()
+            if (work and 512 != 0) selectedIds.remove(id) else selectedIds[id] = recording
+            syncSelectionActive()
         }
+        if (work and 1024 != 0) trimRequestRecordingId = id
+        if (work and 2048 != 0) showPassiveNotice(resources.getString(R.string.recording_unavailable), FeedbackTone.ERROR)
     }
 
     fun activate(recording: RecordingEntity) = routeGesture(recording, LibraryRouter.TAP)
     fun leadingLongClick(recording: RecordingEntity) = routeGesture(recording, LibraryRouter.LEADING_HOLD)
     fun longClick(recording: RecordingEntity) = routeGesture(recording, LibraryRouter.HOLD)
     fun dismissMenu() { contextMenuRecordingId = null }
-    fun rename(recording: RecordingEntity) {
-        if (expandedTrimSaveInFlight() || pendingSaveOwns(recording)) return
-        retireShareRequest(reportUndeliveredFailure = false)
-        contextMenuRecordingId = null
-        infoRecording = null
-        renameRecording = recording
-        setExpandedRecording(null)
-    }
-    fun info(recording: RecordingEntity) {
-        // A menu callback may outlive its published enabled state. Check live ownership before
-        // collapsing any player/trim presentation or installing Info.
-        if (expandedTrimSaveInFlight() || renameRecording != null || pendingSaveOwns(recording) ||
-            recordingMutations.isActive(recording.id) || isLocallyBusy(recording.id)) return
-        contextMenuRecordingId = null
-        infoRecording = recording
-        setExpandedRecording(null)
-    }
-    fun share(recording: RecordingEntity) { contextMenuRecordingId = null; shareRecordings(listOf(recording)) }
-    fun shareSelection() = shareRecordings(selectedIds.values.toList())
-    fun trim(recording: RecordingEntity) {
-        if (expandedTrimSaveInFlight() || pendingSaveOwns(recording)) return
-        contextMenuRecordingId = null
-        if (!recordingHasStableTrimIdentity(recording)) {
-            showPassiveNotice(resources.getString(R.string.recording_unavailable), FeedbackTone.ERROR)
-        } else {
-            setExpandedRecording(recording.id)
-            trimRequestRecordingId = recording.id
-        }
-    }
+    fun rename(recording: RecordingEntity) = routeGesture(recording, 4)
+    fun info(recording: RecordingEntity) = routeGesture(recording, 5)
+    fun trim(recording: RecordingEntity) = routeGesture(recording, 6)
+    fun toggleSelection(recording: RecordingEntity): Unit = routeGesture(recording, 7)
+    fun share(recording: RecordingEntity) { dismissMenu(); shareRecordings(listOf(recording)) }
+    fun shareSelection() = shareRecordings(selectedIds.values)
     fun multiSelect(recording: RecordingEntity) = routeGesture(recording, LibraryRouter.SELECT_FROM_MENU)
     fun collapse() {
         if (!expandedTrimSaveInFlight()) setExpandedRecording(null)
@@ -673,14 +646,6 @@ internal class NativeLibraryController(
         input.callbacks.onSelectionActiveChange(selectedIds.isNotEmpty())
     }
 
-    fun toggleSelection(recording: RecordingEntity) {
-        if (expandedTrimSaveInFlight() || pendingSaveOwns(recording)) return
-        cancelPlaybackRestore()
-        if (selectedIds.containsKey(recording.id)) selectedIds.remove(recording.id)
-        else selectedIds[recording.id] = recording
-        syncSelectionActive()
-    }
-
     private fun reconcileCatalog(
         previousRows: List<RecordingEntity>?,
         rows: List<RecordingEntity>,
@@ -810,42 +775,24 @@ internal class NativeLibraryController(
                 finishScan(true)
                 val storedById = LibraryTargets(stored, selectedIds.keys, pendingDeletions.keys)
                 reconcileCatalog(previous, stored, storedById)
-                if (deletionState.committedInBackground) {
-                    // deleteInBackground owns failure reporting through the process feedback
-                    // queue before refresh can return. Refresh only reconciles the optimistic
-                    // Library transaction; do not render a second local error card for it.
-                    if (backgroundRevision != null && backgroundReceipt != null &&
-                        backgroundDeletionReceipt[0] === backgroundReceipt
-                    ) {
-                        deletionState.completeBackgroundCommit(backgroundRevision) {
-                            pendingDeletions.clear()
-                            backgroundDeletionReceipt[0] = null
-                        }
+                // A settled receipt or authoritative scan can retire only
+                // its own batch. A stop during planning freezes the snapshot.
+                val reconcile = LibraryRouter.route(0x4c420022, consent or
+                    (if (deletionState.committedInBackground) 8 else 0) or
+                    (if (backgroundRevision != null && backgroundReceipt != null &&
+                        backgroundDeletionReceipt[0] === backgroundReceipt) 16 else 0))
+                when (reconcile) {
+                    1 -> deletionState.completeBackgroundCommit(checkNotNull(backgroundRevision)) {
+                        pendingDeletions.clear()
+                        backgroundDeletionReceipt[0] = null
                     }
-                } else if (!(checkingDeletionConsent && leftDuringDeletionCheck)) {
-                    // The accepted stop handoff is waiting for its direct subset. Preserve its exact snapshot.
-                    var pendingTargetInvalidated = false
-                    pendingDeletions.keys.toList().forEach { id ->
-                        val requested = pendingDeletions[id]
-                        val updated = storedById[id]
-                        when {
-                            updated == null || requested == null -> pendingDeletions.remove(id)
-                            !sameRecordingActionTarget(requested, updated) -> {
-                                pendingDeletions.remove(id)
-                                pendingTargetInvalidated = true
-                            }
-                        }
-                    }
-                    if (pendingDeletions.isEmpty()) {
-                        deletionJob[0]?.cancel()
-                        deletionJob[0] = null
-                        deletionState.reconcileNoPendingTargets()
-                        clearUndoNotice()
-                        if (pendingTargetInvalidated) {
-                            showPassiveNotice(
-                                resources.getString(R.string.delete_error_changed),
-                                FeedbackTone.ERROR,
-                            )
+                    2 -> {
+                        val changed = pendingDeletions.reconcile(storedById, frozen = true)
+                        if (pendingDeletions.isEmpty()) {
+                            cancelDeadline()
+                            deletionState.reconcileNoPendingTargets()
+                            clearUndoNotice()
+                            if (changed) showPassiveNotice(resources.getString(R.string.delete_error_changed), FeedbackTone.ERROR)
                         }
                     }
                 }
@@ -872,16 +819,9 @@ internal class NativeLibraryController(
         val pending = pendingDeletions.values.toList()
         if (pending.isEmpty()) return
         val generation = refreshGeneration.invalidate()
-        var deleted = 0
-        var awaitingConsent = 0
-        var failed = false
-        var failureMessage = ""
-        val deletedTargets = mutableListOf<RecordingEntity>()
-        // Once the undo window has closed, the user's delete is committed. Keep both the physical
-        // identity-bound batch and its terminal optimistic-state reconciliation alive through
-        // panel/lifecycle disposal. A cancelled owner must not leave a completed attempt hidden in
-        // pendingDeletions after the irreversible delete phase has already run.
-        withContext(NonCancellable) {
+        // Release the exact optimistic snapshot only after publishing successful
+        // removals. An interrupted owner cannot strand either half of settlement.
+        var failureMessage = withContext(NonCancellable) {
             val result = try {
                 RecordingRepository.deleteBatch(context, pending)
             } catch (cancelled: CancellationException) {
@@ -892,36 +832,15 @@ internal class NativeLibraryController(
                         RecordingDeletionFailure(RecordingDeletionFailureReason.CATALOG_UNAVAILABLE, error)
                     })
             }
-            failed = result.cleanupFailed
-            awaitingConsent = result.consentIndices.size
-            failureMessage = recordingDeletionBatchFailureMessage(context, pending, result)
-            val targets = pending.iterator()
-            val outcomes = result.outcomes.iterator()
-            while (targets.hasNext() && outcomes.hasNext()) {
-                val recording = targets.next()
-                if (outcomes.next()) {
-                    deleted++
-                    deletedTargets += recording
-                }
-            }
-            // Remove successful rows before releasing the optimistic suppression. Failed exact
-            // targets then become visible again immediately, while successful deletes cannot
-            // flicker back during a cancelled/unavailable authoritative refresh. Identity-check
-            // pending entries so a newer reused ID could never be cleared by this older batch.
-            recordings = recordingsAfterForegroundDeletion(recordings, deletedTargets)
-            releaseCompletedForegroundDeletionTargets(pendingDeletions, pending)
+            val settled = settleLibraryBatch(recordings, pendingDeletions, pending, result) { recordings = it }
+            if (settled) null else recordingDeletionBatchFailureMessage(context, pending, result)
         }
-        val deletePhaseFailed = deletionBatchFailed(pending.size, deleted + awaitingConsent, failed)
         try {
-            val refreshed = if (deletePhaseFailed) {
-                RecordingRepository.refresh(context)
-            } else {
-                RecordingRepository.listKnownMetadata(context)
-            }
+            val refreshed = if (failureMessage == null) RecordingRepository.listKnownMetadata(context)
+                else RecordingRepository.refresh(context)
             if (refreshGeneration.isCurrent(generation)) {
-                recordings = if (!deletePhaseFailed && input.active) {
-                    // The cheap read supplies metadata. Only this active session's current rows
-                    // can supply an already-trusted waveform at the same content revision.
+                recordings = if (failureMessage == null && input.active) {
+                    // Metadata alone cannot establish trust in a derived waveform.
                     val currentById = recordings.associateBy { it.id }
                     refreshed.map { row ->
                         val current = currentById[row.id]
@@ -937,59 +856,43 @@ internal class NativeLibraryController(
                 } else {
                     refreshed
                 }
-                if (deletePhaseFailed) {
-                    catalogResult(true)
-                } else if (!hasLoaded) {
-                    refresh(showSpinner = false)
-                }
+                if (failureMessage != null) catalogResult(true)
+                else if (!hasLoaded) refresh(showSpinner = false)
             }
         } catch (cancelled: CancellationException) {
-            // Local Library UI may already be gone. Preserve failure feedback at process scope.
-            if (deletePhaseFailed) {
-                AppFeedbackCenter.post(
-                    failureMessage,
-                    FeedbackTone.ERROR,
-                )
-            }
+            failureMessage?.let { AppFeedbackCenter.post(it, FeedbackTone.ERROR) }
             throw cancelled
         } catch (error: Exception) {
             if (refreshGeneration.isCurrent(generation)) {
-                failed = true
-                val refreshFailure = actionableErrorMessage(context,
-                    resources.getString(R.string.delete_error_catalog), error)
-                failureMessage = if (deletePhaseFailed) "$failureMessage\n$refreshFailure" else refreshFailure
+                val reason = actionableErrorMessage(context, resources.getString(R.string.delete_error_catalog), error)
+                failureMessage = failureMessage?.let { "$it\n$reason" } ?: reason
                 catalogResult(false)
             }
         }
-        if (deletionBatchFailed(pending.size, deleted + awaitingConsent, failed)) {
-            if (input.active) {
-                showPassiveNotice(
-                    failureMessage,
-                    FeedbackTone.ERROR,
-                )
-            } else {
-                AppFeedbackCenter.post(
-                    failureMessage,
-                    FeedbackTone.ERROR,
-                )
-            }
-        }
+        failureMessage?.let { AppFeedbackCenter.post(it, FeedbackTone.ERROR) }
     }
 
-    fun commitPendingDeletionsInBackground() {
-        if (checkingDeletionConsent) {
-            leftDuringDeletionCheck = true
-            return
-        }
-        handOffPendingDeletions()
+    // Consent state is published before any effect (including enqueue) can
+    // re-enter. Exact targets and the process receipt remain platform leases.
+    private fun consentStep(event: Int, targets: Boolean = false): Int {
+        val plan = LibraryRouter.route(0x4c420000 or event,
+            consent or (if (closed) 8 else 0) or (if (targets) 16 else 0))
+        consent = plan and 7
+        if (plan and 1024 != 0) deletionPlaybackTargets = emptyList()
+        if (plan and 8 != 0) invalidate()
+        if (plan and 16 != 0) handOffPendingDeletions()
+        if (plan and 2048 != 0) refresh(showSpinner = false)
+        if (plan and 32 != 0) undoNotice?.let { startUndoDeadline(it.window) }
+        return plan
     }
+
+    fun commitPendingDeletionsInBackground() { consentStep(17) }
 
     private fun handOffPendingDeletions() {
         val revision = deletionState.handoffToBackground(pendingDeletions.isNotEmpty()) ?: return
         // A scan admitted before handoff cannot restore pre-delete rows after receipt settlement.
         refreshGeneration.invalidate()
-        deletionJob[0]?.cancel()
-        deletionJob[0] = null
+        cancelDeadline()
         val pending = pendingDeletions.values.toList()
         val receipt = submitBackgroundDeletion(context, pending)
         backgroundDeletionReceipt[0] = receipt
@@ -1029,18 +932,24 @@ internal class NativeLibraryController(
     }
 
     fun deleteRecordings(targets: Collection<RecordingEntity>) {
-        if (closed || !deletionState.acceptsRequest(checkingDeletionConsent, awaitingDeletionPrompt)) return
-        if (targets.any { isLocallyBusy(it.id) || recordingMutations.isActive(it.id) || pendingSaveOwns(it) }) return
-        val batch = targets.filterNot { it.id in pendingDeletions }
-        if (batch.isEmpty()) return
-        val checkConsent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && batch.any { it.storageType == RecordingStorageType.MEDIASTORE }
+        if (closed) return
+        val jobs = DurableSaveJobs.state.value
+        val outputs = liveOutputs(jobs)
+        val batch = ArrayList<RecordingEntity>(targets.size)
+        var facts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) 4 else 0
+        for (row in targets) {
+            if (isLocallyBusy(row.id) || recordingMutations.isActive(row.id) || recordingOwnedByPendingSave(row, outputs)) return
+            if (row.id in pendingDeletions) continue
+            batch.add(row)
+            if (row.storageType == RecordingStorageType.MEDIASTORE) facts = facts or 8
+        }
+        if (jobs !== DurableSaveJobs.state.value && hasPendingOutput(targets)) return
+        val plan = LibraryRouter.route(0x4c420020, facts or (if (batch.isNotEmpty()) 1 else 0) or
+            deletionState.trashFacts(checkingDeletionConsent, awaitingDeletionPrompt))
+        if (plan == 0) return
         cancelPlaybackRestore()
         batch.forEach(RecordingPlayback::stop)
-        if (!checkConsent) {
-            offerDeletionUndo(batch)
-        } else {
-            checkDeletionConsent(batch)
-        }
+        if (plan == 1) offerDeletionUndo(batch) else checkDeletionConsent(batch)
         if (closed) return
         if (batch.any { it.id == expandedRecordingOwner?.recordingId }) setExpandedRecording(null)
         clearSelection()
@@ -1049,12 +958,10 @@ internal class NativeLibraryController(
 
     private fun checkDeletionConsent(batch: List<RecordingEntity>) {
         deletionPlaybackTargets = batch
-        checkingDeletionConsent = true
-        leftDuringDeletionCheck = false
+        consentStep(18)
         // Keep the prior Undo token usable while permission checks run. Its deadline must not race
         // an arriving direct subset or expire behind the platform dialog.
-        deletionJob[0]?.cancel()
-        deletionJob[0] = null
+        cancelDeadline()
         val app = context.applicationContext
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -1062,37 +969,33 @@ internal class NativeLibraryController(
                     val plan = try {
                         planDeletion(app, batch)
                     } catch (error: Exception) {
-                        // A failed advisory check has no authority over the new targets. Settle the
-                        // earlier accepted Undo according to its own lifetime, even on cancellation.
-                        if (closed || leftDuringDeletionCheck) handOffPendingDeletions()
-                        else undoNotice?.let { startUndoDeadline(it.window) }
+                        consentStep(22)
                         if (error is CancellationException) throw error
                         showPassiveNotice(actionableErrorMessage(app, app.getString(R.string.delete_error_catalog), error),
                             FeedbackTone.ERROR)
                         return@withContext
                     }
                     val completion = if (plan.prompt.isEmpty()) null else {
-                        if (!closed) awaitingDeletionPrompt = true
-                        enqueueDeletionPrompt(plan.prompt)
+                        consentStep(19)
+                        try { enqueueDeletionPrompt(plan.prompt) } catch (error: Throwable) {
+                            consentStep(22)
+                            throw error
+                        }
                     }
                     try {
-                        if (closed || leftDuringDeletionCheck) {
-                            plan.undo.forEach { pendingDeletions[it.id] = it }
-                        } else if (plan.undo.isNotEmpty()) {
-                            offerDeletionUndo(plan.undo)
-                        } else if (completion == null) {
-                            undoNotice?.let { startUndoDeadline(it.window) }
-                        }
+                        val work = consentStep(20, plan.undo.isNotEmpty())
+                        if (work and 64 != 0) plan.undo.forEach { pendingDeletions[it.id] = it }
+                        if (work and 128 != 0) offerDeletionUndo(plan.undo)
                     } finally {
-                        // Publishing Undo can synchronously retire this owner after the check above.
-                        if (closed || leftDuringDeletionCheck) handOffPendingDeletions()
-                        deletionPlaybackTargets = plan.prompt.map { it.recording }
-                        if (!closed && completion != null) resumeUndoAfterPrompt(completion)
+                        // Publication may have synchronously closed the owner.
+                        if (consentStep(21) and 256 != 0) {
+                            deletionPlaybackTargets = plan.prompt.map { it.recording }
+                            resumeUndoAfterPrompt(checkNotNull(completion))
+                        }
                     }
                 }
             } finally {
-                if (!awaitingDeletionPrompt) deletionPlaybackTargets = emptyList()
-                checkingDeletionConsent = false
+                consentStep(23)
             }
         }
     }
@@ -1104,11 +1007,8 @@ internal class NativeLibraryController(
             lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
             val request = playbackRoute.request
             val needsFreshScan = request != null && deletionPlaybackTargets.any(request::matches)
-            deletionPlaybackTargets = emptyList()
             if (needsFreshScan) playbackRoute.invalidateProof()
-            awaitingDeletionPrompt = false
-            if (needsFreshScan) refresh(showSpinner = false)
-            undoNotice?.let { startUndoDeadline(it.window) }
+            consentStep(24, needsFreshScan)
         }
     }
 
@@ -1132,6 +1032,11 @@ internal class NativeLibraryController(
             showPassiveNotice(actionableErrorMessage(context, resources.getString(R.string.delete_error_catalog), error),
                 FeedbackTone.ERROR)
         }
+    }
+
+    private fun cancelDeadline() {
+        deletionJob[0]?.cancel()
+        deletionJob[0] = null
     }
 
     private fun startUndoDeadline(undoWindow: Long) {
@@ -1160,17 +1065,20 @@ internal class NativeLibraryController(
 
     fun undoDelete(undoWindow: Long) {
         if (!deletionState.undo(undoWindow, checkingDeletionConsent, leftDuringDeletionCheck)) return
-        deletionJob[0]?.cancel()
-        deletionJob[0] = null
+        cancelDeadline()
         pendingDeletions.clear()
         input.callbacks.onVisibleRecordingsChanged(actionableCatalogRows(recordings))
         clearUndoNotice(undoWindow)
         refresh(showSpinner = false)
     }
 
+    private fun hasPendingOutput(rows: Collection<RecordingEntity>): Boolean {
+        val outputs = liveOutputs()
+        return outputs.isNotEmpty() && rows.any { recordingOwnedByPendingSave(it, outputs) }
+    }
+
     fun shareRecordings(recordingsToShare: Collection<RecordingEntity>) {
-        if (recordingsToShare.any(::pendingSaveOwns)) return
-        if (recordingsToShare.isEmpty()) return
+        if (recordingsToShare.isEmpty() || hasPendingOutput(recordingsToShare)) return
         val targets = recordingsToShare.toList()
         val chooserTitle = resources.getString(
             if (targets.size == 1) R.string.share_recording_title
@@ -1250,8 +1158,9 @@ internal class NativeLibraryController(
     private class ObservedRecordingMap(private val changed: () -> Unit) : LinkedHashMap<String, RecordingEntity>() {
         // Iterator edits bypass overridden put/remove. Invalidate the frozen
         // selection once, before its synchronous owner callback, even on failure.
-        fun reconcile(current: LibraryTargets) {
-            if (isEmpty()) return
+        fun reconcile(current: LibraryTargets, frozen: Boolean = false): Boolean {
+            if (isEmpty()) return false
+            var replaced = false
             var dirty = false
             try {
                 val cursor = entries.iterator()
@@ -1259,9 +1168,10 @@ internal class NativeLibraryController(
                     val entry = cursor.next()
                     val next = current[entry.key]
                     if (next == null || !sameRecordingActionTarget(entry.value, next)) {
+                        if (next != null) replaced = true
                         cursor.remove()
                         dirty = true
-                    } else if (entry.value != next) {
+                    } else if (!frozen && entry.value != next) {
                         entry.setValue(next)
                         dirty = true
                     }
@@ -1269,6 +1179,7 @@ internal class NativeLibraryController(
             } finally {
                 if (dirty) changed()
             }
+            return replaced
         }
 
         override fun put(key: String, value: RecordingEntity): RecordingEntity? {

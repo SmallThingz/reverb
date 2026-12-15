@@ -1,6 +1,8 @@
 //! Inline waveform input, in milliseconds. Playback and file access remain
 //! platform-owned. No allocations on pointer movement. The same boundaries
 //! serve touch drags, fine seek and accessibility actions.
+pub mod inline;
+
 const PLAYHEAD: i32 = 0;
 const START: i32 = 1;
 const END: i32 = 2;

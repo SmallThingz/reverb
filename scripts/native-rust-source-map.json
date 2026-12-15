@@ -50,11 +50,13 @@
       ]
     },
     "src/main/java/app/smallthingz/reverb/FilesScreen.kt": {
-      "compiled_sha256": "bdd8e96c770cccc5cb7865608c2d8dd724cb50deddcbfa56d62f62df27b00d67",
+      "compiled_sha256": "6e18663ad85f9d07f0f8c62f6d595635adb5c8dae300262a88e13e1874d75ec1",
       "inverse": [
         [161, 286, "internal fun isLibraryDismissEdge(x: Float, width: Float): Boolean {\n    if (!x.isFinite() || !width.isFinite() || width <= 0f) return false\n    val edgeWidth = width * 0.13f\n    return x <= edgeWidth || x >= width - edgeWidth\n}\n"],
         [930, 930, "\ninternal fun shouldHandoffPendingDeletionsToBackground(\n    hasPending: Boolean,\n    committedInBackground: Boolean,\n    foregroundCommitInFlight: Boolean,\n): Boolean = hasPending && !committedInBackground && !foregroundCommitInFlight\n"],
-        [5945, 5945, "\ninternal fun libraryEmptyStateVisible(\n    hasLoaded: Boolean,\n    listEmpty: Boolean,\n    isRefreshing: Boolean,\n): Boolean = hasLoaded && listEmpty && !isRefreshing\n"]
+        [4689, 4940, ""],
+        [4967, 5016, "    if (successfullyDeleted.isEmpty()) return recordings\n    val deletedById = successfullyDeleted.associateBy { it.id }\n"],
+        [6124, 6124, "\ninternal fun libraryEmptyStateVisible(\n    hasLoaded: Boolean,\n    listEmpty: Boolean,\n    isRefreshing: Boolean,\n): Boolean = hasLoaded && listEmpty && !isRefreshing\n"]
       ]
     },
     "src/main/java/app/smallthingz/reverb/IncidentsBackMotion.kt": {

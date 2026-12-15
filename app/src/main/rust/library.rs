@@ -1,5 +1,5 @@
 //! Scalar-only UI ABI. The JVM owns row identities and executes the returned action.
-use reverb_ui::{Action::*, Gesture::*, Row};
+use reverb_ui::{library_controller, Action::*};
 
 // Android Settings has two subscriptions with different lifetimes. Only the
 // panel key survives an event; connection identity and the Job stay in Android.
@@ -147,27 +147,14 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture & !0x7ff == 0x4c43_0000 {
         return reverb_ui::library_chrome::project(flags, gesture & 0x7ff);
     }
-    let gesture = match gesture {
-        0 => Tap,
-        1 => LeadingHold,
-        2 => Hold,
-        3 => SelectFromMenu,
-        _ => return 0,
-    };
+    if gesture & !255 == 0x4c42_0000 {
+        return library_controller::route(gesture & 255, flags);
+    }
     if flags & !127 != 0 {
         return 0;
     }
-    let row = Row {
-        saving_trim: flags & 1 != 0,
-        renaming: flags & 2 != 0,
-        info_open: flags & 4 != 0,
-        pending_save: flags & 8 != 0,
-        locally_busy: flags & 16 != 0,
-        selecting: flags & 32 != 0,
-        expanded: flags & 64 != 0,
-    };
     // Stable wire values, never rely on the Rust discriminant.
-    match row.route(gesture) {
+    match library_controller::gesture(gesture, flags) {
         Ignore => 0,
         DismissInfo => 1,
         OpenMenu => 2,

@@ -55,16 +55,28 @@ internal fun settleCompletedBackgroundDeletion(
     // A missing outcome is unknown, not a failed or successful physical deletion.
     if (result.outcomes.size != attempted.size) return false
     return state.completeBackgroundCommit(revision) {
-        val deleted = LinkedHashMap<String, RecordingEntity>()
-        val targets = attempted.iterator()
-        val outcomes = result.outcomes.iterator()
-        while (targets.hasNext() && outcomes.hasNext()) {
-            val recording = targets.next()
-            if (outcomes.next()) deleted[recording.id] = recording
-        }
-        publishRecordings(recordings.filterNot { current ->
-            deleted[current.id]?.let { requested -> sameRecordingActionTarget(requested, current) } == true
-        })
-        releaseCompletedForegroundDeletionTargets(pending, attempted)
+        settleLibraryBatch(recordings, pending, attempted, result, publishRecordings)
     }
+}
+
+/** One identity index for either receipt owner, no intermediate success list. */
+internal fun settleLibraryBatch(
+    recordings: List<RecordingEntity>,
+    pending: MutableMap<String, RecordingEntity>,
+    attempted: List<RecordingEntity>,
+    result: RecordingDeletionBatchResult,
+    publish: (List<RecordingEntity>) -> Unit,
+): Boolean {
+    val deleted = LinkedHashMap<String, RecordingEntity>()
+    val targets = attempted.iterator()
+    val outcomes = result.outcomes.iterator()
+    while (targets.hasNext() && outcomes.hasNext()) {
+        val recording = targets.next()
+        if (outcomes.next()) deleted[recording.id] = recording
+    }
+    publish(recordingsAfterForegroundDeletion(recordings, deleted))
+    releaseCompletedForegroundDeletionTargets(pending, attempted)
+    val missing = deleted.size + result.consentIndices.size < attempted.size
+    return LibraryRouter.route(0x4c420021, (if (missing) 1 else 0) or
+        (if (result.cleanupFailed) 2 else 0) or (if (result.outcomes.size != attempted.size) 4 else 0)) == 0
 }

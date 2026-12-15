@@ -22,6 +22,30 @@ class ForegroundDeletionSettlementTest {
     )
 
     @Test
+    fun sharedReceiptProjectionPublishesExactResultsBeforeReleasingTheirLeases() {
+        val old = recording("/a", "old")
+        val replacement = old.copy(fileIdentity = "new")
+        val removed = recording("/b")
+        val prompt = recording("/c")
+        val batch = listOf(old, removed, prompt)
+        val result = RecordingDeletionBatchResult(listOf(true, true, false), false, consentIndices = setOf(2))
+        for (receipt in listOf(result, result.copy(cleanupFailed = true),
+                result.copy(outcomes = listOf(true, false, false)), result.copy(outcomes = listOf(true)))) {
+            val initial = listOf(replacement, removed, prompt)
+            val pending = batch.associateByTo(linkedMapOf()) { it.id }
+            pending[old.id] = replacement
+            var rows: List<RecordingEntity>? = null
+            val settled = settleLibraryBatch(initial, pending, batch, receipt) {
+                assertEquals(3, pending.size)
+                rows = it
+            }
+            assertEquals(result === receipt, settled)
+            assertEquals(mapOf(old.id to replacement), pending)
+            assertEquals(if (receipt.outcomes.getOrNull(1) == true) listOf(replacement, prompt) else initial, rows)
+        }
+    }
+
+    @Test
     fun newerRefreshReplacementSurvivesTerminalAndStaleFollowup() {
         val old = recording("/recordings/a.wav", "old-object")
         val replacement = old.copy(fileIdentity = "restored-object")

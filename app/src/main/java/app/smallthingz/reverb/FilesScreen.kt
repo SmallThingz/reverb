@@ -136,9 +136,13 @@ internal class RenameResultReceiver(
 internal fun recordingsAfterForegroundDeletion(
     recordings: List<RecordingEntity>,
     successfullyDeleted: Collection<RecordingEntity>,
+): List<RecordingEntity> = recordingsAfterForegroundDeletion(recordings, successfullyDeleted.associateBy { it.id })
+
+internal fun recordingsAfterForegroundDeletion(
+    recordings: List<RecordingEntity>,
+    deletedById: Map<String, RecordingEntity>,
 ): List<RecordingEntity> {
-    if (successfullyDeleted.isEmpty()) return recordings
-    val deletedById = successfullyDeleted.associateBy { it.id }
+    if (deletedById.isEmpty()) return recordings
     return recordings.filterNot { current ->
         deletedById[current.id]?.let { requested -> sameRecordingActionTarget(requested, current) } == true
     }

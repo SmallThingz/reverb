@@ -29,6 +29,18 @@ internal object RecordingMarkerWire {
     const val SESSION = 1
     const val REFERENCE = 2
     const val EXACT = 4
+    const val WRITE_FAILED = 1
+    const val PUBLISHED = 2
+    const val READ = 3
+    const val PROCESS_READ = 4
+    const val KNOWN_STOP = 5
+    const val REPLAY_TARGET = 1
+    const val WAKE = 4
+    external fun barrier(event: Int, state: Int = 0, proof: Int = 0): Int
+    external fun outage(facts: Int, pid: Int, start: Long, arm: Long, expected: Int, birth: Long, stopped: Long): Int
+    external fun offer(queue: Int, existing: LongArray, pid: Int, started: Long, proof: Long, boundary: Long = 0): Int
+    // Existing history followed by owner facts. Result indexes retain exact JVM object identities.
+    external fun history(rows: LongArray, count: Int, action: Int, argument: Long): IntArray?
     external fun matchIncident(
         leftKind: Int, leftPid: Int, leftStarted: Long, leftArmed: Long, leftOccurred: Long, leftObservation: Long,
         rightKind: Int, rightPid: Int, rightStarted: Long, rightArmed: Long, rightOccurred: Long, rightObservation: Long,

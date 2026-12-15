@@ -250,6 +250,9 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_writeP
     u8::from(write_process_state(env, stream, pid, started, owners).is_some())
 }
 
+#[path = "incident_plan.rs"]
+mod incident_plan;
+
 struct IncidentIdentity {
     kind: i32,
     pid: i32,
