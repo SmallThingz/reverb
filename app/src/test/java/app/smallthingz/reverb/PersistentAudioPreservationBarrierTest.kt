@@ -69,6 +69,58 @@ class PersistentAudioPreservationBarrierTest {
         assertArrayEquals(artifactBytes, target.readBytes())
     }
 
+    @Test fun uncertainNoOpRetainsTheObligationUntilProvedAndNeverOverwritesTheOriginal() = withRoot { root ->
+        val chunks = File(root, BUFFER_CHUNKS_FOLDER_NAME).apply { mkdirs() }
+        val unknown = File(chunks, "mystery.partial").apply { writeBytes(byteArrayOf(9, 1, 8)) }
+        val original = key(unknown)
+        val failure = IOException("move failed without a visible outcome")
+        var attempts = 0
+        var unavailable = true
+        PersistentAudioChunkStore(root,
+            preservationMove = { _, _ -> attempts++; throw failure },
+            preservationPathState = { if (unavailable) StoragePathState.UNAVAILABLE else storagePathState(it) },
+        ).use { store ->
+            val first = assertThrows(IOException::class.java) { store.hasData() }
+            assertSame(failure, first.cause)
+            assertEquals("Pending preserved audio identity changed; all artifacts retained",
+                assertThrows(IOException::class.java) { store.hasData() }.message)
+            assertEquals(1, attempts)
+            assertEquals(original, key(unknown))
+            unavailable = false
+            assertFalse(store.hasData())
+            assertEquals(2, attempts)
+            assertFalse(unknown.exists())
+            assertArrayEquals(byteArrayOf(9, 1, 8), File(root, "preserved").listFiles()!!.single().readBytes())
+        }
+    }
+
+    @Test fun copyFallbackPreservesReplacementOnClaimAndRetainsCommittedEvidenceOnSyncFailure() {
+        for (interrupt in listOf(false, true)) withRoot { root ->
+            val chunks = File(root, BUFFER_CHUNKS_FOLDER_NAME).apply { mkdirs() }
+            val unknown = File(chunks, "mystery.partial").apply { writeBytes(byteArrayOf(8, 7, 6)) }
+            val failure = IOException("claim barrier")
+            var committed = false
+            PersistentAudioChunkStore(root,
+                preservationMove = { _, _ -> throw IOException("rename not available") },
+                directorySync = { directory ->
+                    if (!committed && directory.name == "preserved" && directory.listFiles()!!.isNotEmpty()) {
+                        committed = true
+                        unknown.writeBytes(byteArrayOf(1, 2, 3))
+                    } else if (committed && interrupt && directory == chunks) throw failure
+                },
+            ).use { store ->
+                if (interrupt) assertSame(failure, assertThrows(IOException::class.java) { store.hasData() }.cause)
+                else assertFalse(store.hasData())
+                assertTrue(committed)
+                assertFalse(unknown.exists())
+                val preserved = File(root, "preserved").listFiles()!!
+                assertArrayEquals(byteArrayOf(8, 7, 6), preserved.single { ".unrecognized" in it.name }.readBytes())
+                val replacement = if (interrupt) chunks.listFiles()!!.single() else preserved.single { ".preserve-race" in it.name }
+                assertArrayEquals(byteArrayOf(1, 2, 3), replacement.readBytes())
+            }
+        }
+    }
+
     private fun key(file: File): Any = requireNotNull(
         Files.readAttributes(file.toPath(), BasicFileAttributes::class.java).fileKey(),
     ) { "Filesystem does not provide object identity: $file" }

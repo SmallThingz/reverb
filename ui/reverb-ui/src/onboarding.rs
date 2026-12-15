@@ -190,6 +190,88 @@ pub fn page(facts: i32) -> i32 {
         | (((enabled && interactive) as i32) << 7)
 }
 
+// Same permission bits as chrome, followed by the live draft. The high
+// bits in current describe changes to Android-owned editor/palette objects.
+const ONE_SHOT: i32 = 1 << 12;
+const LOOPING: i32 = 1 << 13;
+const OUTPUT: i32 = 1 << 14;
+const SKIP: i32 = 1 << 15;
+const AVAILABLE: i32 = 1 << 16;
+const VALID: i32 = 1 << 17;
+const CONTROLS: i32 = 1 << 18;
+const INPUT: i32 = 1 << 19;
+const EDITABLE: i32 = 1 << 20;
+const RESET: i32 = 1 << 21;
+const LEVEL: i32 = 1 << 22;
+const SILENCE: i32 = 1 << 23;
+const TICK: i32 = 1 << 24;
+
+/// Pack permissions, buffers, audio, then the predictive Back destination
+/// (1-based in bits 25..26) in one pass. No references to retained Views,
+/// offsets or editor contents cross the boundary. In the buffers byte, bits
+/// 5 and 6 carry the next toggle values instead of audio availability.
+pub fn retained_pages(previous: i32, current: i32) -> i32 {
+    let preview = (current >> 25) & 3;
+    let plan = |slot: i32| {
+        let index = if slot == 3 { preview - 1 } else { slot };
+        let interactive = if slot == 3 { 0 } else { INPUT };
+        let changed = (previous ^ current) & (!INPUT | interactive);
+        let mut flags = index;
+        // Slots not yet applied when a synchronous callback republishes.
+        if current & (RESET | (1 << (27 + slot))) != 0 || changed & (CONTROLS | INPUT) != 0 {
+            flags |= 4;
+        }
+        if current & CONTROLS != 0 {
+            flags |= 8;
+        }
+        if current & interactive != 0 {
+            flags |= 16;
+        }
+        let appearance = match index {
+            0 => 0xfff,
+            1 => ONE_SHOT | LOOPING,
+            _ => AVAILABLE | VALID,
+        };
+        if changed & appearance != 0 {
+            flags |= 256;
+        }
+        if index == 2 {
+            if current & AVAILABLE != 0 {
+                flags |= 32;
+            }
+            if current & OUTPUT != 0 {
+                flags |= 64;
+            }
+            if current & EDITABLE != 0 {
+                flags |= 128;
+            }
+            if current & LEVEL != 0 || changed & (AVAILABLE | OUTPUT) != 0 {
+                flags |= 512;
+            }
+            if current & SILENCE != 0 || changed & SKIP != 0 {
+                flags |= 1024;
+            }
+            if current & TICK != 0 && changed & SKIP == 0 {
+                flags |= 2048;
+            }
+        }
+        let mut result = page(flags);
+        if index == 0 && result & 1 != 0 {
+            // A permanent row's grant changes its title and trailing glyph
+            // leases without changing the set of rows or scroll position.
+            result |= 8;
+        } else if index == 1 {
+            result |= (!current & (ONE_SHOT | LOOPING)) >> 7;
+        }
+        result
+    };
+    let mut result = plan(0) | (plan(1) << 8) | (plan(2) << 16);
+    if preview != 0 {
+        result |= plan(3) << 24;
+    }
+    result
+}
+
 /// Activity-local first run and subsequent Home admission. No handles, global
 /// mutable state, system queries or callbacks. The host stores the low word before
 /// processing commands. An effect may synchronously deliver another event: never
@@ -474,6 +556,62 @@ mod tests {
         let review = advance(REVIEW_FILES, claimed);
         assert_eq!(advance(RETURN, review), review & !ACCEPTED);
         assert_eq!(advance(RETURN, advance(LEAVE, review)), 1 << ALL_FILES);
+    }
+
+    #[test]
+    fn every_permission_transition_reconciles_retained_and_preview_text() {
+        for bits in 0..=0xfff {
+            let old = bits | INPUT | CONTROLS;
+            let shown = old | (1 << 25);
+            assert_eq!(retained_pages(old, shown) & 0x1f1f1f1f, 0);
+            for bit in 0..12 {
+                let frame = retained_pages(old, shown ^ (1 << bit));
+                assert_eq!(frame & 0x1f1f1f1f, 0x19000009);
+                assert_eq!(frame & 0x808080, 0x808080);
+                assert!(frame >= 0); // preview never accepts actions
+            }
+        }
+    }
+
+    #[test]
+    fn retained_controls_follow_live_values_and_never_dispatch_from_preview() {
+        for buttons in [0, ONE_SHOT, LOOPING, ONE_SHOT | LOOPING] {
+            let old = INPUT | CONTROLS;
+            let now = old | buttons | (2 << 25);
+            let frame = retained_pages(old, now);
+            let next = ((!buttons >> 7) & 96) as u8;
+            assert_eq!((frame >> 8) as u8 & 224, next | 128);
+            assert_eq!((frame >> 24) as u8 & 224, next);
+            assert_eq!(retained_pages(now, now ^ INPUT) & 0x1f1f1f1f, 0x001f1119);
+            assert_eq!(retained_pages(now, now ^ CONTROLS) & 0x1f1f1f1f, 0x110f0109);
+            assert_eq!(retained_pages(now, now ^ CONTROLS) & 0x808080, 0);
+        }
+    }
+
+    #[test]
+    fn reentrant_bind_resets_only_unapplied_slots() {
+        let now = CONTROLS | (1 << 25);
+        for (pending, work) in [(14, 0x191f1100), (12, 0x191f0000), (8, 0x19000000), (0, 0)] {
+            assert_eq!(
+                retained_pages(now, now | (pending << 27)) & 0x1f1f1f1f,
+                work
+            );
+        }
+    }
+
+    #[test]
+    fn retained_audio_keeps_progress_live_and_rebuilds_only_impacted_rows() {
+        let base = CONTROLS | INPUT | EDITABLE | OUTPUT;
+        let audio = |change| (retained_pages(base, base ^ change) >> 16) as u8;
+        assert_eq!(audio(0), 224);
+        assert_eq!(audio(LEVEL), 234);
+        assert_eq!(audio(AVAILABLE), 235);
+        assert_eq!(audio(OUTPUT), 202);
+        assert_eq!(audio(VALID), 233);
+        assert_eq!(audio(SILENCE | TICK), 228);
+        assert_eq!(audio(SILENCE | TICK | SKIP), 236);
+        assert_eq!(audio(SILENCE | EDITABLE), 172);
+        assert_eq!(audio(RESET | SILENCE | TICK), 239);
     }
 
     #[test]

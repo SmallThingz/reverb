@@ -1,5 +1,8 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.ServiceWire.Start
+import app.smallthingz.reverb.ServiceWire.Work
+import app.smallthingz.reverb.ServiceWire.Expiry
 import app.smallthingz.reverb.CapturePolicy.InputEffect
 import app.smallthingz.reverb.CapturePolicy.Mutation.*
 import app.smallthingz.reverb.CapturePolicy.Terminal as TerminalEffect
@@ -77,7 +80,33 @@ internal object ServiceWire {
     external fun delivery(retiring: Boolean, ready: Boolean, pending: Boolean,
         sampledCommand: Long, liveCommand: Long, sampledExport: Long, liveExport: Long): Int
     external fun failureSuffix(previous: Int, depth: Int, equal: Int): Int
+    // Operation ordinals are mirrored in service_command.rs. All callbacks are synchronous.
+    enum class Start {
+        SAVE, RECOMPRESS, REMEMBER_ID, RELEASE_ID, APPLY, SETTINGS_ACTIVE, FOREGROUND_EXPORT,
+        EXPORT_ACTIVE, CLEAR_ACTIVE, RETENTION_ACTIVE, TILE, DEBUG_ENABLED, ENABLE, DEBUG,
+        ADMIT_MIC, PROMOTE_MIC, POST_MIC, SETTLE, STICKY,
+    }
+    enum class Work {
+        DESTROYING, COMMAND, DRAIN, PENDING, CAPTURE, EXPORT, CLEAR, SYNC, RECORDING, MIC, PUBLISHED_CLEAR,
+        PROMOTE_EXPORT, PROMOTE_CLEAR, REFRESH_CLEAR, IDLE, TIMED_OUT, LISTENING, ENABLED, BLOCKED,
+        DROP, MIC_AFTER_EXPORT, MIC_AFTER_CLEAR, MIC_WITH_EXPORT, COLD, START_EXPORT, START_CLEAR,
+        REFRESH_EXPORT, CAN_REFRESH_CLEAR, PROTECT_EXPORT, PROTECT_CLEAR,
+    }
+    enum class Idle { PROTECT, RETIRE, ACTIVE, DROP, SETTINGS, STOP }
+    enum class Expiry {
+        RETENTION, RETIRE, SYNC_FAILURE, CANCEL_EXPORT, CANCEL_CLEAR, UI, CLEAR_FAILED,
+        RETENTION_FAILED, DRAIN, DROP, STOP,
+    }
+    const val SETTLE = 0
+    const val FINISHED_EXPORT = 1
+    const val FINISHED_CLEAR = 2
+    const val BEGIN_EXPORT = 3
+    const val BEGIN_CLEAR = 4
     external fun start(action: String?, debug: Boolean): Int
+    external fun dispatch(action: String?, debug: Boolean, effects: java.util.function.IntPredicate): Boolean
+    external fun work(event: Int, effects: java.util.function.IntPredicate)
+    external fun idle(retention: Boolean, effects: java.util.function.IntPredicate)
+    external fun expire(timeout: Int, effects: java.util.function.IntPredicate)
     external fun timeout(listening: Boolean, enabled: Boolean, sync: Boolean): Int
     external fun status(previous: Int, supported: Boolean, current: Boolean, silenced: Int): Int
 }
@@ -2584,25 +2613,12 @@ open class ReverbService : Service() {
         }
         foregroundServiceTimedOut = false
         return try {
-            if (foregroundServiceTypes == 0) {
-                requireServiceStarted {
-                    startForegroundService(
-                        Intent(this, javaClass).setAction(ACTION_EXPORT_KEEPALIVE),
-                    )
-                }
-            }
-            if (exportShouldRefreshDataSyncNotification(foregroundServiceTypes)) {
-                promoteForeground(
-                    foregroundServiceTypesForWork(listening = false, exporting = true),
-                    exporting = true,
-                )
-            }
+            ServiceWire.work(ServiceWire.BEGIN_EXPORT, serviceWork)
             true
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to protect export with a foreground service", error)
             clearExportState(token)
-            val message = userFacingError(getString(R.string.save_failed), error)
-            finishExport(token, message, error)
+            finishExport(token, userFacingError(getString(R.string.save_failed), error), error)
             false
         }
     }
@@ -2634,64 +2650,73 @@ open class ReverbService : Service() {
     }
 
     private fun requestServiceStopWhenExportIdle() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { requestServiceStopWhenExportIdle() }
-            return
-        }
-        if (serviceDestroying || captureCommands.isActive() || knownStopDrainOwner != null) return
-        // Never acquire the intent I/O monitor on main. Stop at the first owner:
-        // even a cold recompression may finish before the pending restore.
-        val pending = serviceHasPendingCaptureInitializationLifetime(captureInitializationPending,
-            durableListeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked)
-        val capture = !pending && healthyCaptureLifetime()
-        val export = !pending && !capture && hasActiveExport()
-        val clear = !pending && !capture && !export && hasActiveBufferClear()
-        when (ForegroundPlan.settle(false, pending, capture, export, clear)) {
-            ForegroundPlan.Settlement.KEEP -> return
-            ForegroundPlan.Settlement.EXPORT -> ensureExportOnlyForegroundIfNeeded()
-            ForegroundPlan.Settlement.CLEAR -> ensureBufferClearOnlyForegroundIfNeeded()
-            ForegroundPlan.Settlement.IDLE -> settleIdleServiceLifetime(retentionMaintenanceState,
+        if (Looper.myLooper() == Looper.getMainLooper()) ServiceWire.work(ServiceWire.SETTLE, serviceWork)
+        else mainHandler.post { requestServiceStopWhenExportIdle() }
+    }
+
+    // No per-settlement captures or retained JNI handles. Never acquire the intent I/O
+    // monitor from main. Rust requests the next owner only if the previous one yielded.
+    private val serviceWork = java.util.function.IntPredicate { op ->
+        val effect = Work.entries[op]
+        when (effect) {
+            Work.DESTROYING -> return@IntPredicate serviceDestroying
+            Work.COMMAND -> return@IntPredicate captureCommands.isActive()
+            Work.DRAIN -> return@IntPredicate knownStopDrainOwner != null
+            Work.PENDING -> return@IntPredicate serviceHasPendingCaptureInitializationLifetime(captureInitializationPending,
+                durableListeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked)
+            Work.CAPTURE -> return@IntPredicate healthyCaptureLifetime()
+            Work.EXPORT -> return@IntPredicate hasActiveExport()
+            Work.CLEAR -> return@IntPredicate hasActiveBufferClear()
+            Work.SYNC -> return@IntPredicate foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC != 0
+            Work.RECORDING -> return@IntPredicate state == STATE_LISTENING && durableListeningIntentEnabled
+            Work.MIC -> return@IntPredicate foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
+            Work.PUBLISHED_CLEAR -> return@IntPredicate foregroundPublication.hasPublishedBufferClear(foregroundServiceTypes)
+            Work.PROMOTE_EXPORT, Work.PROMOTE_CLEAR, Work.REFRESH_CLEAR -> switchForegroundWork(effect)
+            Work.IDLE -> settleIdleServiceLifetime(retentionMaintenanceState,
                 ::ensureRetentionMaintenanceOnlyForegroundIfNeeded, settingsRuntimeLifetime::isActive,
                 ::stopForegroundTracked, { stopSelf() })
+            Work.TIMED_OUT -> return@IntPredicate foregroundServiceTimedOut
+            Work.LISTENING -> return@IntPredicate state == STATE_LISTENING
+            Work.ENABLED -> return@IntPredicate durableListeningIntentEnabled
+            Work.BLOCKED -> return@IntPredicate foregroundStartBlocked
+            Work.DROP -> stopForegroundTracked()
+            Work.MIC_AFTER_EXPORT, Work.MIC_AFTER_CLEAR, Work.MIC_WITH_EXPORT -> {
+                val exporting = effect == Work.MIC_WITH_EXPORT
+                try {
+                    promoteForeground(foregroundServiceTypesForWork(true, exporting), exporting)
+                } catch (error: RuntimeException) {
+                    val work = if (effect == Work.MIC_AFTER_EXPORT) "export" else "buffer Clear"
+                    Log.e(TAG, "Unable to restore microphone foreground state after $work", error)
+                }
+            }
+            Work.COLD -> return@IntPredicate foregroundServiceTypes == 0
+            Work.START_EXPORT, Work.START_CLEAR -> requireServiceStarted {
+                val action = if (effect == Work.START_EXPORT) ACTION_EXPORT_KEEPALIVE else ACTION_BUFFER_CLEAR_KEEPALIVE
+                startForegroundService(Intent(this, javaClass).setAction(action))
+            }
+            Work.REFRESH_EXPORT -> return@IntPredicate exportShouldRefreshDataSyncNotification(foregroundServiceTypes)
+            Work.CAN_REFRESH_CLEAR -> return@IntPredicate clearShouldRefreshDataSyncNotification(foregroundServiceTypes, hasActiveExport())
+            Work.PROTECT_EXPORT, Work.PROTECT_CLEAR -> promoteDataSync(effect == Work.PROTECT_EXPORT)
         }
+        true
     }
 
-    private fun ensureExportOnlyForegroundIfNeeded() {
-        if (serviceDestroying || !hasActiveExport()) return
-        if ((foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0) return
-        try {
-            promoteForeground(
-                foregroundServiceTypesForWork(listening = false, exporting = true),
-                exporting = true,
-            )
-        } catch (error: RuntimeException) {
-            // Keep the existing foreground state if Android refuses a type transition.
-            // The export remains protected rather than being destroyed with the service.
-            Log.e(TAG, "Unable to switch foreground service to export mode", error)
-            reportError(userFacingError(getString(R.string.save_failed), error))
-        }
+    private fun promoteDataSync(exporting: Boolean) {
+        promoteForeground(foregroundServiceTypesForWork(false, exporting, !exporting), exporting, !exporting)
     }
 
-    private fun ensureBufferClearOnlyForegroundIfNeeded() {
-        if (serviceDestroying || !hasActiveBufferClear()) return
-        if (
-            state == STATE_LISTENING &&
-            durableListeningIntentEnabled &&
-            foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
-        ) {
-            return
-        }
-        val hasDataSyncLifetime = (foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0
-        if (foregroundPublication.hasPublishedBufferClear(foregroundServiceTypes)) return
+    private fun switchForegroundWork(effect: Work) {
+        val exporting = effect == Work.PROMOTE_EXPORT
         try {
-            promoteForeground(foregroundServiceTypesForWork(listening = false, exporting = false, clearing = true),
-                exporting = false, clearing = true)
+            promoteDataSync(exporting)
         } catch (error: RuntimeException) {
-            Log.e(TAG, "Unable to switch foreground service to buffer-clear mode", error)
-            if (hasDataSyncLifetime) return
-            reportError(userFacingError(getString(R.string.clear_buffer_failed), error))
-            if (requestBufferClearCancellation(ClearPlan.PLATFORM) && !appUiForeground) {
-                AppFeedbackCenter.post(actionableErrorMessage(this@ReverbService, getString(R.string.clear_buffer_failed), error), FeedbackTone.ERROR)
+            val work = if (exporting) "export" else "buffer-clear"
+            Log.e(TAG, "Unable to switch foreground service to $work mode", error)
+            // A previously promoted Clear retains protection on failed refresh.
+            if (effect == Work.REFRESH_CLEAR) return
+            reportError(userFacingError(getString(if (exporting) R.string.save_failed else R.string.clear_buffer_failed), error))
+            if (!exporting && requestBufferClearCancellation(ClearPlan.PLATFORM) && !appUiForeground) {
+                AppFeedbackCenter.post(actionableErrorMessage(this, getString(R.string.clear_buffer_failed), error), FeedbackTone.ERROR)
             }
         }
     }
@@ -2752,25 +2777,7 @@ open class ReverbService : Service() {
 
     private fun refreshForegroundAfterWork(exportEnded: Boolean) {
         mainHandler.post {
-            if (serviceDestroying) return@post
-            val stillActive = if (exportEnded) hasActiveExport() else hasActiveBufferClear()
-            if (stillActive) return@post
-            when (CapturePolicy.restoreForeground(exportEnded, foregroundServiceTimedOut,
-                state == STATE_LISTENING, durableListeningIntentEnabled, foregroundStartBlocked)) {
-                CapturePolicy.DROP_FOREGROUND -> stopForegroundTracked()
-                CapturePolicy.RESTORE_MIC -> {
-                    val exporting = !exportEnded && hasActiveExport()
-                    try {
-                        promoteForeground(foregroundServiceTypesForWork(listening = true, exporting = exporting),
-                            exporting = exporting)
-                    } catch (error: RuntimeException) {
-                        val work = if (exportEnded) "export" else "buffer Clear"
-                        Log.e(TAG, "Unable to restore microphone foreground state after $work", error)
-                    }
-                }
-                // Overlapping work retains its own started/foreground lifetime.
-                else -> requestServiceStopWhenExportIdle()
-            }
+            ServiceWire.work(if (exportEnded) ServiceWire.FINISHED_EXPORT else ServiceWire.FINISHED_CLEAR, serviceWork)
         }
     }
 
@@ -4503,28 +4510,7 @@ open class ReverbService : Service() {
         if (serviceDestroying || !bufferClearOperationIsCurrent(operation)) return false
         foregroundServiceTimedOut = false
         return try {
-            if (foregroundServiceTypes == 0) {
-                requireServiceStarted {
-                    startForegroundService(
-                        Intent(this, javaClass).setAction(ACTION_BUFFER_CLEAR_KEEPALIVE),
-                    )
-                }
-            }
-            if (clearShouldRefreshDataSyncNotification(
-                    foregroundServiceTypes = foregroundServiceTypes,
-                    exportActive = hasActiveExport(),
-                )
-            ) {
-                promoteForeground(
-                    foregroundServiceTypesForWork(
-                        listening = false,
-                        exporting = false,
-                        clearing = true,
-                    ),
-                    exporting = false,
-                    clearing = true,
-                )
-            }
+            ServiceWire.work(ServiceWire.BEGIN_CLEAR, serviceWork)
             true
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to protect buffer Clear with a foreground service", error)
@@ -4977,73 +4963,77 @@ open class ReverbService : Service() {
             get() = this@ReverbService
     }
 
-    // Start callbacks only observe published intent; Clear may own its mutation lock during fsync.
-    // Command commits and the shutdown durability barrier retain their existing lock ownership.
-    private fun retainedCaptureStartMode(): Int = retainedCaptureServiceStartMode(
-        durableListeningIntentEnabled, foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked,
-    )
-
     @SuppressLint("InlinedApi")
-    override fun onStartCommand(
-        intent: Intent?,
-        flags: Int,
-        startId: Int,
-    ): Int {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         BootResumeNotification.discoverExistingNotice(this)
-        // A short-lived command updates Android's restart policy too. Read the
-        // volatile durable intent only after effects, never its storage monitor.
-        when (val command = ServiceWire.start(intent?.action, isDebuggableBuild())) {
-            ServiceWire.QUICK_SAVE -> startQuickSave(checkNotNull(intent))
-            ServiceWire.RECOMPRESS -> {
-                checkNotNull(intent)
-                recompressRecording(intent.getStringExtra(EXTRA_RECORDING_ID).orEmpty(),
-                    intent.getStringExtra(EXTRA_RECORDING_IDENTITY).orEmpty(),
-                    intent.getIntExtra(EXTRA_FLAC_COMPRESSION, -1))
-            }
-            ServiceWire.UI -> {
-                captureCommandStartId = startId
-                // A stale keepalive carries no command. Its work may already have completed.
-                releaseCaptureCommandStartedLifetimeIfIdle()
-            }
-            ServiceWire.APPLY_SETTINGS -> {
-                // Cold restoration belongs to onCreate, not this committed configuration reload.
-                if (!queueUpdatedPreferences(startedLifetimeAlreadyOwned = true)) requestServiceStopWhenExportIdle()
-            }
-            ServiceWire.SETTINGS -> if (!settingsRuntimeLifetime.isActive()) requestServiceStopWhenExportIdle()
-            ServiceWire.EXPORT -> {
-                // Cold recovery owns its lifetime before asynchronous journal hydration.
-                promoteColdExportIfNeeded { error ->
+        val sticky = ServiceWire.dispatch(intent?.action, isDebuggableBuild(), StartDelivery(intent, startId))
+        return if (sticky) START_STICKY else START_NOT_STICKY
+    }
+
+    // Each platform delivery owns an attempt, even during a reentrant service start.
+    private inner class StartDelivery(private val intent: Intent?, private val startId: Int) : java.util.function.IntPredicate {
+        private var generation = 0L
+        private lateinit var attempt: ForegroundCaptureAttempt
+
+        override fun test(op: Int): Boolean {
+            when (Start.entries[op]) {
+                Start.SAVE -> startQuickSave(checkNotNull(intent))
+                Start.RECOMPRESS -> {
+                    checkNotNull(intent)
+                    recompressRecording(intent.getStringExtra(EXTRA_RECORDING_ID).orEmpty(),
+                        intent.getStringExtra(EXTRA_RECORDING_IDENTITY).orEmpty(),
+                        intent.getIntExtra(EXTRA_FLAC_COMPRESSION, -1))
+                }
+                Start.REMEMBER_ID -> captureCommandStartId = startId
+                Start.RELEASE_ID -> releaseCaptureCommandStartedLifetimeIfIdle()
+                Start.APPLY -> return queueUpdatedPreferences(startedLifetimeAlreadyOwned = true)
+                Start.SETTINGS_ACTIVE -> return settingsRuntimeLifetime.isActive()
+                Start.FOREGROUND_EXPORT -> promoteColdExportIfNeeded { error ->
                     durableWorkGeneration.incrementAndGet()
                     foregroundServiceTimedOut = true
                     Log.w(TAG, "Unable to foreground recovered saves", error)
                     stopSelf()
                 }
-                if (!hasActiveExport()) requestServiceStopWhenExportIdle()
-            }
-            ServiceWire.CLEAR -> if (!hasActiveBufferClear()) requestServiceStopWhenExportIdle()
-            ServiceWire.RETENTION -> if (!retentionMaintenanceState.isActive()) requestServiceStopWhenExportIdle()
-            ServiceWire.TILE -> {
-                captureCommandStartId = startId
-                checkNotNull(intent)
-                val code = if (intent.hasExtra(EXTRA_QUICK_TILE_BUFFER_SLOT))
-                    intent.getIntExtra(EXTRA_QUICK_TILE_BUFFER_SLOT, -1) else null
-                val slot = quickTileCommandBufferSlot(intent.action, code)
-                if (slot == null || !submitTap(slot, null)) releaseCaptureCommandStartedLifetimeIfIdle()
-            }
-            ServiceWire.DEBUG_STOPPED -> {
-                // QA work can queue behind initialization without starting the microphone.
-                handleDebugCommand(intent)
-                return START_NOT_STICKY
-            }
-            ServiceWire.CAPTURE, ServiceWire.DEBUG_ENABLE -> {
-                if (command == ServiceWire.DEBUG_ENABLE && isDebuggableBuild() && !isListeningEnabled()) {
-                    changeCapture(CapturePolicy.START, null)
+                Start.EXPORT_ACTIVE -> return hasActiveExport()
+                Start.CLEAR_ACTIVE -> return hasActiveBufferClear()
+                Start.RETENTION_ACTIVE -> return retentionMaintenanceState.isActive()
+                Start.TILE -> {
+                    checkNotNull(intent)
+                    val code = if (intent.hasExtra(EXTRA_QUICK_TILE_BUFFER_SLOT))
+                        intent.getIntExtra(EXTRA_QUICK_TILE_BUFFER_SLOT, -1) else null
+                    val slot = quickTileCommandBufferSlot(intent.action, code)
+                    return slot != null && submitTap(slot, null)
                 }
-                return startCaptureCommand(intent, startId)
+                Start.DEBUG_ENABLED -> return isDebuggableBuild() && !isListeningEnabled()
+                Start.ENABLE -> changeCapture(CapturePolicy.START, null)
+                Start.DEBUG -> handleDebugCommand(intent)
+                Start.ADMIT_MIC -> {
+                    val enabled = durableListeningIntentEnabled
+                    generation = listeningCommandGeneration.get()
+                    return microphoneStartAllowed(enabled)
+                }
+                Start.PROMOTE_MIC -> {
+                    val receipt = newForegroundCaptureAttempt(generation)
+                    attempt = receipt
+                    try {
+                        val exporting = hasActiveExport()
+                        promoteForeground(foregroundServiceTypesForWork(true, exporting), exporting)
+                    } catch (error: RuntimeException) {
+                        Log.e(TAG, "Unable to enter microphone foreground state", error)
+                        postCaptureWork { completeForeground(receipt, error) }
+                        return false
+                    }
+                }
+                Start.POST_MIC -> {
+                    val receipt = attempt
+                    return postCaptureWork(pauseInput = true) { completeForeground(receipt) }
+                }
+                Start.SETTLE -> requestServiceStopWhenExportIdle()
+                Start.STICKY -> return settingsRuntimeKeepaliveShouldBeSticky(durableListeningIntentEnabled,
+                    foregroundStartBlocked, foregroundServiceTimedOut, persistenceFailureBlocked)
             }
-            else -> return START_NOT_STICKY
+            return true
         }
-        return retainedCaptureStartMode()
     }
 
     private fun startQuickSave(intent: Intent) {
@@ -5058,34 +5048,6 @@ open class ReverbService : Service() {
         if (slot != null) quickSave(slot, if (intent.hasExtra(EXTRA_QUICK_SAVE_SECONDS))
             intent.getIntExtra(EXTRA_QUICK_SAVE_SECONDS, -1) else getConfiguredQuickSaveSeconds(this))
         else rejectQuickSaveRequest(getString(R.string.recording_unavailable))
-    }
-
-    private fun startCaptureCommand(intent: Intent?, startId: Int): Int {
-        // A normal capture start may arrive after a later tap has begun a durable Stop.
-        // Observe published intent without its filesystem-held monitor; platform foreground
-        // admission stays synchronous, while logical capture adoption stays on the audio owner.
-        captureCommandStartId = startId
-        val listeningEnabled = durableListeningIntentEnabled
-        val generation = listeningCommandGeneration.get()
-        if (!microphoneStartAllowed(listeningEnabled)) {
-            requestServiceStopWhenExportIdle()
-            return START_NOT_STICKY
-        }
-        val attempt = newForegroundCaptureAttempt(generation)
-        try {
-            val exporting = hasActiveExport()
-            promoteForeground(foregroundServiceTypesForWork(listening = true, exporting = exporting), exporting = exporting)
-        } catch (error: RuntimeException) {
-            Log.e(TAG, "Unable to enter microphone foreground state", error)
-            postCaptureWork post@ { completeForeground(attempt, error) }
-            return START_NOT_STICKY
-        }
-        if (!postCaptureWork(pauseInput = true) post@ { completeForeground(attempt) }) {
-            requestServiceStopWhenExportIdle()
-            return START_NOT_STICKY
-        }
-        handleDebugCommand(intent)
-        return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -5117,44 +5079,40 @@ open class ReverbService : Service() {
             }
             effects
         }
-        val retentionMaintenanceWasActive = retentionMaintenanceState.isActive()
-        if (retentionMaintenanceWasActive) retentionMaintenanceState.clear()
-        if (timeout and ServiceWire.CANCEL_SYNC != 0) {
-            Log.e(TAG, "Data-sync foreground-service timeout; preserving source audio and verified output")
-            requestExportCancellation(
-                reportFailure = true,
-            )
-            if (requestBufferClearCancellation(ClearPlan.PLATFORM) && !appUiForeground) {
-                AppFeedbackCenter.post(getString(R.string.clear_buffer_failed) + " " + getString(R.string.failure_background_timeout), FeedbackTone.ERROR)
+        ServiceWire.expire(timeout) { op ->
+            when (Expiry.entries[op]) {
+                Expiry.RETENTION -> return@expire retentionMaintenanceState.isActive()
+                Expiry.RETIRE -> retentionMaintenanceState.clear()
+                Expiry.SYNC_FAILURE -> Log.e(TAG, "Data-sync foreground-service timeout; preserving source audio and verified output")
+                Expiry.CANCEL_EXPORT -> requestExportCancellation(reportFailure = true)
+                Expiry.CANCEL_CLEAR -> return@expire requestBufferClearCancellation(ClearPlan.PLATFORM)
+                Expiry.UI -> return@expire appUiForeground
+                Expiry.CLEAR_FAILED -> reportTimeout(R.string.clear_buffer_failed)
+                Expiry.RETENTION_FAILED -> reportTimeout(R.string.retention_update_failed)
+                Expiry.DRAIN -> postCaptureWork(pauseInput = true) {
+                    // A newer Start may have superseded the Stop callback before timeout.
+                    // Keep its drain fence even if stopSelf leaves this Service bound.
+                    runTerminalStoreCleanup(
+                        seal = {
+                            try { sealActiveChunks() } catch (error: Throwable) {
+                                reportPendingKnownCaptureStopDrainFailure(error)
+                                throw error
+                            }
+                        },
+                        releaseInput = ::releaseAudioRecord,
+                        onFailure = { reportTerminalCaptureStoreFailure("seal after foreground timeout", it) },
+                    )
+                    publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
+                }
+                Expiry.DROP -> stopForegroundTracked()
+                Expiry.STOP -> stopSelf()
             }
-            if (retentionMaintenanceWasActive) {
-                AppFeedbackCenter.post(
-                    getString(R.string.retention_update_failed) + " " + getString(R.string.failure_background_timeout),
-                    FeedbackTone.ERROR,
-                )
-            }
+            true
         }
-        // A newer Start may have superseded the Stop callback before this timeout revoked
-        // the Start. Keep the drain fence even if stopSelf leaves this Service bound.
-        postCaptureWork(pauseInput = true) {
-            runTerminalStoreCleanup(
-                seal = {
-                    try {
-                        sealActiveChunks()
-                    } catch (error: Throwable) {
-                        reportPendingKnownCaptureStopDrainFailure(error)
-                        throw error
-                    }
-                },
-                releaseInput = ::releaseAudioRecord,
-                onFailure = { error ->
-                    reportTerminalCaptureStoreFailure("seal after foreground timeout", error)
-                },
-            )
-            publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
-        }
-        stopForegroundTracked()
-        stopSelf()
+    }
+
+    private fun reportTimeout(message: Int) {
+        AppFeedbackCenter.post(getString(message) + " " + getString(R.string.failure_background_timeout), FeedbackTone.ERROR)
     }
 
     private fun foregroundNotificationContent(

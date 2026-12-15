@@ -244,6 +244,36 @@ internal fun verifyNativeUiConsistencyCurrent(instrumentation: Instrumentation, 
             check(themed.getString(R.string.storage_settings_title) in permissionLabels) { "Missing Storage: $placement" }
             check(themed.getString(R.string.settings_audio_read_missing) in permissionLabels) { "Missing audio access: $placement" }
             check(themed.getString(R.string.settings_all_files_optional) in permissionLabels) { "Missing all-files access: $placement" }
+            // No row is inserted or removed here. The trailing request description
+            // needs a fresh cursor lease on each revoke without replacing its title.
+            val title = main {
+                descendants(viewport).filterIsInstance<smallthingz.ui.text.view.ParagraphView>()
+                    .single { it.getText().toString() == themed.getString(R.string.onboarding_microphone_title) }
+            }
+            val glyph = main {
+                val row = title.parent as ViewGroup
+                val bounds = Rect(0, 0, row.width, row.height)
+                viewport.offsetDescendantRectToMyCoords(row, bounds)
+                viewport.state.scrollBy((bounds.centerY() - viewport.height / 2).toFloat())
+                descendants(row).filterIsInstance<OnboardingIconView>().single()
+            }
+            awaitNativeParityDraw(instrumentation, permissionScreen)
+            val scroll = main { viewport.state.value }
+            for (granted in listOf(false, true, false, true)) {
+                main { permissionScreen.bind(permissionState.copy(
+                    permissions = permissionState.permissions.copy(microphoneAllowed = granted))) }
+                awaitNativeParityDraw(instrumentation, permissionScreen)
+                main {
+                    check(title.isAttachedToWindow && glyph.parent === title.parent && viewport.state.value == scroll)
+                    check(glyph.contentDescription.isNullOrEmpty() == granted)
+                    if (!granted) {
+                        val node = checkNotNull(glyph.createAccessibilityNodeInfo())
+                        try {
+                            check(node.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_SELECTION))
+                        } finally { node.recycle() }
+                    }
+                }
+            }
             for ((allFilesAllowed, overlayAllowed) in listOf(false to false, true to false, true to true,
                 false to true, false to false)) {
                 main { permissionScreen.bind(permissionState.copy(permissions = permissionState.permissions.copy(

@@ -446,3 +446,82 @@ unsafe extern "system" fn sql(env: Env, _: Object, kind: i32) -> Object {
     }
     ((**env).new_string)(env, units.as_ptr(), text.len() as i32)
 }
+
+// The adapter owns no paths after this synchronous call. Every observation,
+// copy, and durability barrier must finish before the next effect can start.
+#[repr(i32)]
+#[derive(Clone, Copy)]
+enum DatabaseEffect {
+    PrepareRoot,
+    FindDestination,
+    OpenStaging,
+    VerifyRoot,
+    VerifyStaging,
+    SyncRoot,
+    HashSource,
+    Copy,
+    VerifyCopy,
+    ReopenSourceList,
+    RecheckSource,
+    SyncStaging,
+    Publish,
+    VerifyPublished,
+    VerifyDurable,
+}
+
+fn preserve_database(count: i32, mut apply: impl FnMut(DatabaseEffect, i32) -> bool) -> bool {
+    if !(1..=4).contains(&count) {
+        return false;
+    }
+    use DatabaseEffect::*;
+    macro_rules! effects {
+        ($row:expr; $($op:expr),+) => {
+            $(if !apply($op, $row) { return false; })+
+        };
+    }
+    effects!(-1; PrepareRoot, VerifyRoot, FindDestination, VerifyRoot, OpenStaging, SyncRoot, VerifyRoot, VerifyStaging);
+    for row in 0..count {
+        effects!(row; HashSource);
+    }
+    for row in 0..count {
+        effects!(-1; VerifyRoot, VerifyStaging);
+        effects!(row; Copy);
+        effects!(-1; VerifyRoot, VerifyStaging);
+        effects!(row; VerifyCopy);
+    }
+    effects!(-1; ReopenSourceList);
+    for row in 0..count {
+        effects!(row; RecheckSource);
+    }
+    effects!(-1; VerifyRoot, VerifyStaging, SyncStaging, VerifyRoot, VerifyStaging, Publish,
+        VerifyRoot, VerifyPublished, SyncRoot, VerifyRoot, VerifyDurable);
+    true
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CatalogWire_preserve"]
+unsafe extern "system" fn preserve(
+    env: Env,
+    _: Object,
+    count: i32,
+    callback: Object,
+) -> u8 {
+    use crate::jni::Value;
+    if callback.is_null() || !(1..=4).contains(&count) {
+        return 0;
+    }
+    let j = &**env;
+    let class = (j.get_object_class)(env, callback);
+    if class.is_null() {
+        return 0;
+    }
+    let method = (j.get_method_id)(env, class, c"applyAsInt".as_ptr(), c"(II)I".as_ptr());
+    (j.delete_local_ref)(env, class);
+    if method.is_null() {
+        return 0;
+    }
+    preserve_database(count, |op, row| {
+        let args = [Value { int: op as i32 }, Value { int: row }];
+        let completed = (j.call_int_a)(env, callback, method, args.as_ptr());
+        (j.exception_check)(env) == 0 && completed == 1
+    }) as u8
+}

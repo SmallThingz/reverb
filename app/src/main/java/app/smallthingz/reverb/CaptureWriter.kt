@@ -57,6 +57,21 @@ internal object CaptureWriter {
     external fun matchesRetirement(fields: LongArray, id: Long, created: Long, rate: Int, channels: Int,
         format: Int, payload: Long, frames: Long, checksum: Int, generation: Long): Boolean
     external fun retire(replayOnly: Boolean, effects: java.util.function.IntUnaryOperator): Boolean
+    enum class Recovery { NUMERIC, HIDDEN, FINISH }
+    enum class Cold {
+        MATCH, SAME_OBJECT, BIND, PINNED, UNBLOCK, KEEP, VERIFY, REPLAY, AMBIGUOUS,
+        CLAIM, UNLINK, PRESERVE, STAGE, CHUNKS, NEXT, ABSENT, RECHECK, REMOVE, MARKERS, RELEASE,
+    }
+    external fun cold(operation: Int, deferred: Boolean, count: Int, ids: IntArray,
+        effects: java.util.function.LongBinaryOperator): Int
+    enum class Preservation { MOVE, RETRY, COPY_ONLY }
+    enum class Preserve {
+        MOVE, SOURCE_PRESENT, SOURCE_MISSING, TARGET_MISSING, UNCHANGED, MOVED,
+        SYNC_TARGET, SYNC_SOURCE, RELEASE, UNCERTAIN, CHANGED, PENDING_CHANGED,
+        COPY, VERIFY_TARGET, VERIFY_SOURCE, VERIFY_IDENTITY, COMMIT_COPY,
+        CLAIM, PROOF, UNLINK, RESCUE,
+    }
+    external fun preserve(operation: Int, effects: java.util.function.IntPredicate): Boolean
     external fun reconcile(projection: ByteArray?, chunks: ChunkRecovery): Boolean
     const val DUPLICATE_ID = -2
     /** With next = -1, order the full ring or report a repeated row ID. */

@@ -350,9 +350,8 @@ private fun showOnboardingPageCase(
         )
         val scrollContext = (AndroidUiDispatcher.Main + SupervisorJob()).withNativeParityClock()
         val scrollScope = CoroutineScope(scrollContext)
-        var connection: AutoCloseable? = null
-        var accessibility: AutoCloseable? = null
-        fun dispose() = closeOnboardingPageResources(connection, accessibility,
+        var pageOwner: AutoCloseable? = null
+        fun dispose() = closeOnboardingPageResources(pageOwner,
             AutoCloseable { scrollScope.cancel() })
         try {
             val view = OnboardingPageContentView(context, case.page, roles, density.nativeParityDensity(), resolver, state, palette,
@@ -361,8 +360,9 @@ private fun showOnboardingPageCase(
                 scrollScope = scrollScope, scrollNested = IsolatedOnboardingNestedHost).apply {
                 layoutDirection = direction
                 // No test input is sent. All callbacks are confined to this fixture and do no backend work.
-                connection = connect(host, OnboardingPageActions({}, {}, {}, {}, {}))
-                accessibility = bindTextAccessibility(textWindow) { true }
+                pageOwner = this
+                connect(host, OnboardingPageActions({}, {}, {}, {}, {}))
+                bindTextAccessibility(textWindow) { true }
             }
             PageRender(view, view::verticalScrollPosition, view::maximumVerticalScrollPosition, ::dispose)
         } catch (error: Throwable) {

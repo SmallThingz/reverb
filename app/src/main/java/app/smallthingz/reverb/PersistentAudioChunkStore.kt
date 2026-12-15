@@ -3,6 +3,10 @@ package app.smallthingz.reverb
 import app.smallthingz.reverb.CaptureWriter.Boundary
 import app.smallthingz.reverb.CaptureWriter.Effect
 import app.smallthingz.reverb.CaptureWriter.Partial
+import app.smallthingz.reverb.CaptureWriter.Preservation
+import app.smallthingz.reverb.CaptureWriter.Preserve
+import app.smallthingz.reverb.CaptureWriter.Cold
+import app.smallthingz.reverb.CaptureWriter.Recovery
 import app.smallthingz.reverb.CaptureWriter.Retirement
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
@@ -1574,7 +1578,6 @@ internal class PersistentAudioChunkStore internal constructor(
         // Cleanup can consume the marker before index reconciliation.
         val explainedMissingIds = retirementTombstones.keys.toMutableSet()
         val scanned = scanChunkFilesLocked(retirementTombstones, explainedMissingIds)
-        cleanupAbsentRetirementTombstonesLocked(retirementTombstones)
 
         if (!CaptureWriter.reconcile(restoredIndex, StartupChunks(restoredIndex, scanned, explainedMissingIds))) {
             throw IOException("Unable to reconcile recovered audio chunks")
@@ -1711,58 +1714,6 @@ internal class PersistentAudioChunkStore internal constructor(
         val identity = runCatching { String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8) }
             .getOrNull()?.takeIf { sameFileObjectAcrossRename(it, it) } ?: return null
         return RetiredChunkIdentity(fields, identity)
-    }
-
-    private fun cleanupAbsentRetirementTombstonesLocked(
-        retirementTombstones: MutableMap<UInt, RetiredChunkIdentity?>,
-    ) {
-        val absent = ArrayList<UInt>(RECOVERY_RETIREMENT_BATCH)
-        for (id in retirementTombstones.keys.toList()) {
-            // A recovered claim still owns its retirement marker until maintenance has
-            // verified and removed/preserved that exact claim, even though the numeric path is gone.
-            if (id in retiredDeletionClaims) continue
-            val chunk = File(chunksDirectory, id.toString())
-            if (durableSaveProtectsLocked(chunk)) continue
-            when (storagePathState(chunk)) {
-                StoragePathState.PRESENT -> Unit
-                StoragePathState.UNAVAILABLE -> throw IOException(
-                    "Unable to prove retired chunk absence: ${chunk.absolutePath}",
-                )
-                StoragePathState.MISSING -> {
-                    // Make the positively observed absence durable before forgetting why that
-                    // chunk must remain absent. Unavailable storage is never deletion evidence.
-                    absent += id
-                    if (absent.size >= RECOVERY_RETIREMENT_BATCH) {
-                        finishRecoveredRetirementsLocked(absent, retirementTombstones)
-                        absent.clear()
-                    }
-                }
-            }
-        }
-        finishRecoveredRetirementsLocked(absent, retirementTombstones)
-    }
-
-    private fun finishRecoveredRetirementsLocked(
-        ids: List<UInt>,
-        tombstones: MutableMap<UInt, RetiredChunkIdentity?>,
-    ) {
-        if (ids.isEmpty()) return
-        // One barrier covers every preceding unlink in this bounded batch. Never remove a
-        // tombstone before this succeeds: power loss can then recover either old path/claim.
-        forceDirectoryDurable(chunksDirectory)
-        val removed = ArrayList<UInt>(ids.size)
-        for (id in ids) {
-            if (durableSaveProtectsLocked(File(chunksDirectory, id.toString()))) continue
-            if (storagePathState(File(chunksDirectory, id.toString())) != StoragePathState.MISSING) continue
-            Files.deleteIfExists(retirementTombstoneFile(id).toPath())
-            retirementTombstoneRemovalDurabilityPending += id
-            removed += id
-        }
-        if (removed.isNotEmpty()) forceDirectoryDurable(retiredDirectory)
-        for (id in removed) {
-            retirementTombstoneRemovalDurabilityPending.remove(id)
-            tombstones.remove(id)
-        }
     }
 
     private fun deleteRetirementTombstoneLocked(
@@ -1933,7 +1884,7 @@ internal class PersistentAudioChunkStore internal constructor(
         explainedMissingIds: MutableSet<UInt>,
     ): MutableMap<UInt, ChunkRecord> {
         val result = LinkedHashMap<UInt, ChunkRecord>()
-        val recoveredRetirements = ArrayList<UInt>(RECOVERY_RETIREMENT_BATCH)
+        val recovery = StartupRetirements(retirementTombstones)
         val files = chunksDirectory.listFiles()
             ?: throw IOException("Unable to list chunks directory: ${chunksDirectory.absolutePath}")
         val parallelism = if (files.size >= 512) minOf(4, Runtime.getRuntime().availableProcessors()) else 1
@@ -1946,7 +1897,7 @@ internal class PersistentAudioChunkStore internal constructor(
             val file = startup.file
             val id = startup.id
             if (id == null) {
-                if (recoverRetiredDeletionClaimLocked(file, retirementTombstones)) return@forEachOrderedStartupRead
+                if (recovery.hidden(file)) return@forEachOrderedStartupRead
                 preserveUnrecognizedChunkLocked(file, "unrecognized")
                 return@forEachOrderedStartupRead
             }
@@ -1968,115 +1919,139 @@ internal class PersistentAudioChunkStore internal constructor(
                 return@forEachOrderedStartupRead
             }
             if (retirementTombstones.containsKey(id)) {
-                val retiredIdentity = retirementTombstones[id]
-                val retiredFileIdentity = retiredIdentity?.fileIdentity
-                if (retiredIdentity?.matches(record) == true &&
-                    retiredFileIdentity != null &&
-                    sameFileObjectAcrossRename(retiredFileIdentity, resolveFileIdentity(file))
-                ) {
-                    record.retirementFileIdentity = retiredFileIdentity
-                    if (durableSaveProtectsLocked(file)) {
-                        record.pendingDelete = true
-                        deferDurablyPinnedRetirementLocked(record)
-                        return@forEachOrderedStartupRead
-                    }
-                    durablePinBlockedRetiredIds.remove(id)
-                    if (deferredRetentionCleanup) {
-                        record.pendingDelete = true
-                        rememberRetiredRecordLocked(record)
-                        return@forEachOrderedStartupRead
-                    }
-                    val beforeIdentity = resolveFileIdentity(file)
-                    if (beforeIdentity.isBlank()) throw IOException("Unable to identify recovered retirement")
-                    val claimed = claimChunkPathForDeletionLocked(file, "retired-delete", syncDirectory = false)
-                        ?: throw IOException("Unable to claim recovered retirement")
-                    val claimedIdentity = verifiedRetiredChunkIdentityLocked(record, claimed.file)
-                    if (claimedIdentity != null &&
-                        sameFileObjectAcrossRename(retiredFileIdentity, claimedIdentity) &&
-                        sameFileObjectAcrossRename(beforeIdentity, claimedIdentity)
-                    ) {
-                        synchronized(DurablePcmPins.mutationLock) {
-                            requireUnpinnedMutationLocked(file)
-                            Files.delete(claimed.file.toPath())
-                        }
-                    } else if (!moveClaimedChunkToPreservedLocked(claimed.file, file.name, "retired-recovery-changed")) {
-                        throw IOException("Unable to preserve changed recovered retirement")
-                    }
-                    recoveredRetirements += id
-                    if (recoveredRetirements.size >= RECOVERY_RETIREMENT_BATCH) {
-                        finishRecoveredRetirementsLocked(recoveredRetirements, retirementTombstones)
-                        recoveredRetirements.clear()
-                    }
-                    return@forEachOrderedStartupRead
-                }
-                // A numeric tombstone is durable evidence that this id was retired. If its
-                // payload is malformed, lacks original object identity (legacy), or no longer
-                // matches the chunk, recovery is ambiguous:
-                // preserve the bytes outside the live timeline rather than resurrecting data
-                // the user explicitly cleared. Legitimate id reuse clears stale markers before
-                // creating the replacement chunk.
-                preserveUnrecognizedChunkLocked(file, "retired-ambiguous")
-                onUnexpectedRecovery("Recovered retirement-ambiguous audio chunk ${file.name}")
-                if (deleteRetirementTombstoneLocked(id)) retirementTombstones.remove(id)
+                recovery.numeric(record)
                 return@forEachOrderedStartupRead
             }
             if (result.put(id, record) != null) {
                 throw IOException("Duplicate chunk id on disk: $id")
             }
         }
-        finishRecoveredRetirementsLocked(recoveredRetirements, retirementTombstones)
+        recovery.finish()
         return result
     }
 
-    private fun recoverRetiredDeletionClaimLocked(
-        file: File,
-        tombstones: MutableMap<UInt, RetiredChunkIdentity?>,
-    ): Boolean {
-        return synchronized(DurablePcmPins.mutationLock) {
-            recoverRetiredDeletionClaimWithoutPinMutationLocked(file, tombstones)
-        }
-    }
+    /** Scan-local platform effects. Rust owns disposition, retry ordering and both
+     * durability barriers. No descriptor or record escapes to a native worker. */
+    private inner class StartupRetirements(
+        private val markers: MutableMap<UInt, RetiredChunkIdentity?>,
+    ) : java.util.function.LongBinaryOperator {
+        private val ids = IntArray(RECOVERY_RETIREMENT_BATCH)
+        private var count = 0
+        private var remaining: Iterator<UInt>? = null
+        private lateinit var row: ChunkRecord
+        private lateinit var original: File
+        private lateinit var claim: File
+        private lateinit var before: String
+        private lateinit var verified: String
+        private val identity get() = checkNotNull(markers[row.id]).fileIdentity
 
-    private fun recoverRetiredDeletionClaimWithoutPinMutationLocked(
-        file: File,
-        tombstones: MutableMap<UInt, RetiredChunkIdentity?>,
-    ): Boolean {
-        val prefix = ".reverb-retired-delete-"
-        if (!file.name.startsWith(prefix) || !file.name.endsWith(".pending")) return false
-        val token = file.name.removePrefix(prefix).removeSuffix(".pending")
-        if (runCatching { UUID.fromString(token).toString() }.getOrNull() != token) return false
-        val header = readChunkHeader(file)?.takeIf { it.state == ChunkState.FINALIZED } ?: return false
-        val retirement = tombstones[header.id] ?: return false
-        val identity = retirement.fileIdentity
-        if (storagePathState(File(chunksDirectory, header.id.toString())) != StoragePathState.MISSING) return false
-        val record = readChunkRecord(file, header.id) ?: return false
-        if (!retirement.matches(record)) return false
-        if (durableSaveProtectsLocked(File(chunksDirectory, header.id.toString()))) {
-            if (!sameFileObjectAcrossRename(identity, resolveFileIdentity(file))) return false
-            val retired = record.copy(file = File(chunksDirectory, record.id.toString()), pendingDelete = true)
-            retiredDeletionClaims[record.id] = PendingRetiredDeletionClaim(file, identity)
-            deferDurablyPinnedRetirementLocked(retired)
-            return true
+        private fun run(op: Recovery): Int {
+            val result = CaptureWriter.cold(op.ordinal, deferredRetentionCleanup, count, ids, this)
+            if (result < 0) throw IOException("Unable to complete recovered retired-chunk claim")
+            return result
         }
-        durablePinBlockedRetiredIds.remove(record.id)
-        if (deferredRetentionCleanup) {
-            if (!sameFileObjectAcrossRename(identity, resolveFileIdentity(file))) return false
-            val retired = record.copy(file = File(chunksDirectory, record.id.toString()), pendingDelete = true)
-            rememberRetiredRecordLocked(retired)
-            retiredDeletionClaims[record.id] = PendingRetiredDeletionClaim(file, identity)
-            // Full header/payload verification is still mandatory in the one-unit worker.
-            // Keep the journal now, and never let this claim enter the live timeline.
-            return true
+
+        fun numeric(record: ChunkRecord) {
+            row = record
+            original = record.file
+            count = run(Recovery.NUMERIC)
         }
-        val verifiedIdentity = verifiedRetiredChunkIdentityLocked(record) ?: return false
-        if (!sameFileObjectAcrossRename(identity, verifiedIdentity)) return false
-        // The durable v3 marker, complete PCM checksum and original object jointly own this
-        // old process's hidden claim. Never authorize cleanup from its age or name alone.
-        if (!CaptureWriter.retire(true, RetirementIo(record, false, PendingRetiredDeletionClaim(file, verifiedIdentity)))) {
-            throw IOException("Unable to complete recovered retired-chunk claim")
+
+        fun hidden(file: File): Boolean = synchronized(DurablePcmPins.mutationLock) {
+            val prefix = ".reverb-retired-delete-"
+            if (!file.name.startsWith(prefix) || !file.name.endsWith(".pending")) return false
+            val token = file.name.removePrefix(prefix).removeSuffix(".pending")
+            if (runCatching { UUID.fromString(token).toString() }.getOrNull() != token) return false
+            val header = readChunkHeader(file)?.takeIf { it.state == ChunkState.FINALIZED } ?: return false
+            if (markers[header.id] == null) return false
+            original = File(chunksDirectory, header.id.toString())
+            if (storagePathState(original) != StoragePathState.MISSING) return false
+            row = readChunkRecord(file, header.id) ?: return false
+            claim = file
+            run(Recovery.HIDDEN) == 1
         }
-        tombstones.remove(record.id)
-        return true
+
+        fun finish() {
+            if (count > 0 || markers.isNotEmpty()) run(Recovery.FINISH)
+        }
+
+        private fun keep(pinned: Boolean) {
+            val hidden = row.file !== original
+            val retired = if (hidden) row.copy(file = original, pendingDelete = true)
+                else row.apply { pendingDelete = true }
+            if (hidden && pinned) retiredDeletionClaims[row.id] = PendingRetiredDeletionClaim(claim, identity)
+            if (pinned) deferDurablyPinnedRetirementLocked(retired) else rememberRetiredRecordLocked(retired)
+            if (hidden && !pinned) retiredDeletionClaims[row.id] = PendingRetiredDeletionClaim(claim, identity)
+        }
+
+        private fun absent(id: UInt, strict: Boolean): Boolean {
+            if (strict && id in retiredDeletionClaims) return false
+            val file = File(chunksDirectory, id.toString())
+            if (durableSaveProtectsLocked(file)) return false
+            val state = storagePathState(file)
+            if (strict && state == StoragePathState.UNAVAILABLE)
+                throw IOException("Unable to prove retired chunk absence: ${file.absolutePath}")
+            return state == StoragePathState.MISSING
+        }
+
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            fun Boolean.code() = if (this) 1L else 0L
+            val id = arg.toUInt()
+            when (val step = Cold.entries[op.toInt()]) {
+                Cold.MATCH -> return (markers[row.id]?.matches(row) == true).code()
+                Cold.SAME_OBJECT -> return sameFileObjectAcrossRename(identity, resolveFileIdentity(row.file)).code()
+                Cold.BIND -> row.retirementFileIdentity = identity
+                Cold.PINNED -> return durableSaveProtectsLocked(original).code()
+                Cold.UNBLOCK -> durablePinBlockedRetiredIds.remove(row.id)
+                Cold.KEEP -> keep(arg != 0L)
+                Cold.AMBIGUOUS -> {
+                    preserveUnrecognizedChunkLocked(original, "retired-ambiguous")
+                    onUnexpectedRecovery("Recovered retirement-ambiguous audio chunk ${original.name}")
+                    if (deleteRetirementTombstoneLocked(row.id)) markers.remove(row.id)
+                }
+                Cold.CLAIM -> {
+                    before = resolveFileIdentity(original)
+                    if (before.isBlank()) throw IOException("Unable to identify recovered retirement")
+                    claim = claimChunkPathForDeletionLocked(original, "retired-delete", syncDirectory = false)?.file
+                        ?: throw IOException("Unable to claim recovered retirement")
+                }
+                Cold.VERIFY -> {
+                    verified = verifiedRetiredChunkIdentityLocked(row, claim) ?: return 0
+                    return (sameFileObjectAcrossRename(identity, verified) &&
+                        (arg == 0L || sameFileObjectAcrossRename(before, verified))).code()
+                }
+                Cold.REPLAY -> {
+                    val pending = PendingRetiredDeletionClaim(claim, verified)
+                    if (!CaptureWriter.retire(true, RetirementIo(row, false, pending))) return 0
+                    markers.remove(row.id)
+                }
+                Cold.UNLINK -> synchronized(DurablePcmPins.mutationLock) {
+                    requireUnpinnedMutationLocked(original)
+                    Files.delete(claim.toPath())
+                }
+                Cold.PRESERVE -> if (!moveClaimedChunkToPreservedLocked(claim, original.name, "retired-recovery-changed"))
+                    throw IOException("Unable to preserve changed recovered retirement")
+                Cold.STAGE -> ids[arg.toInt()] = row.id.toInt()
+                Cold.CHUNKS -> forceDirectoryDurable(chunksDirectory)
+                Cold.NEXT -> {
+                    val keys = remaining ?: markers.keys.iterator().also { remaining = it }
+                    return if (keys.hasNext()) keys.next().toLong() else -1
+                }
+                Cold.ABSENT, Cold.RECHECK -> return absent(id, step == Cold.ABSENT).code()
+                Cold.REMOVE -> {
+                    Files.deleteIfExists(retirementTombstoneFile(id).toPath())
+                    retirementTombstoneRemovalDurabilityPending += id
+                }
+                Cold.MARKERS -> forceDirectoryDurable(retiredDirectory)
+                Cold.RELEASE -> {
+                    retirementTombstoneRemovalDurabilityPending.remove(id)
+                    // Only the numeric pass precedes another scan. During the final
+                    // pass the map dies with its iterator; don't copy all its keys.
+                    if (remaining == null) markers.remove(id)
+                }
+            }
+            return 1
+        }
     }
 
     private fun preserveUnrecognizedChunkLocked(file: File, reason: String) {
@@ -2105,76 +2080,109 @@ internal class PersistentAudioChunkStore internal constructor(
             throw IOException("Audio changed before preservation move")
         }
         val movedTarget = File(quarantineDirectory, "${file.name}.$reason-${UUID.randomUUID()}")
-        // A move may commit before its outcome can be observed. Own that exact-object
-        // obligation before mutation, including while either path observation is unavailable.
-        pendingRecoveryPreservationCommit = PendingRecoveryPreservationCommit(file, movedTarget, originalIdentity)
-        var moveFailure: Exception? = null
-        try {
-            invalidateChunkHeaderCache(file)
-            preservationMove(file, movedTarget)
-        } catch (error: Exception) {
-            moveFailure = error
-        }
-        if (sameFileObjectAcrossRename(originalIdentity, preservationFileIdentity(movedTarget)) &&
-            preservationPathState(file) == StoragePathState.MISSING
-        ) {
-            forceDirectoryDurable(quarantineDirectory)
-            forceDirectoryDurable(chunksDirectory)
-            if (!sameFileObjectAcrossRename(originalIdentity, preservationFileIdentity(movedTarget))) {
-                throw IOException("Preserved audio identity changed at directory commit")
-            }
-            pendingRecoveryPreservationCommit = null
-            return
-        }
-        if (preservationPathState(movedTarget) != StoragePathState.MISSING ||
-            !fileIdentityMatches(originalIdentity, preservationFileIdentity(file))
-        ) {
-            throw IOException("Audio preservation move is uncertain; all artifacts retained", moveFailure)
-        }
-        // Only a positively unchanged source and absent target allow the copy fallback.
-        pendingRecoveryPreservationCommit = null
-        val target = reserveQuarantinePathLocked(file, reason)
-        val sourceAuthority = try {
-            copyPreservedChunkAndVerifyLocked(file, target)
-        } catch (error: Exception) {
-            runCatching { Files.deleteIfExists(target.toPath()) }
-            throw error
-        }
-        if (!removePreservedSourceLocked(file, sourceAuthority)) {
-            // Both copies are intentionally retained if source removal cannot be made
-            // durable; abort recovery rather than pretending quarantine was exclusive.
-            throw IOException("Unable to durably remove preserved chunk source: ${file.absolutePath}")
-        }
+        PreservationIo(file, reason).run(Preservation.MOVE, PendingRecoveryPreservationCommit(file, movedTarget, originalIdentity))
     }
 
-    private data class PendingRecoveryPreservationCommit(
-        val source: File,
-        val target: File,
-        val identity: String,
-    )
+    private data class PendingRecoveryPreservationCommit(val source: File, val target: File, val identity: String)
 
     private fun retryRecoveryPreservationCommitLocked() {
         retryRootDirectoryDurabilityLocked()
-        val pending = pendingRecoveryPreservationCommit ?: return
-        if (preservationPathState(pending.source) == StoragePathState.PRESENT &&
-            preservationPathState(pending.target) == StoragePathState.MISSING &&
-            fileIdentityMatches(pending.identity, preservationFileIdentity(pending.source))
-        ) {
-            // A failed move can become observable as a no-op after transient inspection errors.
-            // Only the unchanged source revision and positively absent target release this claim.
-            pendingRecoveryPreservationCommit = null
-            return
+        pendingRecoveryPreservationCommit?.let { PreservationIo(it.source).run(Preservation.RETRY, it) }
+    }
+
+    /** Keep all file handles, evidence and the original failure on this synchronous call.
+     * A failed directory barrier leaves the exact rename obligation owned by this store. */
+    private inner class PreservationIo(
+        private val source: File,
+        private val reason: String? = null,
+    ) : java.util.function.IntPredicate {
+        private lateinit var moved: PendingRecoveryPreservationCommit
+        private var failure: Exception? = null
+        private var reservation: File? = null
+        private lateinit var revision: String
+        private lateinit var digest: CopyDigest
+        private lateinit var claim: File
+
+        fun run(mode: Preservation, pending: PendingRecoveryPreservationCommit? = null) {
+            if (pending != null) moved = pending
+            try {
+                if (!CaptureWriter.preserve(mode.ordinal, this))
+                    throw IOException("Unable to durably remove preserved chunk source: ${source.absolutePath}")
+            } catch (error: Exception) {
+                // Never roll back a committed copy, even if source cleanup fails.
+                reservation?.let { runCatching { Files.deleteIfExists(it.toPath()) } }
+                throw error
+            }
         }
-        fun requirePreservedObject() {
-            if (preservationPathState(pending.source) != StoragePathState.MISSING ||
-                !sameFileObjectAcrossRename(pending.identity, preservationFileIdentity(pending.target))
-            ) throw IOException("Pending preserved audio identity changed; all artifacts retained")
+
+        override fun test(code: Int): Boolean {
+            when (Preserve.entries[code]) {
+                Preserve.MOVE -> {
+                    // The move can commit before throwing or before we can observe either path.
+                    pendingRecoveryPreservationCommit = moved
+                    try {
+                        invalidateChunkHeaderCache(source)
+                        preservationMove(source, moved.target)
+                    } catch (error: Exception) {
+                        failure = error
+                    }
+                }
+                Preserve.SOURCE_PRESENT -> return preservationPathState(source) == StoragePathState.PRESENT
+                Preserve.SOURCE_MISSING -> return preservationPathState(source) == StoragePathState.MISSING
+                Preserve.TARGET_MISSING -> return preservationPathState(moved.target) == StoragePathState.MISSING
+                Preserve.UNCHANGED -> return fileIdentityMatches(moved.identity, preservationFileIdentity(source))
+                Preserve.MOVED -> return sameFileObjectAcrossRename(moved.identity, preservationFileIdentity(moved.target))
+                Preserve.SYNC_TARGET -> forceDirectoryDurable(quarantineDirectory)
+                Preserve.SYNC_SOURCE -> forceDirectoryDurable(chunksDirectory)
+                Preserve.RELEASE -> pendingRecoveryPreservationCommit = null
+                Preserve.UNCERTAIN -> throw IOException("Audio preservation move is uncertain; all artifacts retained", failure)
+                Preserve.CHANGED -> throw IOException("Preserved audio identity changed at directory commit")
+                Preserve.PENDING_CHANGED -> throw IOException("Pending preserved audio identity changed; all artifacts retained")
+                Preserve.COPY -> copy()
+                Preserve.VERIFY_TARGET -> if (!copyDigestMatches(digest, FileInputStream(checkNotNull(reservation)).use(::sha256)))
+                    throw IOException("Preserved chunk copy verification failed: ${source.absolutePath}")
+                Preserve.VERIFY_SOURCE -> if (!copyDigestMatches(digest, FileInputStream(source).use(::sha256)))
+                    throw IOException("Chunk changed while being preserved: ${source.absolutePath}")
+                Preserve.VERIFY_IDENTITY -> {
+                    val after = resolveFileIdentity(source)
+                    if (!fileIdentityMatches(revision, after))
+                        throw IOException("Chunk identity changed while being preserved: ${source.absolutePath}")
+                    revision = after
+                }
+                Preserve.COMMIT_COPY -> {
+                    forceDirectoryDurable(quarantineDirectory)
+                    reservation = null
+                }
+                Preserve.CLAIM -> {
+                    val owned = claimChunkPathForDeletionLocked(source, "preserve-delete") ?: return false
+                    owned.durabilityFailure?.let { throw it }
+                    claim = owned.file
+                }
+                Preserve.PROOF -> {
+                    val before = resolveFileIdentity(claim)
+                    val current = runCatching { FileInputStream(claim).use(::sha256) }.getOrNull()
+                    val after = resolveFileIdentity(claim)
+                    return current != null && sameFileObjectAcrossRename(revision, before) &&
+                        fileIdentityMatches(before, after) && sameFileObjectAcrossRename(revision, after) &&
+                        copyDigestMatches(digest, current)
+                }
+                Preserve.UNLINK -> return deleteClaimedChunkDurablyLocked(claim, original = source)
+                Preserve.RESCUE -> return moveClaimedChunkToPreservedLocked(claim, source.name, "preserve-race")
+            }
+            return true
         }
-        requirePreservedObject()
-        forceDirectoryDurable(quarantineDirectory)
-        forceDirectoryDurable(chunksDirectory)
-        requirePreservedObject()
-        pendingRecoveryPreservationCommit = null
+
+        private fun copy() {
+            val target = reserveQuarantinePathLocked(source, checkNotNull(reason))
+            reservation = target
+            revision = resolveFileIdentity(source)
+            if (revision.isBlank()) throw IOException("Unable to identify chunk before preservation: ${source.absolutePath}")
+            digest = FileInputStream(source).use { input ->
+                FileOutputStream(target, false).use { output ->
+                    copyWithSha256(input, output).also { output.fd.sync() }
+                }
+            }
+        }
     }
 
     private fun preserveTornFrameLocked(
@@ -2187,7 +2195,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val identity = resolveFileIdentity(file)
         if (identity.isBlank()) throw IOException("Unable to identify torn chunk")
         try {
-            preserveFileCopyLocked(file, reason)
+            PreservationIo(file, reason).run(Preservation.COPY_ONLY)
             return
         } catch (full: IOException) {
             if (!isTornCopyOutOfSpace(full)) throw full
@@ -2261,16 +2269,6 @@ internal class PersistentAudioChunkStore internal constructor(
         return false
     }
 
-    private fun preserveFileCopyLocked(file: File, reason: String) {
-        val target = reserveQuarantinePathLocked(file, reason)
-        try {
-            copyPreservedChunkAndVerifyLocked(file, target)
-        } catch (error: Exception) {
-            runCatching { Files.deleteIfExists(target.toPath()) }
-            throw error
-        }
-    }
-
     private fun reserveQuarantinePathLocked(file: File, reason: String): File {
         ensureQuarantineDirectoryDurableLocked()
         var suffix = 0
@@ -2285,67 +2283,6 @@ internal class PersistentAudioChunkStore internal constructor(
             if (reserved) return target
             suffix++
         }
-    }
-
-    private data class PreservedSourceAuthority(
-        val identity: String,
-        val digest: CopyDigest,
-    )
-
-    private fun copyPreservedChunkAndVerifyLocked(
-        source: File,
-        target: File,
-    ): PreservedSourceAuthority {
-        val sourceIdentityBefore = resolveFileIdentity(source)
-        if (sourceIdentityBefore.isBlank()) {
-            throw IOException("Unable to identify chunk before preservation: ${source.absolutePath}")
-        }
-        val copiedDigest = FileInputStream(source).use { input ->
-            FileOutputStream(target, false).use { output ->
-                val digest = copyWithSha256(input, output)
-                output.fd.sync()
-                digest
-            }
-        }
-        val targetDigest = FileInputStream(target).use(::sha256)
-        if (!copyDigestMatches(copiedDigest, targetDigest)) {
-            throw IOException("Preserved chunk copy verification failed: ${source.absolutePath}")
-        }
-        val sourceAfterCopy = FileInputStream(source).use(::sha256)
-        if (!copyDigestMatches(copiedDigest, sourceAfterCopy)) {
-            throw IOException("Chunk changed while being preserved: ${source.absolutePath}")
-        }
-        val sourceIdentityAfter = resolveFileIdentity(source)
-        if (!fileIdentityMatches(sourceIdentityBefore, sourceIdentityAfter)) {
-            throw IOException("Chunk identity changed while being preserved: ${source.absolutePath}")
-        }
-        forceDirectoryDurable(quarantineDirectory)
-        return PreservedSourceAuthority(sourceIdentityAfter, copiedDigest)
-    }
-
-    private fun removePreservedSourceLocked(
-        source: File,
-        authority: PreservedSourceAuthority,
-    ): Boolean {
-        val claimed = claimChunkPathForDeletionLocked(source, "preserve-delete") ?: return false
-        claimed.durabilityFailure?.let { throw it }
-        val claim = claimed.file
-        val beforeIdentity = resolveFileIdentity(claim)
-        val currentDigest = runCatching { FileInputStream(claim).use(::sha256) }.getOrNull()
-        val afterIdentity = resolveFileIdentity(claim)
-        val stillOwned = currentDigest != null &&
-            sameFileObjectAcrossRename(authority.identity, beforeIdentity) &&
-            fileIdentityMatches(beforeIdentity, afterIdentity) &&
-            sameFileObjectAcrossRename(authority.identity, afterIdentity) &&
-            copyDigestMatches(authority.digest, currentDigest)
-        if (!stillOwned) {
-            return moveClaimedChunkToPreservedLocked(
-                claim = claim,
-                originalName = source.name,
-                reason = "preserve-race",
-            )
-        }
-        return deleteClaimedChunkDurablyLocked(claim, original = source)
     }
 
     /** The map and ordered prefix are private to this load. Even a late

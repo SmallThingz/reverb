@@ -237,9 +237,25 @@ pub extern "system" fn restore_foreground(
     enabled: u8,
     blocked: u8,
 ) -> i32 {
-    if export_ended != 0 && timed_out != 0 {
+    restoration(
+        export_ended != 0,
+        timed_out != 0,
+        listening != 0,
+        enabled != 0,
+        blocked != 0,
+    )
+}
+
+pub(crate) fn restoration(
+    export_ended: bool,
+    timed_out: bool,
+    listening: bool,
+    enabled: bool,
+    blocked: bool,
+) -> i32 {
+    if export_ended && timed_out {
         1
-    } else if listening != 0 && enabled != 0 && blocked == 0 {
+    } else if listening && enabled && !blocked {
         2
     } else {
         0

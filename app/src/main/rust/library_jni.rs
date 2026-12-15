@@ -10,6 +10,8 @@ macro_rules! route {
 
 route!(Java_app_smallthingz_reverb_LibraryRouter_route(gesture: i32, flags: i32) -> i32,
     reverb_library_route(gesture, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_firstRunPages(previous: i32, current: i32) -> i32,
+    reverb_ui::onboarding::retained_pages(previous, current));
 route!(Java_app_smallthingz_reverb_LibraryRouter_firstRun(state: i32, event: i32, arg: i32) -> i64,
     reverb_ui::onboarding::owner::dispatch(state, event, arg));
 route!(Java_app_smallthingz_reverb_LibraryRouter_pendingProgress(previous: f32, sample: f32, facts: i32) -> i64,

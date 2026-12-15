@@ -10,6 +10,8 @@ mod jni;
 mod recorder;
 #[path = "../../main/rust/retention_scheduler.rs"]
 mod retention_scheduler;
+#[path = "../../main/rust/service_command.rs"]
+mod service_command;
 #[path = "../../main/rust/utf16.rs"]
 mod utf16;
 #[path = "../../main/rust/wav.rs"]
@@ -370,4 +372,120 @@ fn only_rejected_shutdown_or_early_init_allows_off_writer_close() {
             |effect| recorder::shutdown(initialized, writer, ready, listening, attached, effect),
         );
     }
+}
+
+#[test]
+fn started_service_effects_and_failed_android_handoffs() {
+    let start = |command: i32, accepted: &[i32], ops: &[i32], sticky: bool| {
+        trace(
+            ops,
+            sticky as i32,
+            |op| accepted.contains(&op),
+            |run| service_command::dispatch_start(command, |op| run(op as i32)).map(i32::from),
+        );
+    };
+    start(0, &[], &[2, 14, 17], false);
+    start(0, &[14], &[2, 14, 15], false);
+    start(0, &[14, 15], &[2, 14, 15, 16, 17], false);
+    start(0, &[14, 15, 16], &[2, 14, 15, 16, 13], true);
+    start(1, &[18], &[0, 18], true);
+    start(2, &[], &[1, 18], false);
+    start(3, &[], &[2, 3, 18], false);
+    for (command, guard) in [(4, 4), (5, 5), (7, 8), (8, 9)] {
+        start(command, &[guard], &[guard, 18], false);
+        start(command, &[18], &[guard, 17, 18], true);
+    }
+    start(6, &[7], &[6, 7, 18], false);
+    start(6, &[], &[6, 7, 17, 18], false);
+    start(9, &[10], &[2, 10, 18], false);
+    start(9, &[], &[2, 10, 3, 18], false);
+    start(10, &[11, 14, 15, 16], &[11, 12, 2, 14, 15, 16, 13], true);
+    start(10, &[], &[11, 2, 14, 17], false);
+    start(11, &[], &[13], false);
+    start(12, &[], &[], false);
+}
+
+#[test]
+fn foreground_owner_order_and_restoration() {
+    let work = |event: i32, facts: &[i32], ops: &[i32]| {
+        trace(
+            ops,
+            0,
+            |op| facts.contains(&op),
+            |run| service_command::work(event, |op| run(op as i32)).map(|_| 0),
+        );
+    };
+    for guard in 0..5 {
+        work(0, &[guard], &[0, 1, 2, 3, 4][..=guard as usize]);
+    }
+    work(0, &[], &[0, 1, 2, 3, 4, 5, 6, 14]);
+    work(0, &[5, 6], &[0, 1, 2, 3, 4, 5, 0, 5, 7, 11]);
+    work(0, &[5, 7], &[0, 1, 2, 3, 4, 5, 0, 5, 7]);
+    work(0, &[6, 8, 9], &[0, 1, 2, 3, 4, 5, 6, 0, 6, 8, 9]);
+    work(0, &[6, 7, 10], &[0, 1, 2, 3, 4, 5, 6, 0, 6, 8, 7, 10]);
+    work(0, &[6, 7], &[0, 1, 2, 3, 4, 5, 6, 0, 6, 8, 7, 10, 13]);
+    work(0, &[6], &[0, 1, 2, 3, 4, 5, 6, 0, 6, 8, 7, 10, 12]);
+    work(1, &[5], &[0, 5]);
+    work(2, &[6], &[0, 6]);
+    work(1, &[15, 16, 17], &[0, 5, 15, 16, 17, 18, 19]);
+    work(1, &[16, 17], &[0, 5, 15, 16, 17, 18, 20]);
+    work(2, &[16, 17], &[0, 6, 15, 16, 17, 18, 5, 21]);
+    work(2, &[5, 16, 17], &[0, 6, 15, 16, 17, 18, 5, 22]);
+    work(2, &[1, 16, 17, 18], &[0, 6, 15, 16, 17, 18, 0, 1]);
+    work(3, &[23, 26], &[23, 24, 26, 28]);
+    work(4, &[23, 27], &[23, 25, 27, 29]);
+    work(3, &[], &[23, 26]);
+    work(4, &[], &[23, 27]);
+}
+
+#[test]
+fn foreground_timeout_drain_and_idle_protection() {
+    for flags in 0..16 {
+        let (retention, sync, cancel, visible) = (
+            flags & 1 != 0,
+            flags & 2 != 0,
+            flags & 4 != 0,
+            flags & 8 != 0,
+        );
+        let mut ops = vec![0];
+        if retention {
+            ops.push(1);
+        }
+        if sync {
+            ops.extend([2, 3, 4]);
+            if cancel {
+                ops.push(5);
+                if !visible {
+                    ops.push(6);
+                }
+            }
+            if retention {
+                ops.push(7);
+            }
+        }
+        ops.extend([8, 9, 10]);
+        trace(
+            &ops,
+            0,
+            |op| match op {
+                0 => retention,
+                4 => cancel,
+                5 => visible,
+                _ => false,
+            },
+            |run| service_command::expire(flags & 2, |op| run(op as i32)).map(|_| 0),
+        );
+    }
+    let idle = |retention: bool, facts: &[i32], ops: &[i32]| {
+        trace(
+            ops,
+            0,
+            |op| facts.contains(&op),
+            |run| service_command::idle(retention, |op| run(op as i32)).map(|_| 0),
+        );
+    };
+    idle(true, &[0], &[0]);
+    idle(true, &[2], &[0, 1, 2]);
+    idle(true, &[4], &[0, 1, 2, 3, 4]);
+    idle(false, &[], &[3, 4, 5]);
 }

@@ -101,7 +101,11 @@ internal class NativeOnboardingScreenView private constructor(
     private var state = initialState
     private var closed = false
     private var reportedPage = -1
-    private var permissionBits = initialState.permissions.permissionFacts()
+    private var pageFacts = initialState.facts()
+    private var planFrom = 0
+    private var planTo = pageFacts or (1 shl 21)
+    private var plans = LibraryRouter.firstRunPages(planFrom, planTo)
+    private var pendingPages = 0
     private var lastChromeFacts = -1
     private var chrome = 0
     private var contentLaidOut = false
@@ -122,17 +126,13 @@ internal class NativeOnboardingScreenView private constructor(
     }
     private val scrollStates = List(3) { NativeVerticalScrollState(restored.verticalPositions[it]) }
     private val typography = ReverbOnboardingScreenLayout.typography(environment)
-    private val pages: List<OnboardingPageContentView> = List(3) { page -> createPage(page, initialState) }
+    private val pages: List<OnboardingPageContentView> = List(3) { page -> createPage(page, initialState, plans) }
     private lateinit var viewport: NativeOnboardingPlacedPagerViewport
     private lateinit var horizontal: NativeOnboardingPagerPhaseBinding
     private val vertical = java.util.IdentityHashMap<NativeVerticalViewport, NativeVerticalPhaseBinding>()
     private val verticalAccessibility = java.util.IdentityHashMap<NativeVerticalViewport, NativeVerticalScrollAccessibilityBinding>()
     private val footer = OnboardingFooterView(context, environment, inputRoot = { this })
-    private val pageActions = mutableListOf<AutoCloseable>()
-    private val pageText = mutableListOf<AutoCloseable>()
     private var preview: OnboardingPageContentView? = null
-    private var previewText: AutoCloseable? = null
-    private var previewActions: AutoCloseable? = null
     private var footerActions: AutoCloseable? = null
     private var footerText: AutoCloseable? = null
     val sourceTextTransforms = NativeTextSemanticsTransformPolicy(::populateSourceTextTransform)
@@ -193,10 +193,8 @@ internal class NativeOnboardingScreenView private constructor(
             { !stateIsFinishing && !backMotion.active })
         for (page in pages) {
             addVertical(page)
-            pageActions += page.connect(lifecycleOwner, actions)
-            pageText += page.bindTextAccessibility(windowText, accessibility) { child ->
-                !closed && accessibility.node(child).present
-            }
+            page.connect(lifecycleOwner, actions)
+            bindText(page)
         }
         pageArea.addView(viewport, FrameLayout.LayoutParams(-1, -1))
         addView(pageArea, FrameLayout.LayoutParams(-1, -1))
@@ -272,11 +270,32 @@ internal class NativeOnboardingScreenView private constructor(
     private val userScrollEnabled get() = !stateIsFinishing && !backMotion.active
 
     /** Replacement keeps draft state external; no per-page copy mutates an owner independently. */
-    fun bind(value: OnboardingPageContentState) {
+    fun bind(value: OnboardingPageContentState) = bindPages(value, false)
+
+    private fun bindPages(value: OnboardingPageContentState, reset: Boolean) {
+        val shown = preview
+        val facts = value.facts()
+        val next = facts or value.changesFrom(state) or (if (reset) 1 shl 21 else 0) or
+            (((shown?.page ?: -1) + 1) shl 25) or (pendingPages shl 27)
+        // One projection for all pages. Repeated calibration samples require no JNI.
+        if (planFrom != pageFacts || planTo != next) {
+            planFrom = pageFacts
+            planTo = next
+            plans = LibraryRouter.firstRunPages(planFrom, planTo)
+        }
+        pageFacts = facts
         state = value
-        permissionBits = value.permissions.permissionFacts()
-        pages.forEach { it.bind(value, environment.palette) }
-        preview?.bind(value.copy(interactionEnabled = false), environment.palette)
+        // Publish before Android callbacks. A nested publication must reset
+        // only the as-yet unapplied slots, never cancel the same input twice.
+        pendingPages = 15
+        for (page in pages) {
+            pendingPages = pendingPages and (1 shl page.page).inv()
+            page.bind(value, environment.palette, (plans ushr (page.page * 8)) and 255)
+            if (pendingPages == 0) return // Superseded during dispatch.
+        }
+        pendingPages = 0
+        if (shown != null && preview === shown && plans ushr 24 and 7 != 0)
+            shown.bind(value.copy(interactionEnabled = false), environment.palette, plans ushr 24)
         if (stateIsFinishing && backMotion.active) cancelBack()
         publishState()
         pointer.retireRemovedClicks()
@@ -287,7 +306,7 @@ internal class NativeOnboardingScreenView private constructor(
         if (environment.palette === palette) return
         environment = environment.withPalette(palette)
         overscroll.setGlowColor(ReverbOnboardingScreenLayout.overscrollColor(palette))
-        bind(state)
+        bindPages(state, true)
     }
 
     /** Actual source Surface and pager clips outside each page subtree, including shared Activity ownership. */
@@ -316,9 +335,14 @@ internal class NativeOnboardingScreenView private constructor(
         scrollStates.map { it.value },
     )
 
-    private fun createPage(page: Int, value: OnboardingPageContentState): OnboardingPageContentView = OnboardingPageContentView(
+    private fun bindText(page: OnboardingPageContentView) {
+        page.bindTextAccessibility(windowText, accessibility) { child -> !closed && accessibility.node(child).present }
+    }
+
+    private fun createPage(page: Int, value: OnboardingPageContentState, projection: Int) = OnboardingPageContentView(
         context, page, typography, density, environment.sharedFontResolver, value,
         environment.palette, scrollStates[page], frames, scope, scrolling.pageNestedHost,
+        initialPlan = (projection ushr (page * 8)) and 255,
         inputRoot = { this },
         parentInterested = { change ->
             pages.getOrNull(page)?.sourceVerticalViewport?.let { vertical[it]?.interested(change) } == true ||
@@ -348,7 +372,7 @@ internal class NativeOnboardingScreenView private constructor(
     private fun publishState() {
         val source = navigation.predictiveBackTarget?.sourcePage ?: -1
         val ready = inputScope != null && isAttachedToWindow && contentLaidOut && isShown && windowVisibility == VISIBLE
-        val facts = permissionBits or (pager.settledPage shl 12) or (pager.targetPage shl 14) or
+        val facts = (pageFacts and 0xfff) or (pager.settledPage shl 12) or (pager.targetPage shl 14) or
             ((source + 1) shl 16) or (if (stateIsFinishing) 1 shl 18 else 0) or
             (if (closed) 1 shl 19 else 0) or (if (ready) 1 shl 20 else 0) or
             (if (backMotion.active) 1 shl 21 else 0) or (if (pager.isScrollInProgress) 1 shl 22 else 0)
@@ -395,15 +419,12 @@ internal class NativeOnboardingScreenView private constructor(
     private fun replacePreview(target: OnboardingBackTarget) {
         clearPreview()
         if (target.sourcePage <= 0) return
-        val shown = createPage(target.destinationPage, state.copy(interactionEnabled = false))
+        val visual = state.copy(interactionEnabled = false)
+        val shown = createPage(target.destinationPage, visual, LibraryRouter.firstRunPages(0, visual.facts() or (1 shl 21)))
         preview = shown
         addVertical(shown)
-        previewActions = shown.connect(lifecycleOwner, OnboardingPageActions({}, {}, {}, {}, {}))
-        // The preview's source own semantics node is hidden, not all of its descendants.
-        // Its children remain present where the translated pager does not cover their bounds.
-        previewText = shown.bindTextAccessibility(windowText, accessibility) { child ->
-            !closed && accessibility.node(child).present
-        }
+        // Hidden source node, visible descendants, no permission/action owner.
+        bindText(shown)
         pageArea.addView(shown, 0, FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -414,10 +435,6 @@ internal class NativeOnboardingScreenView private constructor(
             vertical.remove(shown.sourceVerticalViewport)?.close()
             verticalAccessibility.remove(shown.sourceVerticalViewport)?.close()
         }
-        previewText?.close()
-        previewActions?.close()
-        previewText = null
-        previewActions = null
         preview = null
     }
 
@@ -517,8 +534,6 @@ internal class NativeOnboardingScreenView private constructor(
         pagerAccessibility.close()
         scrollEvents.close()
         pages.forEach(AutoCloseable::close)
-        pageActions.forEach(AutoCloseable::close)
-        pageText.forEach(AutoCloseable::close)
         footerActions?.close()
         footerText?.close()
         scope.cancel()

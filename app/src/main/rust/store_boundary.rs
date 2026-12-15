@@ -331,3 +331,246 @@ unsafe extern "system" fn advance(
         48
     }
 }
+
+// The fast path for ordinary PCM never enters this protocol. Only a marker
+// or a structurally valid crash-left claim reaches the synchronous owner.
+#[repr(i64)]
+enum Cold {
+    Match,
+    SameObject,
+    Bind,
+    Pinned,
+    Unblock,
+    Keep,
+    Verify,
+    Replay,
+    Ambiguous,
+    Claim,
+    Unlink,
+    Preserve,
+    Stage,
+    Chunks,
+    Next,
+    Absent,
+    Recheck,
+    Remove,
+    Markers,
+    Release,
+}
+
+const RETIREMENT_BATCH: usize = 64;
+
+fn flush_batch(ids: &mut [i32], call: &impl Fn(Cold, i64) -> Option<i64>) -> Option<()> {
+    use Cold::*;
+    if ids.is_empty() {
+        return Some(());
+    }
+    // First persist the missing numeric paths. Re-read pin and path evidence:
+    // a changed or unavailable path retains its marker. Compact in-place.
+    call(Chunks, 0)?;
+    let mut removed = 0;
+    for i in 0..ids.len() {
+        let id = i64::from(ids[i] as u32);
+        if call(Recheck, id)? == 1 {
+            call(Remove, id)?;
+            ids[removed] = ids[i];
+            removed += 1;
+        }
+    }
+    if removed != 0 {
+        call(Markers, 0)?;
+        for &id in &ids[..removed] {
+            call(Release, i64::from(id as u32))?;
+        }
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_cold"]
+unsafe extern "system" fn cold(
+    env: Env,
+    _: Object,
+    operation: i32,
+    deferred: u8,
+    count: i32,
+    queued: Object,
+    callback: Object,
+) -> i32 {
+    use Cold::*;
+    let j = &**env;
+    if queued.is_null()
+        || (j.get_array_length)(env, queued) != RETIREMENT_BATCH as i32
+        || !(0..RETIREMENT_BATCH as i32).contains(&count)
+        || !(0..=2).contains(&operation)
+    {
+        return -1;
+    }
+    (|| {
+        let io = Effects::new(env, callback)?;
+        let call = |step: Cold, arg| io.send(step as i64, arg);
+        let effect = |step| call(step, 0);
+        let mut count = count as usize;
+        if operation != 2 {
+            let hidden = operation == 1;
+            if effect(Match)? != 1 || (!hidden && effect(SameObject)? != 1) {
+                if hidden {
+                    return Some(0); // caller quarantines the unowned hidden file
+                }
+                effect(Ambiguous)?;
+                return Some(count as i32);
+            }
+            if !hidden {
+                effect(Bind)?;
+            }
+            let pinned = effect(Pinned)? != 0;
+            if !pinned {
+                effect(Unblock)?;
+            }
+            if pinned || deferred != 0 {
+                if hidden && effect(SameObject)? != 1 {
+                    return Some(0);
+                }
+                call(Keep, i64::from(pinned))?;
+                return Some(if hidden { 1 } else { count as i32 });
+            }
+            if hidden {
+                // Replay revalidates the complete descriptor again immediately
+                // before settlement; false cannot become a successful release.
+                if effect(Verify)? != 1 {
+                    return Some(0);
+                }
+                return (effect(Replay)? == 1).then_some(1);
+            }
+            effect(Claim)?;
+            effect(if call(Verify, 1)? == 1 { Unlink } else { Preserve })?;
+            call(Stage, count as i64)?;
+            count += 1;
+            if count < RETIREMENT_BATCH {
+                return Some(count as i32);
+            }
+        }
+
+        // Copy only a complete or final numeric batch. Never hold an array
+        // lease across Java I/O or let a pending exception run a second step.
+        let mut ids = [0i32; RETIREMENT_BATCH];
+        if count != 0 {
+            (j.get_int_region)(env, queued, 0, count as i32, ids.as_mut_ptr());
+            if (j.exception_check)(env) != 0 {
+                return None;
+            }
+            flush_batch(&mut ids[..count], &call)?;
+        }
+        if operation == 2 {
+            count = 0;
+            loop {
+                let id = effect(Next)?;
+                if id == -1 {
+                    break;
+                }
+                let key = u32::try_from(id).ok()?;
+                if call(Absent, id)? == 1 {
+                    ids[count] = key as i32;
+                    count += 1;
+                    if count == RETIREMENT_BATCH {
+                        flush_batch(&mut ids, &call)?;
+                        count = 0;
+                    }
+                }
+            }
+            flush_batch(&mut ids[..count], &call)?;
+        }
+        Some(0)
+    })()
+    .unwrap_or(-1)
+}
+
+// Only an unchanged revision and a positively absent destination can
+// authorize a second copy. Neither a failed move nor a failed observation
+// by itself proves that the source still owns the bytes.
+#[repr(i32)]
+enum Preserve {
+    Move,
+    SourcePresent,
+    SourceMissing,
+    TargetMissing,
+    Unchanged,
+    Moved,
+    SyncTarget,
+    SyncSource,
+    Release,
+    Uncertain,
+    Changed,
+    PendingChanged,
+    Copy,
+    VerifyTarget,
+    VerifySource,
+    VerifyIdentity,
+    CommitCopy,
+    Claim,
+    Proof,
+    Unlink,
+    Rescue,
+}
+
+fn preserve(operation: i32, call: impl Fn(Preserve) -> Option<bool>) -> Option<bool> {
+    use Preserve::*;
+    let fail = |reason| {
+        call(reason)?;
+        Some(false)
+    };
+    let require = |step| call(step)?.then_some(());
+    let sync = || {
+        require(SyncTarget)?;
+        require(SyncSource)
+    };
+    match operation {
+        0 => {
+            require(Move)?;
+            if call(Moved)? && call(SourceMissing)? {
+                sync()?;
+                if !call(Moved)? {
+                    return fail(Changed);
+                }
+                return call(Release);
+            }
+            if !call(TargetMissing)? || !call(Unchanged)? {
+                return fail(Uncertain);
+            }
+            require(Release)?;
+        }
+        1 => {
+            // A transient inspection error can hide a no-op. Otherwise
+            // replay both barriers against the same object, never a new move.
+            if call(SourcePresent)? && call(TargetMissing)? && call(Unchanged)? {
+                return call(Release);
+            }
+            let owned = || Some(call(SourceMissing)? && call(Moved)?);
+            if !owned()? {
+                return fail(PendingChanged);
+            }
+            sync()?;
+            if !owned()? {
+                return fail(PendingChanged);
+            }
+            return call(Release);
+        }
+        2 => {} // torn frame evidence: retain original for the append owner
+        _ => return None,
+    }
+    for step in [Copy, VerifyTarget, VerifySource, VerifyIdentity, CommitCopy] {
+        require(step)?;
+    }
+    if operation == 2 {
+        return Some(true);
+    }
+    require(Claim)?;
+    call(if call(Proof)? { Unlink } else { Rescue })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_preserve"]
+unsafe extern "system" fn preserve_jni(env: Env, _: Object, operation: i32, owner: Object) -> u8 {
+    let Some(test) = crate::recorder::predicate(env, owner) else {
+        return 0;
+    };
+    u8::from(preserve(operation, |step| test(step as i32)).unwrap_or(false))
+}

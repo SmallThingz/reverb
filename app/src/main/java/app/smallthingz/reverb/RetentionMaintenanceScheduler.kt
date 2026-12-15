@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.ServiceWire.Idle
+
 /**
  * Rust owns transitions. A single private monitor makes the committed words and
  * all owner queries atomic. Polls (including the clean durability tick) never
@@ -174,14 +176,17 @@ internal fun settleIdleServiceLifetime(
     stopService: () -> Unit,
 ) {
     val generation = retention.currentGeneration()
-    if (generation != null) {
-        if (protectRetention()) return
-        retention.clearGeneration(generation)
-        if (retention.isActive()) return
+    ServiceWire.idle(generation != null) { op ->
+        when (Idle.entries[op]) {
+            Idle.PROTECT -> return@idle protectRetention()
+            Idle.RETIRE -> retention.clearGeneration(checkNotNull(generation))
+            Idle.ACTIVE -> return@idle retention.isActive()
+            Idle.DROP -> stopForeground()
+            Idle.SETTINGS -> return@idle settingsActive()
+            Idle.STOP -> stopService()
+        }
+        true
     }
-    // Settings owns a started lifetime, but cannot remove another owner's data-sync foreground.
-    stopForeground()
-    if (!settingsActive()) stopService()
 }
 
 /** One pending audio wake per service, never a cached store observation. */

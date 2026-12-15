@@ -106,3 +106,307 @@ extern "system" fn failure_suffix(_: Env, _: Object, previous: i32, depth: i32, 
         shared * 2
     }
 }
+
+// Ordinals match ServiceWire. Each invocation owns its transaction on the
+// stack. A missing result means an exception is pending: issue no more calls.
+#[repr(i32)]
+pub(crate) enum Start {
+    Save,
+    Recompress,
+    RememberId,
+    ReleaseId,
+    Apply,
+    SettingsActive,
+    ForegroundExport,
+    ExportActive,
+    ClearActive,
+    RetentionActive,
+    Tile,
+    DebugEnabled,
+    Enable,
+    Debug,
+    AdmitMic,
+    PromoteMic,
+    PostMic,
+    Settle,
+    Sticky,
+}
+
+pub(crate) fn dispatch_start(command: i32, effect: impl Fn(Start) -> Option<bool>) -> Option<bool> {
+    use Start::*;
+    match command {
+        0 | 10 => {
+            if command == 10 && effect(DebugEnabled)? {
+                effect(Enable)?;
+            }
+            effect(RememberId)?;
+            if !effect(AdmitMic)? {
+                effect(Settle)?;
+                return Some(false);
+            }
+            // Android refusal already posted the failed attempt to the audio
+            // owner. Only a refused enqueue of a successful start settles here.
+            if !effect(PromoteMic)? {
+                return Some(false);
+            }
+            if !effect(PostMic)? {
+                effect(Settle)?;
+                return Some(false);
+            }
+            effect(Debug)?;
+            return Some(true);
+        }
+        1 => {
+            effect(Save)?;
+        }
+        2 => {
+            effect(Recompress)?;
+        }
+        3 | 9 => {
+            effect(RememberId)?;
+            if command == 3 || !effect(Tile)? {
+                effect(ReleaseId)?;
+            }
+        }
+        4..=8 => {
+            let owner = match command {
+                4 => Apply,
+                5 => SettingsActive,
+                6 => {
+                    effect(ForegroundExport)?;
+                    ExportActive
+                }
+                7 => ClearActive,
+                _ => RetentionActive,
+            };
+            if !effect(owner)? {
+                effect(Settle)?;
+            }
+        }
+        11 => {
+            effect(Debug)?;
+            return Some(false);
+        }
+        _ => return Some(false),
+    }
+    // Even a short-lived delivery changes Android's restart policy. Sample
+    // the published durable intent after all effects, never the fsync lock.
+    effect(Sticky)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_ServiceWire_dispatch"]
+unsafe extern "system" fn dispatch(
+    env: Env,
+    owner: Object,
+    action: Object,
+    debug: u8,
+    effects: Object,
+) -> u8 {
+    let command = start(env, owner, action, debug);
+    if ((**env).exception_check)(env) != 0 {
+        return 0;
+    }
+    crate::recorder::predicate(env, effects)
+        .and_then(|call| dispatch_start(command, |op| call(op as i32)))
+        .unwrap_or(false) as u8
+}
+
+#[repr(i32)]
+pub(crate) enum Work {
+    Destroying,
+    Command,
+    Drain,
+    Pending,
+    Capture,
+    Export,
+    Clear,
+    Sync,
+    Recording,
+    Mic,
+    PublishedClear,
+    PromoteExport,
+    PromoteClear,
+    RefreshClear,
+    Idle,
+    TimedOut,
+    Listening,
+    Enabled,
+    Blocked,
+    Drop,
+    MicAfterExport,
+    MicAfterClear,
+    MicWithExport,
+    Cold,
+    StartExport,
+    StartClear,
+    RefreshExport,
+    CanRefreshClear,
+    ProtectExport,
+    ProtectClear,
+}
+
+pub(crate) fn work(event: i32, effect: impl Fn(Work) -> Option<bool>) -> Option<()> {
+    use Work::*;
+    match event {
+        0 => (),
+        1 | 2 => {
+            let export = event == 1;
+            if effect(Destroying)? || effect(if export { Export } else { Clear })? {
+                return Some(());
+            }
+            match crate::recorder::restoration(
+                export,
+                effect(TimedOut)?,
+                effect(Listening)?,
+                effect(Enabled)?,
+                effect(Blocked)?,
+            ) {
+                1 => return effect(Drop).map(|_| ()),
+                2 => {
+                    let op = if export {
+                        MicAfterExport
+                    } else if effect(Export)? {
+                        MicWithExport
+                    } else {
+                        MicAfterClear
+                    };
+                    return effect(op).map(|_| ());
+                }
+                _ => (), // re-evaluate live owners below
+            }
+        }
+        3 | 4 => {
+            let export = event == 3;
+            if effect(Cold)? {
+                effect(if export { StartExport } else { StartClear })?;
+            }
+            // Read the latest type only after Android accepts started lifetime.
+            if effect(if export {
+                RefreshExport
+            } else {
+                CanRefreshClear
+            })? {
+                effect(if export { ProtectExport } else { ProtectClear })?;
+            }
+            return Some(());
+        }
+        _ => return None,
+    }
+    // Stop at the first owner: never contend on a lower priority work lock.
+    for guard in [Destroying, Command, Drain, Pending, Capture] {
+        if effect(guard)? {
+            return Some(());
+        }
+    }
+    // Finishing work can race its replacement. Recheck the selected owner
+    // before promotion, but never fall through to idle on a failed recheck.
+    if effect(Export)? {
+        if !effect(Destroying)? && effect(Export)? && !effect(Sync)? {
+            effect(PromoteExport)?;
+        }
+    } else if effect(Clear)? {
+        if effect(Destroying)? || !effect(Clear)? || (effect(Recording)? && effect(Mic)?) {
+            return Some(());
+        }
+        let protected = effect(Sync)?;
+        if !effect(PublishedClear)? {
+            effect(if protected {
+                RefreshClear
+            } else {
+                PromoteClear
+            })?;
+        }
+    } else {
+        effect(Idle)?;
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_ServiceWire_work"]
+unsafe extern "system" fn work_jni(env: Env, _: Object, event: i32, effects: Object) {
+    if let Some(call) = crate::recorder::predicate(env, effects) {
+        let _ = work(event, |op| call(op as i32));
+    }
+}
+
+#[repr(i32)]
+pub(crate) enum Expiry {
+    Retention,
+    Retire,
+    SyncFailure,
+    CancelExport,
+    CancelClear,
+    Ui,
+    ClearFailed,
+    RetentionFailed,
+    Drain,
+    Drop,
+    Stop,
+}
+
+pub(crate) fn expire(timeout: i32, effect: impl Fn(Expiry) -> Option<bool>) -> Option<()> {
+    use Expiry::*;
+    let retention = effect(Retention)?;
+    if retention {
+        effect(Retire)?;
+    }
+    if timeout & 2 != 0 {
+        effect(SyncFailure)?;
+        effect(CancelExport)?;
+        if effect(CancelClear)? && !effect(Ui)? {
+            effect(ClearFailed)?;
+        }
+        if retention {
+            effect(RetentionFailed)?;
+        }
+    }
+    effect(Drain)?;
+    effect(Drop)?;
+    effect(Stop)?;
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_ServiceWire_expire"]
+unsafe extern "system" fn expire_jni(env: Env, _: Object, timeout: i32, effects: Object) {
+    if let Some(call) = crate::recorder::predicate(env, effects) {
+        let _ = expire(timeout, |op| call(op as i32));
+    }
+}
+
+#[repr(i32)]
+pub(crate) enum Idle {
+    Protect,
+    Retire,
+    Active,
+    Drop,
+    Settings,
+    Stop,
+}
+
+// The generation sampled on entry stays local to the Android frame. A new
+// generation acquired during a failed promotion must retain its own lease.
+pub(crate) fn idle(retention: bool, effect: impl Fn(Idle) -> Option<bool>) -> Option<()> {
+    use Idle::*;
+    if retention {
+        if effect(Protect)? {
+            return Some(());
+        }
+        effect(Retire)?;
+        if effect(Active)? {
+            return Some(());
+        }
+    }
+    // Settings needs started lifetime, but not a foreground notification.
+    effect(Drop)?;
+    if !effect(Settings)? {
+        effect(Stop)?;
+    }
+    Some(())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_ServiceWire_idle"]
+unsafe extern "system" fn idle_jni(env: Env, _: Object, retention: u8, effects: Object) {
+    if let Some(call) = crate::recorder::predicate(env, effects) {
+        let _ = idle(retention != 0, |op| call(op as i32));
+    }
+}
