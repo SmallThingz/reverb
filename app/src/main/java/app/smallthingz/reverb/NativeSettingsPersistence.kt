@@ -57,73 +57,46 @@ internal class NativeSettingsPersistence(
         submission: SettingsDraftController.Submission,
         malformedSilence: DurablePreferenceValueSnapshot?,
     ): NativeSettingsCommit? {
-        val submittedSnapshot=submission.snapshot
-        // Disabled presentation of corrupt data is not a request to replace it.
-        val writeSilence = malformedSilence == null || submittedSnapshot.silenceGate != previous.silenceGate
-        val writeAutoStart = submittedSnapshot.autoStartAfterRestart != previous.autoStartAfterRestart
-        var committedAutoStart = submittedSnapshot.autoStartAfterRestart
-        val originalSnapshot=previous
-        val currentSnapshot=submittedSnapshot
-        val activeRetentionMode=submittedSnapshot.retentionMode
-        val oneShotRetentionTime=submittedSnapshot.oneShotRetentionTime
-        val loopingRetentionTime=submittedSnapshot.loopingRetentionTime
-        val requestedOneShotSizeBytes=submittedSnapshot.oneShotRetentionSizeBytes
-        val requestedLoopingSizeBytes=submittedSnapshot.loopingRetentionSizeBytes
-        val format=requireNotNull(submittedSnapshot.format)
-        val codec=ExportCodec.PCM_16
-        val sampleFormat=submittedSnapshot.sampleFormat
-        val source=requireNotNull(submittedSnapshot.source)
-        val channelMode=requireNotNull(submittedSnapshot.channelMode)
-        val route=requireNotNull(submittedSnapshot.route)
-        val sampleRate=submittedSnapshot.sampleRate
-        val selectedTheme=submittedSnapshot.themeMode
-        val selectedExportTreeUri=submittedSnapshot.exportDirectoryUri?.let(Uri::parse)
-        val retentionConfiguration=RetentionConfiguration(activeRetentionMode,
-            oneShotRetentionTime.toLong(),requestedOneShotSizeBytes,
-            loopingRetentionTime.toLong(),requestedLoopingSizeBytes)
-        var committedOutputFormat=format
-        val preferences=getRecorderPreferences(context)
-        val invalidateCachedOneShotFull = shouldInvalidateCachedOneShotFull(
-            previousMode = originalSnapshot.retentionMode,
-            newMode = activeRetentionMode,
-            previousTimeSeconds = originalSnapshot.oneShotRetentionTime,
-            newTimeSeconds = oneShotRetentionTime,
-            previousSizeBytes = originalSnapshot.oneShotRetentionSizeBytes,
-            newSizeBytes = requestedOneShotSizeBytes,
-            previousSampleRate = originalSnapshot.sampleRate,
-            newSampleRate = sampleRate,
-            previousChannelMode = originalSnapshot.channelMode,
-            newChannelMode = channelMode,
-            previousSampleFormat = originalSnapshot.sampleFormat,
-            newSampleFormat = sampleFormat,
-        )
-        val settingsEditor = preferences.edit()
-            .putInt(PrefKey.RETENTION_MODE, activeRetentionMode.storageCode.toInt())
-            .putLong(PrefKey.ONE_SHOT_RETENTION_SECONDS, oneShotRetentionTime.toLong())
-            .putLong(PrefKey.ONE_SHOT_AUDIO_MEMORY_SIZE, requestedOneShotSizeBytes)
-            .putLong(PrefKey.RETENTION_SECONDS, loopingRetentionTime.toLong())
-            .putLong(PrefKey.AUDIO_MEMORY_SIZE, requestedLoopingSizeBytes)
-            .putString(PrefKey.RETENTION_CONFIG_DIGEST, retentionConfigurationDigest(retentionConfiguration))
-            .putInt(PrefKey.OUTPUT_CODEC, codec.storageCode.toInt())
-            .putInt(PrefKey.FLAC_COMPRESSION_LEVEL, submittedSnapshot.flacCompression)
-            .putBoolean(PrefKey.QUICK_SAVE_ENABLED, submittedSnapshot.quickSaveEnabled)
-            .putInt(PrefKey.QUICK_SAVE_SECONDS, submittedSnapshot.quickSaveSeconds)
-            .putString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM.name, submittedSnapshot.silenceHistogram)
-            .putInt(PrefKey.PCM_SAMPLE_FORMAT, sampleFormat.storageCode.toInt())
+        val value = submission.snapshot
+        val format = requireNotNull(value.format)
+        val source = requireNotNull(value.source)
+        val channelMode = requireNotNull(value.channelMode)
+        val route = requireNotNull(value.route)
+        val selectedExportTreeUri = value.exportDirectoryUri?.let(Uri::parse)
+        val retentionConfiguration = RetentionConfiguration(value.retentionMode,
+            value.oneShotRetentionTime.toLong(), value.oneShotRetentionSizeBytes,
+            value.loopingRetentionTime.toLong(), value.loopingRetentionSizeBytes)
+        var committedOutputFormat = format
+        var committedAutoStart = value.autoStartAfterRestart
+        val preferences = getRecorderPreferences(context)
+        val invalidate = shouldInvalidateCachedOneShotFull(
+            previous.retentionMode, value.retentionMode, previous.oneShotRetentionTime, value.oneShotRetentionTime,
+            previous.oneShotRetentionSizeBytes, value.oneShotRetentionSizeBytes, previous.sampleRate, value.sampleRate,
+            previous.channelMode, channelMode, previous.sampleFormat, value.sampleFormat)
+        // Bind field ownership before entering the durable transaction.
+        val fields = LibraryRouter.route(0x53540008,
+            (if (malformedSilence != null) 1 else 0) or (if (value.silenceGate != previous.silenceGate) 2 else 0) or
+            (if (value.autoStartAfterRestart != previous.autoStartAfterRestart) 4 else 0) or
+            (if (value.autoStartAfterRestart) 8 else 0) or (if (invalidate) 16 else 0))
+        val writeSilence = fields and 1 != 0
+        val writeAutoStart = fields and 2 != 0
+        val invalidateCachedOneShotFull = fields and 16 != 0
+        val settingsEditor = preferences.edit().putRetention(retentionConfiguration)
+            .putInt(PrefKey.OUTPUT_CODEC, ExportCodec.PCM_16.storageCode.toInt())
+            .putInt(PrefKey.FLAC_COMPRESSION_LEVEL, value.flacCompression)
+            .putBoolean(PrefKey.QUICK_SAVE_ENABLED, value.quickSaveEnabled)
+            .putInt(PrefKey.QUICK_SAVE_SECONDS, value.quickSaveSeconds)
+            .putString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM.name, value.silenceHistogram)
+            .putInt(PrefKey.PCM_SAMPLE_FORMAT, value.sampleFormat.storageCode.toInt())
             .putInt(PrefKey.AUDIO_SOURCE, source.storageCode.toInt())
             .putInt(PrefKey.CHANNEL_MODE, channelMode.storageCode.toInt())
             .putInt(PrefKey.INPUT_ROUTE, route.storageCode.toInt())
-            .putInt(PrefKey.SAMPLE_RATE, sampleRate)
-            .putInt(PrefKey.THEME_MODE, selectedTheme.storageCode.toInt())
-        if (writeSilence) settingsEditor.putString(PrefKey.SILENCE_GATE, submittedSnapshot.silenceGate)
-        if (invalidateCachedOneShotFull) {
-            settingsEditor.putBoolean(PrefKey.QUICK_TILE_ONE_SHOT_FULL, false)
-        }
-        if (selectedExportTreeUri != null) {
-            settingsEditor.putString(PrefKey.EXPORT_DIRECTORY_URI, selectedExportTreeUri.toString())
-        } else {
-            settingsEditor.remove(PrefKey.EXPORT_DIRECTORY_URI)
-        }
+            .putInt(PrefKey.SAMPLE_RATE, value.sampleRate)
+            .putInt(PrefKey.THEME_MODE, value.themeMode.storageCode.toInt())
+        if (writeSilence) settingsEditor.putString(PrefKey.SILENCE_GATE, value.silenceGate)
+        if (invalidateCachedOneShotFull) settingsEditor.putBoolean(PrefKey.QUICK_TILE_ONE_SHOT_FULL, false)
+        if (selectedExportTreeUri != null) settingsEditor.putString(PrefKey.EXPORT_DIRECTORY_URI, selectedExportTreeUri.toString())
+        else settingsEditor.remove(PrefKey.EXPORT_DIRECTORY_URI)
         val transactionService = service
         // Once the recovery/preferences transaction starts, a configuration change or Activity
         // disposal may cancel only the UI tail. A successful durable commit must still reach the
@@ -134,7 +107,7 @@ internal class NativeSettingsPersistence(
                 val committed = withContext(Dispatchers.IO) {
                 withRetentionPersistenceLock {
                     val previousAutoStart = preferences.snapshotDurablePreferenceValue(PrefKey.AUTO_START_AFTER_RESTART)
-                    committedAutoStart = if (writeAutoStart) submittedSnapshot.autoStartAfterRestart
+                    committedAutoStart = if (writeAutoStart) value.autoStartAfterRestart
                         else previousAutoStart.value == true
                     if (writeAutoStart) settingsEditor.putBoolean(PrefKey.AUTO_START_AFTER_RESTART, committedAutoStart)
                     val settingsCommitted = withSilenceTransaction(submission.originalSilenceRaw, malformedSilence) {
@@ -180,16 +153,16 @@ internal class NativeSettingsPersistence(
                                     originalFormat = previous.format ?: ExportFormat.WAV,
                                     selectedFormat = format,
                                     readCurrentFormat = { getConfiguredOutputFormat(context) },
-                                    codec = codec,
-                                    sampleRate = sampleRate,
+                                    codec = ExportCodec.PCM_16,
+                                    sampleRate = value.sampleRate,
                                     channelMode = channelMode,
-                                    sampleFormat = sampleFormat,
+                                    sampleFormat = value.sampleFormat,
                                     commit = { output ->
                                         committedOutputFormat = output
                                         settingsEditor.putInt(PrefKey.OUTPUT_FORMAT, output.storageCode.toInt())
                                         // Recheck after recovery IO, immediately before the opt-in commit.
                                         // Untouched durable ON does not gate unrelated Settings changes.
-                                        if (writeAutoStart && committedAutoStart && !BootResumeActivity.overlayAvailable(context)) {
+                                        if (fields and 4 != 0 && !BootResumeActivity.overlayAvailable(context)) {
                                             throw IOException(context.getString(R.string.auto_start_permission_missing))
                                         }
                                         if (writeAutoStart) autoStartAttempted = true
@@ -235,15 +208,15 @@ internal class NativeSettingsPersistence(
                         if (writeAutoStart || !AutoStartAfterRestart.policy.state.value.unavailable) {
                             AutoStartAfterRestart.policy.publishCommitted(committedAutoStart)
                         }
-                        if (writeAutoStart && !committedAutoStart) {
+                        if (fields and 8 != 0) {
                             try { BootResumeNotification.dismissAutomaticStatus(context) }
                             catch (error: Exception) {
                                 AppFeedbackCenter.post(actionableErrorMessage(context,
                                     resources.getString(R.string.settings_apply_failed), error), FeedbackTone.ERROR)
                             }
                         }
-                        processCommittedTheme.publishCommitted(submittedSnapshot.themeMode)
-                        applyLaunchThemeMode(context, submittedSnapshot.themeMode)
+                        processCommittedTheme.publishCommitted(value.themeMode)
+                        applyLaunchThemeMode(context, value.themeMode)
                     }
                     settingsCommitted
                 }

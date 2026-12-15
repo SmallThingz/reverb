@@ -5,7 +5,6 @@ import java.util.function.IntUnaryOperator
 /** Native replay decides when an exact journal entry may be retired. */
 internal object OutputCleanupReplay {
     init { System.loadLibrary("reverb_file_move") }
-    external fun scan(raw: String, staging: Boolean, hint: Boolean): IntArray?
     // Resolve both operations before publication; no first-time JNI link after finalize.
     fun stagingPlan(kind: Int, current: Boolean, tracked: Boolean, format: Int) =
         stageRecovery(0, kind, current, tracked, format)

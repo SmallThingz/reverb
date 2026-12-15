@@ -62,9 +62,12 @@ internal object CapturePolicy {
     enum class InputEffect {
         SEAL, CURRENT, RELEASE, PREPARE, CREATE, INSTALL, DISCARD, INITIALIZED,
         START, RECORDING, ARM, READY, QUEUE, ACTIVATE,
+        PENDING_STOP, SEAL_STOP, RETIRE_STOP, CONFIGURE, SELECT_TARGET, PUBLISH_READY,
+        WRITABLE, SAMPLE_GENERATION, PAUSE, RETRY_ALLOWED, RETRY, TRIM,
     }
     const val STARTED = 1
     const val INVALID_INPUT = 2
+    external fun startInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
     external fun launchInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
     external fun drainCurrent(continuity: Long, currentContinuity: Long, command: Long, currentCommand: Long,
         release: Long, currentRelease: Long, owned: Boolean, listening: Boolean, enabled: Boolean): Boolean
@@ -80,6 +83,10 @@ internal object CapturePolicy {
         formats: Int, format: Int, probe: java.util.function.IntPredicate): Boolean
     const val TOGGLE = 1
     const val EXACT_STOP = 2
+    enum class Tap { REJECT, TOGGLE, STOP, REFRESH, TILE_TOGGLE, TILE_STOP }
+    external fun tapRoute(tap: Long, lastStop: Long, exact: Boolean, tile: Boolean): Int
+    external fun configurationRetry(unavailable: Boolean, blocked: Boolean, admitted: Boolean,
+        pending: Boolean, listening: Boolean, closing: Boolean, other: Boolean): Boolean
     external fun routeTap(tap: Long, lastStop: Long, exact: Boolean): Int
     external fun exactStop(ready: Boolean, inputOwned: Boolean, recordOwned: Boolean, release: Long,
         currentRelease: Long, continuity: Long, currentContinuity: Long, sameSlot: Boolean,
@@ -125,6 +132,30 @@ internal object CapturePolicy {
     external fun intentWrites(valid: Boolean, previous: Boolean, start: Boolean, stored: Boolean): Boolean
     external fun commitIntent(kind: Int, valid: Boolean, previous: Boolean, stored: Boolean, active: Boolean,
         effect: java.util.function.IntPredicate): Int
+    enum class Mutation {
+        INVALID, WRITE_SLOT, WRITE_ENABLED, WRITE_BOTH, RESERVE_STOP, ROLLBACK,
+        QUEUE_DRAIN, OWN_DRAIN, DURABLE, ACTIVATE, CLEAR_FAILURE, DISCONTINUE,
+        VERSION_COMMAND, READ_COMMAND, ACCEPT_CONTROL, INGRESS, SELECT_SLOT, HANDOFF_SLOT, MARK_HANDOFF, ACCEPT_SELECTION,
+    }
+    const val REFRESH_TILES = 2
+    const val ADOPT_READER = 3
+    const val BEGIN_CAPTURE = 4
+    external fun transition(kind: Int, valid: Boolean, previous: Boolean, stored: Boolean, active: Boolean,
+        effect: java.util.function.IntPredicate): Int
+    enum class Terminal {
+        COMMIT, ROLLBACK, BLOCK_PERSISTENCE, REVOKE_AUTHORITY, RESERVE, OWN_DRAIN, DISABLE,
+        NOTICE_CLEARED, NOTICE_RETAINED, DISMISS, PUBLISH, LOST_INTENT, LOST_MARKER,
+    }
+    external fun terminalStop(full: Boolean, effect: java.util.function.IntPredicate): Int
+    const val ADMIT = 0
+    const val RETRY_FOCUS = 1
+    const val DENIED = 2
+    external fun foregroundStep(event: Int, phase: Int, closing: Boolean, enabled: Boolean, timedOut: Boolean,
+        blocked: Boolean, focused: Boolean, expected: Long, current: Long, ticket: Long, liveTicket: Long): Int
+    const val TRANSFERRED = 1
+    const val REFUSED = 2
+    external fun shutdown(initialized: Boolean, writer: Boolean, ready: Boolean, listening: Boolean,
+        attached: Boolean, effect: java.util.function.IntPredicate): Int
     external fun lifetimeTable(): ByteArray
     external fun recordingTiles(): ByteArray
     external fun quickTileRows(raw: String, history: Boolean): IntArray?

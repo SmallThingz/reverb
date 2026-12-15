@@ -45,3 +45,28 @@ internal fun submitCommittedDurableUiBooleanAttempt(
         runCatching { onTerminal(result) }
     }
 }
+
+/** Android owns jobs and failure identities. A superseded draft rereads
+ * immediately without resetting the lifetime's failure announcement. */
+internal suspend fun hydrateRecordingPreferences(
+    pending: () -> Boolean,
+    revision: () -> Long = { 0L },
+    report: (Exception?) -> Unit,
+    read: suspend () -> DurableUiAttemptResult,
+) {
+    var retry = DURABLE_UI_RETRY_INITIAL_MILLIS
+    var reported = false
+    while (pending()) {
+        val before = revision()
+        val outcome = read()
+        val state = (if (outcome.succeeded) 1 else 0) or (if (revision() != before) 2 else 0) or
+            (if (reported) 4 else 0)
+        when (LibraryRouter.route(0x53540006, state)) {
+            0 -> return
+            1 -> { retry = DURABLE_UI_RETRY_INITIAL_MILLIS; continue }
+            2 -> { report(outcome.failure); reported = true }
+        }
+        kotlinx.coroutines.delay(retry)
+        retry = nextDurableUiRetryDelayMillis(retry)
+    }
+}

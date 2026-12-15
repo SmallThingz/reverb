@@ -27,6 +27,10 @@ name = "phase"
 path = "../../test/rust/phase.rs"
 
 [[test]]
+name = "recorder"
+path = "../../test/rust/recorder.rs"
+
+[[test]]
 name = "silence"
 path = "../../test/rust/silence.rs"
 

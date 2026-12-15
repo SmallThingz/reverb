@@ -123,6 +123,7 @@ mod playback;
 mod consent;
 mod deletion_wire;
 mod journal_wire;
+mod receipts;
 mod catalog;
 mod service_command;
 mod retention_scheduler;

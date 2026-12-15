@@ -11,8 +11,8 @@ internal fun captureConfigurationRetryMayRun(
     recorderListening: Boolean,
     serviceDestroying: Boolean,
     otherWorkPending: Boolean,
-): Boolean = configurationUnavailable && persistenceFailureBlocked && storesAdmitted &&
-    !initializationPending && !recorderListening && !serviceDestroying && !otherWorkPending
+): Boolean = CapturePolicy.configurationRetry(configurationUnavailable, persistenceFailureBlocked, storesAdmitted,
+    initializationPending, recorderListening, serviceDestroying, otherWorkPending)
 
 internal fun captureBlobCommandMaySubmit(
     action: CaptureBlobTapAction,

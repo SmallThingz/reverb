@@ -38,47 +38,35 @@ internal class AutoStartPolicy {
     private val mutable = MutableStateFlow(AutoStartChoice())
     val state: StateFlow<AutoStartChoice> get() = mutable
     @Synchronized fun revision(): Long = revision
-    @Synchronized fun load(expected: Long, enabled: Boolean) {
-        if (expected == revision && !mutable.value.saving && !mutable.value.permissionPending && !mutable.value.unavailable)
-            mutable.value = AutoStartChoice(loaded = true, enabled = enabled)
+    private val AutoStartChoice.word get() = (if (loaded) 1 else 0) or (if (enabled) 2 else 0) or
+        (if (saving) 4 else 0) or (if (permissionPending) 8 else 0) or (if (unavailable) 16 else 0)
+
+    // Capture the receipt before publishing: a StateFlow observer can reenter.
+    private fun transition(op: Int, enabled: Boolean? = false, expected: Long = revision): AutoStartChange? {
+        val word = mutable.value.word or (if (revision == expected) 32 else 0) or
+            when (enabled) { true -> 64; false -> 0; null -> 128 }
+        val plan = LibraryRouter.route(0x53550000 + op, word)
+        if (plan and 32 != 0) revision++
+        val receipt = if (plan and 64 != 0) AutoStartChange(revision, plan and 2 != 0) else null
+        if ((plan and 31) != (word and 31)) mutable.value = AutoStartChoice(
+            plan and 1 != 0, plan and 2 != 0, plan and 4 != 0, plan and 8 != 0, plan and 16 != 0)
+        return receipt
     }
-    @Synchronized fun request(enabled: Boolean): AutoStartChange {
-        val request = AutoStartChange(++revision, enabled)
-        mutable.value = mutable.value.copy(loaded = true, enabled = enabled, saving = true, permissionPending = false)
-        return request
-    }
-    @Synchronized fun requestPermission(): Long {
-        ++revision
-        mutable.value = mutable.value.copy(permissionPending = true)
-        return revision
-    }
-    @Synchronized fun cancelPermission(expected: Long) {
-        if (expected == revision && mutable.value.permissionPending) {
-            ++revision
-            mutable.value = mutable.value.copy(permissionPending = false)
-        }
-    }
-    @Synchronized fun permissionReturned(expected: Long, granted: Boolean): AutoStartChange? {
-        if (expected != revision || !mutable.value.permissionPending) return null
-        if (!granted) { cancelPermission(expected); return null }
-        return request(true)
-    }
+
+    @Synchronized fun load(expected: Long, enabled: Boolean) { transition(0, enabled, expected) }
+    @Synchronized fun request(enabled: Boolean) = checkNotNull(transition(1, enabled))
+    @Synchronized fun requestPermission(): Long { transition(2); return revision }
+    @Synchronized fun cancelPermission(expected: Long) { transition(3, expected = expected) }
+    @Synchronized fun permissionReturned(expected: Long, granted: Boolean): AutoStartChange? =
+        transition(if (granted) 4 else 3, expected = expected)
     @Synchronized fun current(change: AutoStartChange): Boolean = change.revision == revision
     @Synchronized fun complete(change: AutoStartChange, storedEnabled: Boolean?) {
-        if (current(change)) mutable.value = AutoStartChoice(loaded = true, enabled = storedEnabled == true,
-            unavailable = storedEnabled == null)
+        transition(5, storedEnabled, change.revision)
     }
-    /** Settings calls these only under the shared durable retention/preferences lock. */
-    @Synchronized fun publishCommitted(enabled: Boolean) {
-        val committed = AutoStartChoice(loaded = true, enabled = enabled)
-        if (mutable.value != committed) { ++revision; mutable.value = committed }
-    }
-    @Synchronized fun markUnavailable() {
-        ++revision
-        mutable.value = AutoStartChoice(loaded = true, unavailable = true)
-    }
+    @Synchronized fun publishCommitted(enabled: Boolean) { transition(6, enabled) }
+    @Synchronized fun markUnavailable() { transition(7) }
     @Synchronized fun admission(): Long? = revision.takeIf {
-        mutable.value.let { it.loaded && it.enabled && !it.saving && !it.permissionPending && !it.unavailable }
+        LibraryRouter.route(0x53550008, mutable.value.word) != 0
     }
     @Synchronized fun currentAdmission(expected: Long): Boolean = admission() == expected
 }

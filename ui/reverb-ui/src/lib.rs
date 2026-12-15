@@ -441,9 +441,124 @@ pub mod duration {
     }
 }
 
-/// Retained Settings screen. Android keeps the actual draft, owner identities
+/// Retained Settings screen. Android keeps immutable payloads, platform identities
 /// and durable transaction. Actions project gates once, never on frame reads.
 pub mod settings {
+    pub mod draft;
+    /// Android keeps Activity/launcher identity and supplies facts at each
+    /// real boundary. No read before leaving a panel authorizes a later grant.
+    pub fn preferences(op: i32, facts: i32) -> i32 {
+        let has = |bit| facts & bit != 0;
+        match op {
+            // Shared hydration: stop, immediate replacement, warn and wait, wait.
+            6 if has(1) => 0,
+            6 if has(2) => 1,
+            6 if has(4) => 3,
+            6 => 2,
+            // Only increases in the active unit or geometry changes invalidate full.
+            7 => i32::from(has(15) || if has(16) { has(32) } else { has(64) }),
+            // Silence fallback is display-only. Bind explicit restart writes,
+            // overlay recheck, dismissal and tile invalidation before any IO.
+            8 => i32::from(!has(1) || has(2))
+                | (i32::from(has(4)) << 1)
+                | (i32::from(has(4) && has(8)) << 2)
+                | (i32::from(has(4) && !has(8)) << 3)
+                | (i32::from(has(16)) << 4),
+            // Decide after retiring a previous request (notification may reenter).
+            9 => if has(1) && !has(2) { 2 } else { 1 },
+            10 => i32::from(has(1) && !has(2)), // current return + available
+            11 if !has(1) || (has(2) && has(4)) => 0,
+            11 if has(2) => 2, // observe overlay
+            11 => 1, // disable
+            // Storage rows require a focused feature window. Background
+            // toolbar actions need the original activation but not focus.
+            12 => match facts & 7 {
+                0 if has(8) => 1,
+                1 if has(8) && has(16) => 2,
+                2..=4 => (facts & 7) + 1,
+                _ => 0,
+            },
+            13 => (facts & 7) | (i32::from(has(2 | 4)) << 3),
+            // Channel, format, rate, source, route, compression, level and
+            // notification. Only explicit output defeats commit convergence.
+            14 => {
+                let commands = [2, 3, 1, 3, 3, 5, 4, 4];
+                commands.iter().enumerate().fold(0, |word, (i, c)| word | (*c << (i * 3)))
+            }
+            _ => 0,
+        }
+    }
+
+    /// Boot admission requires a known, enabled, durably published choice.
+    /// bit 5 requests a revision change; bit 6 issues a write receipt.
+    pub fn restart(event: i32, facts: i32) -> i32 {
+        const LOADED: i32 = 1;
+        const ENABLED: i32 = 2;
+        const SAVING: i32 = 4;
+        const PENDING: i32 = 8;
+        const UNKNOWN: i32 = 16;
+        const REVISE: i32 = 32;
+        const WRITE: i32 = 64;
+        let old = facts & 31;
+        let current = facts & 32 != 0;
+        let resolved = LOADED | ((facts >> 5) & ENABLED);
+        match event {
+            0 if current && old & (SAVING | PENDING | UNKNOWN) == 0 => resolved,
+            1 => resolved | (old & UNKNOWN) | SAVING | REVISE | WRITE,
+            2 => old | PENDING | REVISE,
+            3 | 4 if current && old & PENDING != 0 => {
+                if event == 4 {
+                    LOADED | ENABLED | (old & UNKNOWN) | SAVING | REVISE | WRITE
+                } else {
+                    (old & !PENDING) | REVISE
+                }
+            }
+            5 if current && facts & 128 != 0 => LOADED | UNKNOWN,
+            5 if current => resolved,
+            6 if old != resolved => resolved | REVISE,
+            7 => LOADED | UNKNOWN | REVISE,
+            8 => i32::from(old == (LOADED | ENABLED)),
+            _ => old,
+        }
+    }
+
+    #[test]
+    fn restart_uncertainty_outlives_refresh_and_stale_results() {
+        for old in 0..32 {
+            assert_eq!(restart(8, old), i32::from(old == 3));
+            assert_eq!(restart(0, old | 64), old);
+            assert_eq!(restart(4, old), old);
+            assert_eq!(restart(5, old | 64), old);
+            let pending = restart(2, old) & 31;
+            let writing = restart(4, pending | 32);
+            assert_eq!(writing & 127, 103 | (old & 16));
+            let unknown = restart(5, (writing & 31) | 32 | 128);
+            assert_eq!(restart(0, unknown | 32 | 64), 17);
+            assert_eq!(restart(6, unknown | 64), 35);
+            assert_eq!(restart(6, 3 | 64), 3);
+        }
+    }
+
+    #[test]
+    fn retry_and_permission_and_storage_decisions() {
+        assert_eq!((0..8).map(|f| preferences(6, f)).sum::<i32>(), 7);
+        for facts in 0..128 {
+            let changed = facts & 15 != 0;
+            let larger = if facts & 16 != 0 { facts & 32 != 0 } else { facts & 64 != 0 };
+            assert_eq!(preferences(7, facts) != 0, changed || larger);
+            let fields = preferences(8, facts);
+            assert_eq!(fields & 1 != 0, facts & 3 != 1);
+            assert_eq!(fields & 4 != 0, facts & 12 == 12);
+            assert_eq!(fields & 8 != 0, facts & 12 == 4);
+        }
+        assert_eq!(preferences(12, 1 | 8), 0);
+        assert_eq!(preferences(12, 1 | 8 | 16), 2);
+        assert_eq!(preferences(12, 4), 5);
+        assert_eq!(preferences(11, 7), 0);
+        assert_eq!(preferences(10, 3), 0);
+    }
+
+
     /// Low six input bits match settings_chrome, plus directory selection.
     /// Lower three output bits resolve system Back; only Confirm changes to
     /// immediate Undo for the toolbar. A permission review blocks commits,

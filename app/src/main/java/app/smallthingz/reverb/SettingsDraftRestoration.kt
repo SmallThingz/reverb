@@ -113,44 +113,68 @@ internal data class SettingsDraftHydration(
 /** Pending restored values remain inert until a complete, current durable hydration succeeds. */
 internal class SettingsDraftRestoration(
     private var pending: SettingsUiDraft? = null,
-    private var pendingAutoStart: Boolean? = pending?.snapshot?.autoStartAfterRestart,
+    pendingAutoStart: Boolean? = pending?.snapshot?.autoStartAfterRestart,
 ) {
-    fun save(
-        panelActive: Boolean,
-        hydrated: Boolean,
-        persisting: Boolean,
-        baseline: SettingsSnapshot,
-        currentDraft: () -> SettingsUiDraft,
-    ): List<Any> {
-        if (!panelActive) return emptyList()
-        if (!hydrated) return pending?.save(pendingAutoStart).orEmpty()
-        val draft = currentDraft()
-        // Preserve text-only/inactive edits too. During Save, even a reversal to the old
-        // baseline can be a newer draft relative to the value the transaction will commit.
-        return if (persisting || draft.snapshot != baseline || draft != SettingsUiDraft.normalized(draft.snapshot)) {
-            draft.save(draft.snapshot.autoStartAfterRestart.takeIf { it != baseline.autoStartAfterRestart })
-        } else emptyList()
+    // Sole backing store of reverb_ui::settings::draft::Draft. Not a saved-state
+    // format. Android owns the underlying immutable objects, never native handles.
+    private val frame = LongArray(7)
+    internal val phase get() = frame[0].toInt()
+    internal val edit get() = frame[1]
+    internal val output get() = frame[2]
+    internal val calibration get() = frame[3].toInt()
+    internal val dirty get() = frame[4] != 0L
+    internal val activation get() = frame[5]
+
+    internal fun send(op: Int, value: Boolean = false, extra: Boolean = false, a: Long = 0, b: Long = 0): Int =
+        LibraryRouter.editSettings(frame, op, value, extra, a, b).also { check(it >= 0) }
+
+    init {
+        if (pending != null) send(0, a = when (pendingAutoStart) { null -> 1L; false -> 2L; true -> 3L })
     }
 
-    fun hydrate(
-        expectedEditRevision: Long,
-        currentEditRevision: Long,
-        readBaseline: () -> SettingsUiDraft,
-    ): SettingsDraftHydration? {
-        if (!settingsHydrationMayApply(expectedEditRevision, currentEditRevision)) return null
-        val baseline = readBaseline()
-        val restored = pending?.let { it.copy(snapshot = it.snapshot.copy(
-            autoStartAfterRestart = pendingAutoStart ?: baseline.snapshot.autoStartAfterRestart,
-        )) }
-        pending = null
-        pendingAutoStart = null
+    internal fun release() { pending = null }
+
+    fun save(panelActive: Boolean, hydrated: Boolean, persisting: Boolean, baseline: SettingsSnapshot,
+        currentDraft: () -> SettingsUiDraft): List<Any> {
+        if (!panelActive) return emptyList()
+        val draft = (if (hydrated) currentDraft() else pending) ?: return emptyList()
+        val value = draft.snapshot
+        var changes = if (persisting) 1L else 0L
+        if (hydrated) {
+            if (value != baseline) changes = changes or 2L
+            if (changes == 0L && draft != SettingsUiDraft.normalized(value)) changes = 4L
+            if (value.autoStartAfterRestart != baseline.autoStartAfterRestart) changes = changes or 8L
+            if (value.autoStartAfterRestart) changes = changes or 16L
+        }
+        return when (send(13, panelActive, hydrated, changes)) {
+            1 -> draft.save(null)
+            2 -> draft.save(false)
+            3 -> draft.save(true)
+            else -> emptyList()
+        }
+    }
+
+    internal fun bind(decision: Int, baseline: SettingsUiDraft): SettingsDraftHydration {
+        val restored = when (decision) {
+            2 -> null
+            3, 14 -> checkNotNull(pending).let {
+                it.copy(snapshot = it.snapshot.copy(autoStartAfterRestart = decision == 14))
+            }
+            else -> error("Unknown draft binding")
+        }
+        release()
         return SettingsDraftHydration(baseline.snapshot, restored ?: baseline, restored != null)
     }
 
-    fun discard() {
-        pending = null
-        pendingAutoStart = null
+    // Frozen renderer compatibility: do not sample the host's values on stale reads.
+    fun hydrate(expectedEditRevision: Long, currentEditRevision: Long,
+        readBaseline: () -> SettingsUiDraft): SettingsDraftHydration? {
+        if (send(16, a = expectedEditRevision, b = currentEditRevision) == 0) return null
+        val baseline = readBaseline()
+        return bind(send(14, baseline.snapshot.autoStartAfterRestart), baseline)
     }
+
+    fun discard() { send(15); release() }
 
     companion object {
         fun restore(saved: List<Any>) = SettingsDraftRestoration(SettingsUiDraft.restore(saved),

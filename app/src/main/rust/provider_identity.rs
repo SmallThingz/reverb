@@ -110,7 +110,7 @@ fn canonical_id(id: &[u16]) -> bool {
     good_tail && head.iter().all(|&c| alphabet(c).is_some())
 }
 
-fn compare(op: i32, before: &[u16], after: &[u16]) -> bool {
+pub(crate) fn compare(op: i32, before: &[u16], after: &[u16]) -> bool {
     let (Some(a), Some(mut b)) = (parse(before), parse(after)) else {
         return false;
     };

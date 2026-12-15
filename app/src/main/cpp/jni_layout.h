@@ -15,6 +15,8 @@ JNI_SLOT(Throw, 13);
 JNI_SLOT(ThrowNew, 14);
 JNI_SLOT(ExceptionOccurred, 15);
 JNI_SLOT(ExceptionClear, 17);
+JNI_SLOT(PushLocalFrame, 19);
+JNI_SLOT(PopLocalFrame, 20);
 JNI_SLOT(DeleteLocalRef, 23);
 JNI_SLOT(IsSameObject, 24);
 JNI_SLOT(NewObjectA, 30);

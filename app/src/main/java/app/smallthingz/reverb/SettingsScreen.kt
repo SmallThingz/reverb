@@ -90,16 +90,14 @@ internal fun shouldInvalidateCachedOneShotFull(
     previousSampleFormat: PcmSampleFormat,
     newSampleFormat: PcmSampleFormat,
 ): Boolean {
-    if (previousMode != newMode) return true
-    if (
-        previousSampleRate != newSampleRate ||
-        previousChannelMode != newChannelMode ||
-        previousSampleFormat != newSampleFormat
-    ) return true
-    return when (newMode) {
-        RetentionMode.TIME -> newTimeSeconds > previousTimeSeconds
-        RetentionMode.SIZE -> newSizeBytes > previousSizeBytes
-    }
+    val facts = (if (previousMode != newMode) 1 else 0) or
+        (if (previousSampleRate != newSampleRate) 2 else 0) or
+        (if (previousChannelMode != newChannelMode) 4 else 0) or
+        (if (previousSampleFormat != newSampleFormat) 8 else 0) or
+        (if (newMode == RetentionMode.TIME) 16 else 0) or
+        (if (newTimeSeconds > previousTimeSeconds) 32 else 0) or
+        (if (newSizeBytes > previousSizeBytes) 64 else 0)
+    return LibraryRouter.route(0x53540007, facts) != 0
 }
 
 internal fun settingsServiceBindingCallbackIsCurrent(

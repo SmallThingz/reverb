@@ -2,6 +2,7 @@ package app.smallthingz.reverb
 
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
+import app.smallthingz.reverb.StorageReceipts.Effect as Receipt
 import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
@@ -12,7 +13,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.runBlocking
@@ -55,15 +55,11 @@ internal data class FileCopyPublication(
             stableOutputFingerprintMatches(RecordingStorageType.FILE, targetFingerprint(), fingerprint)
 }
 
-private fun encodeFileCopyField(value: String): String =
-    Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))
-
-internal fun encodeFileCopyPublication(record: FileCopyPublication): String = listOf(
-    "v1", record.token, record.purpose.code.toString(), encodeFileCopyField(record.sourceId),
-    encodeFileCopyField(record.requestedName), encodeFileCopyField(record.targetId),
-    encodeFileCopyField(record.sourceIdentity), record.byteCount.toString(), record.sha256Hex,
-    record.phase.code.toString(), encodeFileCopyField(record.createdIdentity), encodeFileCopyField(record.targetIdentity),
-).joinToString("|")
+internal fun encodeFileCopyPublication(record: FileCopyPublication) = with(record) {
+    StorageReceipts.write(StorageReceipts.COPY, 0, token, purpose.code.toString(), sourceId,
+        requestedName, targetId, sourceIdentity, byteCount.toString(), sha256Hex,
+        phase.code.toString(), createdIdentity, targetIdentity)
+}
 
 internal object FileCopyWire {
     init { System.loadLibrary("reverb_file_move") }
@@ -81,48 +77,13 @@ internal object FileCopyWire {
     const val INCOMPLETE = 6
     const val FORCE = 7
     const val UNCHANGED = 8
-    external fun scan(raw: String): IntArray?
     external fun plan(phase: Int, purpose: Int): Int
     external fun recovery(phase: Int, observed: Boolean, matches: Boolean, complete: Boolean): Int
     external fun incident(state: Int, retire: Boolean, report: Boolean): Int
 }
 
-internal fun decodeFileCopyPublication(raw: String): FileCopyPublication? = runCatching {
-    // Native validation proves the canonical envelope and Base64 padding bits.
-    // Keep Android's strict UTF-8 decoder and path/descriptor authority separate.
-    val ends = FileCopyWire.scan(raw) ?: return null
-    fun field(index: Int) = raw.substring(ends[index - 1] + 1, ends[index])
-    val decoder = Base64.getUrlDecoder()
-    val utf8 = Charsets.UTF_8.newDecoder()
-    fun decode(index: Int): String {
-        val encoded = field(index)
-        if (encoded.isEmpty()) return ""
-        return utf8.decode(java.nio.ByteBuffer.wrap(decoder.decode(encoded))).toString()
-    }
-    val token = field(1)
-    val purpose = FileCopyPurpose.entries.single { it.code == raw[ends[1] + 1] - '0' }
-    val source = File(decode(3))
-    val requestedName = decode(4)
-    val target = File(decode(5))
-    val sourceIdentity = decode(6)
-    val bytes = (ends[12].toLong() shl 32) or (ends[13].toLong() and 0xffffffffL)
-    val claimRestore = purpose == FileCopyPurpose.CLAIM_RESTORE
-    val hash = field(8)
-    val phase = FileCopyPhase.entries.single { it.code == raw[ends[8] + 1] - '0' }
-    val created = decode(10)
-    val published = decode(11)
-    if (!source.isAbsolute || !target.isAbsolute || source == target || source.parentFile != target.parentFile ||
-        !isDirectChildBasename(source.name) || !isDirectChildBasename(target.name) ||
-        !isDirectChildBasename(requestedName) ||
-        (!claimRestore && (!isDiscoverableFileRecordingName(requestedName) || !isDiscoverableFileRecordingName(target.name))) ||
-        (claimRestore && (!isDeletionClaimFileName(source.name) || isDeletionClaimFileName(target.name))) ||
-        sourceIdentity.isBlank() || (phase >= FileCopyPhase.CREATED && created.isBlank()) ||
-        (phase >= FileCopyPhase.VERIFIED && published.isBlank()) ||
-        (phase >= FileCopyPhase.VERIFIED && !sameFileObjectAcrossRename(created, published))
-    ) return null
-    FileCopyPublication(token, purpose, source.path, requestedName, target.path, sourceIdentity,
-        bytes, hash, phase, created, published)
-}.getOrNull()
+internal fun decodeFileCopyPublication(raw: String) =
+    StorageReceipts.read(StorageReceipts.COPY, raw) as FileCopyPublication?
 
 internal data class FileCopyPublicationSnapshot(val revision: Long, val records: List<FileCopyPublication>)
 
@@ -420,50 +381,50 @@ internal fun recoverFileCopyPublication(
     val related = store.records().filter { it.matchesSource(source, expected) }
     if (related.isEmpty()) return null
     if (related.size != 1) throw FileCopyRecoveryRequired("Conflicting FILE publication attempts")
-    var record = related.single()
+    val record = related.single()
     val target = File(record.targetId)
-    val access = FileCopyWire.recovery(record.phase.code, observed = false,
-        matches = record.requestedName == requestedName || target.name == requestedName, complete = false)
-    val current = when (access) {
-        FileCopyWire.RESERVATION -> {
-            if (io.state(target) == StoragePathState.MISSING || io.isRegularFile(target) == false) {
-                io.forceDirectory(requireNotNull(target.parentFile))
-                store.replace(record, null)
-                return null
+    var observed: StableOutputFingerprint? = null
+    fun current() = requireNotNull(observed)
+    val decision = StorageReceipts.effects(StorageReceipts.RECOVER_COPY + record.phase.code,
+        record.requestedName == requestedName || target.name == requestedName, false, false) { op ->
+        when (Receipt.entries[op]) {
+            Receipt.RESERVE_STATE -> io.state(target).ordinal
+            Receipt.REGULAR -> if (io.isRegularFile(target) == false) 0 else 1
+            Receipt.OBSERVE, Receipt.OBSERVE_VERIFIED -> {
+                observed = if (op == Receipt.OBSERVE.ordinal) io.fingerprint(target) else io.verifiedFingerprint(target)
+                if (observed != null) 1 else 0
             }
-            io.fingerprint(target)
+            Receipt.SAME_OBJECT -> if (sameFileObjectAcrossRename(record.createdIdentity, current().fileKey.orEmpty())) 1 else 0
+            Receipt.MATCH_DIGEST -> if (copyDigestMatches(record.sourceFingerprint().digest, current().digest)) 1 else 0
+            Receipt.SAME_TARGET -> if (record.matchesTarget(current())) 1 else 0
+            else -> error("Unexpected copy receipt effect")
         }
-        FileCopyWire.CREATED -> io.fingerprint(target)
-        FileCopyWire.VERIFIED -> io.verifiedFingerprint(target)
-        else -> throw FileCopyRecoveryRequired("An earlier FILE publication needs recovery")
-    } ?: throw FileCopyRecoveryRequired("Copied publication is absent or unavailable; source is retained")
-    val matches = when (access) {
-        FileCopyWire.CREATED -> sameFileObjectAcrossRename(record.createdIdentity, current.fileKey.orEmpty())
-        FileCopyWire.VERIFIED -> record.matchesTarget(current)
-        else -> false
     }
-    val complete = access == FileCopyWire.CREATED && matches &&
-        copyDigestMatches(record.sourceFingerprint().digest, current.digest)
-    when (val effect = FileCopyWire.recovery(record.phase.code, observed = true, matches, complete)) {
+    return when (decision) {
+        0 -> throw FileCopyRecoveryRequired("An earlier FILE publication needs recovery")
+        10 -> {
+            io.forceDirectory(requireNotNull(target.parentFile))
+            store.replace(record, null)
+            null
+        }
+        11 -> throw FileCopyRecoveryRequired("Copied publication is absent or unavailable; source is retained")
         FileCopyWire.INTERRUPTED, FileCopyWire.INCOMPLETE -> {
-            val failure = FileCopyRecoveryRequired(if (effect == FileCopyWire.INTERRUPTED)
+            val failure = FileCopyRecoveryRequired(if (decision == FileCopyWire.INTERRUPTED)
                 "Interrupted file creation preserved; retry will choose another name"
                 else "Incomplete copied publication preserved; retry will choose another name")
-            store.preserveIncomplete(record, current, failure)
+            store.preserveIncomplete(record, current(), failure)
             throw failure
         }
         FileCopyWire.CHANGED -> throw FileCopyRecoveryRequired("Copied publication changed; both files are preserved")
         FileCopyWire.FORCE -> {
-            io.forceFile(target, current)
+            io.forceFile(target, current())
             io.forceDirectory(requireNotNull(target.parentFile))
-            val verified = record.copy(phase = FileCopyPhase.VERIFIED, targetIdentity = requireNotNull(current.fileKey))
-            store.replace(record, verified)
-            record = verified
+            record.copy(phase = FileCopyPhase.VERIFIED, targetIdentity = requireNotNull(current().fileKey))
+                .also { store.replace(record, it) }
         }
-        FileCopyWire.UNCHANGED -> Unit
+        FileCopyWire.UNCHANGED -> record
         else -> throw FileCopyRecoveryRequired("Verified copied publication changed")
     }
-    return record
 }
 
 internal fun copyFileForPublication(

@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.reverb.CapturePolicy.InputEffect
+import app.smallthingz.reverb.CapturePolicy.Mutation.*
+import app.smallthingz.reverb.CapturePolicy.Terminal as TerminalEffect
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import android.annotation.SuppressLint
@@ -736,26 +738,7 @@ open class ReverbService : Service() {
         // across durable retirement; sampling and consuming retry flags belongs off main.
         // A refused observation has not consumed retry intent and must not interrupt capture.
         postCaptureWork(failCaptureOnFull = false, rejectIfDeferredPause = true) post@ {
-            val retryGeneration = synchronized(listeningIntentLock) {
-                if (
-                    shouldRetrySuspendedListeningWithForegroundUi(
-                        listeningIntentEnabled = isListeningEnabled(),
-                        serviceDestroying = serviceDestroying,
-                        appUiForeground = appUiForeground,
-                        foregroundStartBlocked = foregroundStartBlocked,
-                        foregroundServiceTimedOut = foregroundServiceTimedOut,
-                        persistenceFailureBlocked = persistenceFailureBlocked,
-                        foregroundStartRetryAvailable = CaptureLifetime.retryAvailable(foregroundPhase),
-                    )
-                ) {
-                    foregroundPhase = CaptureLifetime.retryAccepted(foregroundPhase)
-                    foregroundServiceTimedOut = false
-                    listeningCommandGeneration.get()
-                } else {
-                    null
-                }
-            }
-            if (retryGeneration != null) innerStartListening(retryGeneration)
+            innerStartListening()
         }
     }
 
@@ -840,95 +823,88 @@ open class ReverbService : Service() {
                 retentionMaintenanceState.isActive(),
         )
 
-    private fun retainUiCaptureCommandLifetime(): Boolean {
-        // The intent carries no command. A replacement Service must never replay
-        // a tap admitted by this exact instance.
-        val retained = startService(
-            Intent(this, javaClass)
-                .setAction(ACTION_UI_CAPTURE_KEEPALIVE),
-        ) != null
-        if (retained && quickTileCommandNeedsMicrophoneForeground(foregroundServiceTypes)) {
-            try {
-                val exporting = hasActiveExport()
-                promoteForeground(
-                    foregroundServiceTypes or foregroundServiceTypesForWork(
-                        listening = true,
-                        exporting = exporting,
-                    ),
-                    exporting = exporting,
-                )
-            } catch (error: RuntimeException) {
-                // Reservation supports a delayed Start's foreground eligibility.
-                // It must not prevent Stop. The original durable Start path still
-                // handles promotion failure by preserving intent and pausing capture.
-                Log.w(TAG, "Unable to reserve microphone foreground for Capture command", error)
-            }
+    private fun retainTapLifetime(tile: Boolean): Boolean {
+        // A tile already entered onStartCommand. UI starts carry no replayable tap.
+        if (!tile && startService(Intent(this, javaClass).setAction(ACTION_UI_CAPTURE_KEEPALIVE)) == null) return false
+        if (!quickTileCommandNeedsMicrophoneForeground(foregroundServiceTypes)) return true
+        if (tile) foregroundServiceTimedOut = false
+        try {
+            val exporting = hasActiveExport()
+            val retained = if (tile) 0 else foregroundServiceTypes
+            promoteForeground(retained or foregroundServiceTypesForWork(listening = true, exporting = exporting),
+                exporting = exporting)
+        } catch (error: RuntimeException) {
+            if (tile) throw error
+            // UI reservation is best effort: failure must not prevent a needed Stop.
+            Log.w(TAG, "Unable to reserve microphone foreground for Capture command", error)
         }
-        return retained
+        return true
     }
 
     internal fun requestCaptureBlobTap(
-        bufferSlot: BufferSlot,
-        feedback: CaptureCommandFeedback<UiCaptureCommandResult>,
-    ): Boolean {
+        bufferSlot: BufferSlot, feedback: CaptureCommandFeedback<UiCaptureCommandResult>,
+    ) = submitTap(bufferSlot, feedback)
+
+    private fun submitTap(bufferSlot: BufferSlot, feedback: CaptureCommandFeedback<UiCaptureCommandResult>?): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper())
-        if (serviceDestroying ||
-            (!captureStoresReady && !canRetryCaptureConfiguration())
-        ) return false
+        val tile = feedback == null
+        if (serviceDestroying || (!tile && !captureStoresReady && !canRetryCaptureConfiguration())) return false
         val control = captureControlFence.snapshot()
         val tap = ++nextCaptureTap
         val stop = sampleCaptureStopTarget(bufferSlot)
+        fun rejected(message: String? = null) = UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE,
+            rejectedListeningCommand(), errorMessage = message)
+        fun deliver(result: UiCaptureCommandResult) {
+            checkNotNull(feedback).postIfCurrent(result, { mainHandler.post(it) }, { !serviceDestroying }) {
+                it.errorMessage?.let { message -> AppFeedbackCenter.post(message, FeedbackTone.ERROR) }
+            }
+        }
+        fun unavailable() {
+            if (tile) {
+                RecordingQuickTileStateCache.markRuntimeUnavailable(this)
+                RecordingQuickTiles.refreshCachedSnapshot(this, requestSystemRefresh = true)
+            } else deliver(rejected(getString(R.string.recording_unavailable)))
+        }
+        fun settle() { mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() } }
         val accepted = try {
             captureCommands.submit(
-                retainLifetime = ::retainUiCaptureCommandLifetime,
-                enqueue = { postCaptureCommandCompletion(it) },
-                enqueueCommand = { postCaptureCommand(it, stop) },
-                onIdle = {
-                    mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() }
-                },
-                onRejected = {
-                    val message = getString(R.string.recording_unavailable)
-                    feedback.postIfCurrent(
-                        value = UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE,
-                            rejectedListeningCommand(), errorMessage = message),
-                        enqueue = { mainHandler.post(it) }, isOwnerCurrent = { !serviceDestroying },
-                        onUndelivered = { AppFeedbackCenter.post(message, FeedbackTone.ERROR) },
-                    )
-                },
+                retainLifetime = { retainTapLifetime(tile) },
+                enqueue = ::postCaptureCommandCompletion, enqueueCommand = { postCaptureCommand(it, stop) },
+                onIdle = ::settle, onRejected = ::unavailable,
             ) {
                 val outcome = recorderErrors.captureCommand {
                     try {
-                        when (CapturePolicy.routeTap(tap, latestAcceptedStopTap, stop?.usesExactStop == true)) {
-                            CapturePolicy.TOGGLE -> executeCaptureBlobTapOnAudioThread(bufferSlot, control)
-                            CapturePolicy.EXACT_STOP -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.STOP,
+                        when (CapturePolicy.Tap.entries[CapturePolicy.tapRoute(tap, latestAcceptedStopTap,
+                            stop?.usesExactStop == true, tile)]) {
+                            CapturePolicy.Tap.REJECT -> rejected()
+                            CapturePolicy.Tap.TOGGLE -> executeCaptureBlobTapOnAudioThread(bufferSlot, control)
+                            CapturePolicy.Tap.STOP -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.STOP,
                                 executeCaptureStop(checkNotNull(stop), bufferSlot, control, tap))
-                            else -> UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE, rejectedListeningCommand())
+                            CapturePolicy.Tap.TILE_TOGGLE -> { executeQuickTileCommandOnAudioThread(bufferSlot, control); null }
+                            CapturePolicy.Tap.TILE_STOP -> {
+                                executeCaptureStop(checkNotNull(stop), bufferSlot, control, tap)
+                                publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
+                                null
+                            }
+                            CapturePolicy.Tap.REFRESH -> { publishQuickTileSnapshotOnAudioThread(refreshTiles = true); null }
                         }
                     } catch (error: Exception) {
-                        Log.e(TAG, "Capture command failed", error)
+                        Log.e(TAG, if (tile) "Quick Settings capture command failed" else "Capture command failed", error)
                         reportError(userFacingError(getString(R.string.recorder_state_persist_failed), error))
-                        UiCaptureCommandResult(bufferSlot, CaptureBlobTapAction.NONE, rejectedListeningCommand())
+                        if (!tile) rejected() else { publishQuickTileSnapshotOnAudioThread(refreshTiles = true); null }
                     }
                 }
-                feedback.postIfCurrent(
-                    value = outcome.result.copy(errorMessage = outcome.errorMessage),
-                    enqueue = { work -> mainHandler.post(work) },
-                    isOwnerCurrent = { !serviceDestroying },
-                    onUndelivered = { completion ->
-                        completion.errorMessage?.let { AppFeedbackCenter.post(it, FeedbackTone.ERROR) }
-                    },
-                )
+                if (tile) outcome.errorMessage?.let(::reportTerminalCaptureFailure)
+                else deliver(checkNotNull(outcome.result).copy(errorMessage = outcome.errorMessage))
             }
         } catch (error: RuntimeException) {
-            Log.e(TAG, "Unable to admit Capture command", error)
-            reportError(userFacingError(getString(R.string.recording_unavailable), error))
+            Log.e(TAG, if (tile) "Unable to accept Quick Settings capture command" else "Unable to admit Capture command", error)
+            if (tile) unavailable() else reportError(userFacingError(getString(R.string.recording_unavailable), error))
             false
         }
-        if (!accepted) {
-            // A rejected queue post may follow a successful started-lifetime reservation.
-            // Only normal owner-aware settlement may release it.
-            mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() }
-        }
+        // Tile refusal settles synchronously through onStartCommand. An unqueued UI
+        // request can still own a reservation; only owner-aware settlement may release it.
+        if (!accepted && !tile) settle()
         return accepted
     }
 
@@ -1045,118 +1021,157 @@ open class ReverbService : Service() {
     }
 
     fun enableListening(
-        bufferSlot: BufferSlot,
-        expectedGeneration: Long? = null,
-        expectedControl: Long? = null,
-    ): ListeningCommandResult {
-        if (serviceDestroying) return rejectedListeningCommand()
-        if (!captureStoresReady && captureInitializationPending) {
-            // Persist the requested intent now; initialization validates the writable destination
-            // before opening AudioRecord. Stop/Destroy can invalidate its queued continuation.
-            return setListeningEnabled(true, bufferSlot, expectedGeneration, expectedControl)
-        }
-        val oneShotFull = commandOneShotFull(bufferSlot) ?: return rejectedListeningCommand()
-        if (!canActivateCaptureBuffer(
-                requested = bufferSlot,
-                oneShotEnabled = oneShotBufferEnabled,
-                oneShotFull = oneShotFull,
-                loopingEnabled = loopingBufferEnabled,
-            )
-        ) {
-            return rejectedListeningCommand()
-        }
-        if (isLogicalListeningState(state, isListeningEnabled()) && activeBufferSlot != bufferSlot) {
-            return ListeningCommandResult(accepted = false, generation = listeningCommandGeneration.get())
-        }
-        return setListeningEnabled(
-            enabled = true,
-            requestedBufferSlot = bufferSlot,
-            expectedGeneration = expectedGeneration,
-            expectedControl = expectedControl,
-        )
-    }
+        bufferSlot: BufferSlot, expectedGeneration: Long? = null, expectedControl: Long? = null,
+    ) = changeCapture(CapturePolicy.START, bufferSlot, expectedGeneration, expectedControl)
 
-    fun disableListening(expectedGeneration: Long? = null, expectedControl: Long? = null): ListeningCommandResult {
-        return setListeningEnabled(enabled = false, expectedGeneration = expectedGeneration, expectedControl = expectedControl)
-    }
+    fun disableListening(expectedGeneration: Long? = null, expectedControl: Long? = null) =
+        changeCapture(CapturePolicy.STOP, null, expectedGeneration, expectedControl)
 
     fun selectCaptureBuffer(
-        bufferSlot: BufferSlot,
-        expectedGeneration: Long? = null,
-        expectedControl: Long? = null,
-    ): ListeningCommandResult {
-        if (serviceDestroying) return rejectedListeningCommand()
-        val oneShotFull = commandOneShotFull(bufferSlot) ?: return rejectedListeningCommand()
-        val canActivate = canActivateCaptureBuffer(
-            requested = bufferSlot,
-            oneShotEnabled = oneShotBufferEnabled,
-            oneShotFull = oneShotFull,
-            loopingEnabled = loopingBufferEnabled,
-        )
-        if (!canActivate) return rejectedListeningCommand()
+        bufferSlot: BufferSlot, expectedGeneration: Long? = null, expectedControl: Long? = null,
+    ) = changeCapture(CapturePolicy.SELECT, bufferSlot, expectedGeneration, expectedControl)
 
-        val prefs = getRecorderPreferences(this)
-        var previousActiveBuffer = bufferSlot
-        var targetChanged = false
-        var switchingWhileRecording = false
-        var rollbackFailure: IOException? = null
-        val generation = synchronized(listeningIntentLock) {
-            if (!recorderCommandMayApply(expectedGeneration, expectedControl)) return rejectedListeningCommand()
-            if (!durableCaptureIntentAuthorityValid) return@synchronized null
-            val previousStoredSlot = durableCaptureBufferSlot
-            val previousPreferences = snapshotCaptureIntentPreferences(prefs)
-            previousActiveBuffer = activeBufferSlot
-            val result = commitDestinationLocked(prefs, previousPreferences, previousStoredSlot, bufferSlot,
-                handoff = false)
-            val resolvedGeneration = when {
-                result < 0 -> {
-                    Log.e(TAG, "Unable to durably restore capture destination after failed selection")
-                    rollbackFailure = IOException("Unable to restore capture destination after failed selection")
-                    null
-                }
-                result == 0 -> null
-                result and CapturePolicy.PUBLISH == 0 -> listeningCommandGeneration.get()
-                else -> {
-                    activeBufferSlot = bufferSlot
-                    targetChanged = true
-                    switchingWhileRecording = isLogicalListeningState(state, durableListeningIntentEnabled)
-                    // Explicit target selection is observable even while idle.
-                    val next = listeningCommandGeneration.incrementAndGet()
-                    durableCaptureBufferSlot = bufferSlot
-                    next
-                }
+    // Disk, marker and platform callbacks are synchronous. No monitor or JVM
+    // reference escapes this transaction; the returned route runs *after* unlock.
+    private fun changeCapture(
+        kind: Int, requested: BufferSlot?, expectedGeneration: Long? = null, expectedControl: Long? = null,
+        drainOwner: AcceptedCaptureReadOwner? = null, resolve: (() -> BufferSlot?)? = null, notifyTiles: Boolean = true,
+    ): ListeningCommandResult {
+        val handoff = kind == CapturePolicy.HANDOFF
+        val starting = kind == CapturePolicy.START
+        val selecting = kind == CapturePolicy.SELECT
+        if (requested != null) {
+            if (serviceDestroying) return rejectedListeningCommand()
+            // Cold Start persists now; initialization validates the destination before opening the mic.
+            if (!starting || captureStoresReady || !captureInitializationPending) {
+                val full = commandOneShotFull(requested) ?: return rejectedListeningCommand()
+                if (!canActivateCaptureBuffer(requested, oneShotBufferEnabled, full, loopingBufferEnabled) ||
+                    starting && isLogicalListeningState(state, isListeningEnabled()) && activeBufferSlot != requested
+                ) return rejectedListeningCommand()
             }
-            if (resolvedGeneration != null && targetChanged && switchingWhileRecording) {
-                // Keep the QS handoff marker ordered with the slot transaction. A later automatic
-                // or user switch must be able to replace this marker before either snapshot emits.
-                RecordingQuickTiles.beginHandoff(previousActiveBuffer, bufferSlot, resolvedGeneration)
-            }
-            if (resolvedGeneration != null) {
-                captureControlFence.recordAcceptedControl(expectedControl)
-            }
-            publishCaptureIngress()
-            resolvedGeneration
         }
-        if (generation == null) {
-            val failure = rollbackFailure
-            if (failure != null) {
-                pauseListeningAfterPersistenceFailure(
-                    operation = "restore capture destination after failed selection",
-                    error = failure,
-                )
+        val explicitPrefs = if (handoff) null else getRecorderPreferences(this)
+        var generation = 0L
+        var failedWhileListening = false
+        val result = synchronized(listeningIntentLock) {
+            val requestedSlot = if (handoff) {
+                val slot = resolveHandoffLocked(drainOwner, checkNotNull(resolve)) ?: return rejectedListeningCommand()
+                if (slot == activeBufferSlot) return ListeningCommandResult(true, listeningCommandGeneration.get())
+                slot
             } else {
-                reportError(getString(R.string.recorder_state_persist_failed))
+                if (!recorderCommandMayApply(expectedGeneration, expectedControl)) return rejectedListeningCommand()
+                if (selecting && !durableCaptureIntentAuthorityValid) return@synchronized 0
+                requested
             }
-            return ListeningCommandResult(accepted = false, generation = listeningCommandGeneration.get())
-        }
-        if (targetChanged) {
-            if (switchingWhileRecording) {
-                postCaptureWork post@ { adoptCaptureGenerationOnAudioThread(generation) }
-            } else {
-                postCaptureWork post@ { publishQuickTileSnapshotOnAudioThread(refreshTiles = true) }
+            val prefs = explicitPrefs ?: getRecorderPreferences(this)
+            val valid = durableCaptureIntentAuthorityValid
+            val previousEnabled = durableListeningIntentEnabled
+            val stored = durableCaptureBufferSlot
+            val raw = snapshotCaptureIntentPreferences(prefs)
+            val target = requestedSlot ?: durableCaptureBufferSlot ?: activeBufferSlot
+            val enabled = if (handoff) durableListeningIntentEnabled else previousEnabled
+            var source = activeBufferSlot
+            failedWhileListening = handoff && isLogicalListeningState(state, enabled)
+            CapturePolicy.transition(kind, valid, enabled, stored == target, source == target) { code ->
+                when (CapturePolicy.Mutation.entries[code]) {
+                    WRITE_SLOT, WRITE_ENABLED, WRITE_BOTH -> {
+                        val action = if (handoff) "Capture handoff" else if (selecting) "Capture destination" else "Recorder intent"
+                        // Preserve the original exception boundary: session edit preparation
+                        // precedes the commit guard; slot-only edits belong to that guard.
+                        val editor = if (code == CapturePolicy.WRITE_SLOT) null else
+                            prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, starting).also {
+                                if (code == CapturePolicy.WRITE_BOTH) it.putInt(PrefKey.CAPTURE_BUFFER_SLOT, target.storageCode.toInt())
+                            }
+                        return@transition commitRecorderPreferenceMutation({
+                            (editor ?: prefs.edit().putInt(PrefKey.CAPTURE_BUFFER_SLOT, target.storageCode.toInt())).commit()
+                        }) { error ->
+                            Log.e(TAG, "$action commit threw", error)
+                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "$action preference commit", error)
+                        }
+                    }
+                    RESERVE_STOP -> {
+                        generation = listeningCommandGeneration.get()
+                        try { reserveKnownCaptureStopForDrain() } catch (error: Exception) {
+                            Log.e(TAG, "Unable to reserve pending Stop evidence", error)
+                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Prepare pending Stop evidence", error)
+                            return@transition false
+                        }
+                    }
+                    ROLLBACK -> return@transition restoreCaptureIntentAfterFailedMutation(prefs, raw, valid)
+                    OWN_DRAIN -> ownStopDrainLocked()
+                    DURABLE -> {
+                        durableCaptureIntentAuthorityValid = true
+                        durableListeningIntentEnabled = starting
+                        durableCaptureBufferSlot = target
+                    }
+                    ACTIVATE -> {
+                        activeBufferSlot = target
+                        foregroundPhase = CaptureLifetime.activate(foregroundPhase)
+                        foregroundServiceTimedOut = false
+                    }
+                    CLEAR_FAILURE -> persistenceFailureBlocked = false
+                    DISCONTINUE -> captureContinuityGeneration.incrementAndGet()
+                    VERSION_COMMAND -> {
+                        generation = listeningCommandGeneration.incrementAndGet()
+                        if (selecting) durableCaptureBufferSlot = target
+                    }
+                    READ_COMMAND -> generation = listeningCommandGeneration.get()
+                    ACCEPT_CONTROL -> {
+                        if (starting) BootResumeNotification.dismissAutomaticStatus(this) else BootResumeNotification.dismiss(this)
+                        foregroundAdmissionGeneration.incrementAndGet()
+                        foregroundPhase = CaptureLifetime.resetForExplicitIntent(foregroundPhase)
+                        captureControlFence.recordAcceptedControl(expectedControl)
+                    }
+                    INGRESS -> publishCaptureIngress()
+                    QUEUE_DRAIN -> innerStopListening()
+                    SELECT_SLOT -> {
+                        activeBufferSlot = target
+                        return@transition isLogicalListeningState(state, durableListeningIntentEnabled)
+                    }
+                    HANDOFF_SLOT -> {
+                        durableCaptureBufferSlot = target
+                        source = activeBufferSlot
+                        val live = isLogicalListeningState(state, enabled)
+                        activeBufferSlot = target
+                        return@transition live
+                    }
+                    MARK_HANDOFF -> if (!handoff || !serviceDestroying) RecordingQuickTiles.beginHandoff(source, target, generation)
+                    ACCEPT_SELECTION -> captureControlFence.recordAcceptedControl(expectedControl)
+                    INVALID -> error("Invalid recorder mutation")
+                }
+                true
             }
         }
-        return ListeningCommandResult(accepted = true, generation = generation)
+        if (result <= 0) {
+            if (handoff) {
+                if (result < 0) Log.e(TAG, "Unable to durably restore capture destination after failed handoff")
+                val error = IOException("Unable to persist capture destination handoff")
+                if (serviceDestroying || failedWhileListening || result < 0)
+                    pauseListeningAfterPersistenceFailure("capture destination handoff", error)
+                else reportPersistentStoreFailure("capture destination handoff", error)
+            } else if (result < 0) {
+                val message = when {
+                    selecting -> "Unable to restore capture destination after failed selection"
+                    result == CapturePolicy.RESERVATION_LOST -> "Unable to restore recorder intent after rejected Stop reservation"
+                    else -> "Unable to restore recorder intent after failed command persistence"
+                }
+                if (result != CapturePolicy.RESERVATION_LOST) Log.e(TAG, if (selecting)
+                    "Unable to durably restore capture destination after failed selection"
+                    else "Unable to durably restore recorder intent after failed command")
+                pauseListeningAfterPersistenceFailure(if (selecting) "restore capture destination after failed selection"
+                    else "restore recorder intent after rejected command", IOException(message))
+            } else reportError(getString(R.string.recorder_state_persist_failed))
+            return rejectedListeningCommand()
+        }
+        if (handoff) {
+            if (result == CapturePolicy.ADOPT_READER && audioRecordGeneration != Long.MIN_VALUE) audioRecordGeneration = generation
+            if (!serviceDestroying) publishQuickTileSnapshotOnAudioThread(refreshTiles = notifyTiles)
+        } else when (result) {
+            CapturePolicy.BEGIN_CAPTURE -> innerStartListening(generation)
+            CapturePolicy.ADOPT_READER -> postCaptureWork { adoptCaptureGenerationOnAudioThread(generation) }
+            CapturePolicy.REFRESH_TILES -> postCaptureWork { publishQuickTileSnapshotOnAudioThread(refreshTiles = true) }
+        }
+        return ListeningCommandResult(true, generation)
     }
 
     private fun adoptCaptureGenerationOnAudioThread(generation: Long) {
@@ -1223,148 +1238,6 @@ open class ReverbService : Service() {
         return rollbackPersisted
     }
 
-    // Rust sequences the write and any rollback before the caller publishes a slot.
-    private fun commitDestinationLocked(
-        prefs: SharedPreferences,
-        previous: CaptureIntentPreferenceSnapshot,
-        stored: BufferSlot?,
-        requested: BufferSlot,
-        handoff: Boolean,
-    ): Int = CapturePolicy.commitIntent(
-        if (handoff) CapturePolicy.HANDOFF else CapturePolicy.SELECT,
-        valid = true, previous = durableListeningIntentEnabled, stored = stored == requested,
-        active = activeBufferSlot == requested,
-    ) { effect ->
-        when (effect) {
-            CapturePolicy.ROLLBACK -> restoreCaptureIntentAfterFailedMutation(prefs, previous, authorityWasValid = true)
-            CapturePolicy.WRITE_SLOT -> commitRecorderPreferenceMutation(
-                commit = { prefs.edit().putInt(PrefKey.CAPTURE_BUFFER_SLOT, requested.storageCode.toInt()).commit() },
-                onException = { error ->
-                    val action = if (handoff) "Capture handoff" else "Capture destination"
-                    Log.e(TAG, "$action commit threw", error)
-                    RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "$action preference commit", error)
-                },
-            )
-            else -> error("Invalid recorder destination effect")
-        }
-    }
-
-    private fun setListeningEnabled(
-        enabled: Boolean,
-        requestedBufferSlot: BufferSlot? = null,
-        expectedGeneration: Long? = null,
-        expectedControl: Long? = null,
-    ): ListeningCommandResult {
-        val prefs = getRecorderPreferences(this)
-        var intentRollbackFailure: IOException? = null
-        val generation = synchronized(listeningIntentLock) {
-            if (!recorderCommandMayApply(expectedGeneration, expectedControl)) return rejectedListeningCommand()
-            val authorityWasValid = durableCaptureIntentAuthorityValid
-            val previousEnabled = durableListeningIntentEnabled
-            val previousStoredSlot = durableCaptureBufferSlot
-            val previousPreferences = snapshotCaptureIntentPreferences(prefs)
-            val requestedSlot = requestedBufferSlot ?: persistedCaptureBufferSlot() ?: activeBufferSlot
-            var acceptedGeneration = 0L
-            val result = CapturePolicy.commitIntent(
-                if (enabled) CapturePolicy.START_SESSION else CapturePolicy.STOP_SESSION, authorityWasValid, previousEnabled,
-                previousStoredSlot == requestedSlot, activeBufferSlot == requestedSlot,
-            ) { effect ->
-                when (effect) {
-                    CapturePolicy.ROLLBACK ->
-                        restoreCaptureIntentAfterFailedMutation(prefs, previousPreferences, authorityWasValid)
-                    CapturePolicy.RESERVE_STOP -> {
-                        acceptedGeneration = listeningCommandGeneration.get()
-                        try {
-                            reserveKnownCaptureStopForDrain()
-                            true
-                        } catch (error: Exception) {
-                            Log.e(TAG, "Unable to reserve pending Stop evidence", error)
-                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Prepare pending Stop evidence", error)
-                            false
-                        }
-                    }
-                    CapturePolicy.WRITE_ENABLED, CapturePolicy.WRITE_BOTH -> {
-                        val editor = prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, enabled)
-                        if (effect == CapturePolicy.WRITE_BOTH) {
-                            editor.putInt(PrefKey.CAPTURE_BUFFER_SLOT, requestedSlot.storageCode.toInt())
-                        }
-                        commitRecorderPreferenceMutation(editor::commit) { error ->
-                            Log.e(TAG, "Recorder intent commit threw", error)
-                            RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Recorder intent preference commit", error)
-                        }
-                    }
-                    else -> error("Invalid recorder intent effect")
-                }
-            }
-            if (result <= 0) {
-                if (result < 0) {
-                    intentRollbackFailure = if (result == CapturePolicy.RESERVATION_LOST) {
-                        IOException("Unable to restore recorder intent after rejected Stop reservation")
-                    } else {
-                        Log.e(TAG, "Unable to durably restore recorder intent after failed command")
-                        IOException("Unable to restore recorder intent after failed command persistence")
-                    }
-                }
-                publishCaptureIngress()
-                return@synchronized null
-            }
-            // Dispatch under the original intent transaction. Drain ownership
-            // precedes disabled visibility; a newer Start cannot overtake enqueue.
-            CapturePolicy.publishSession(result) { effect ->
-                when (effect) {
-                    CapturePolicy.OWN_DRAIN -> {
-                        if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
-                        finishCapturePolicyAtKnownStop()
-                    }
-                    CapturePolicy.DURABLE -> {
-                        durableCaptureIntentAuthorityValid = true
-                        durableListeningIntentEnabled = enabled
-                        durableCaptureBufferSlot = requestedSlot
-                    }
-                    CapturePolicy.ACTIVATE -> {
-                        activeBufferSlot = requestedSlot
-                        foregroundPhase = CaptureLifetime.activate(foregroundPhase)
-                        foregroundServiceTimedOut = false
-                    }
-                    CapturePolicy.CLEAR_FAILURE -> persistenceFailureBlocked = false
-                    CapturePolicy.DISCONTINUE -> captureContinuityGeneration.incrementAndGet()
-                    CapturePolicy.VERSION_COMMAND -> acceptedGeneration = listeningCommandGeneration.incrementAndGet()
-                    CapturePolicy.READ_COMMAND -> acceptedGeneration = listeningCommandGeneration.get()
-                    CapturePolicy.ACCEPT_CONTROL -> {
-                        if (enabled) BootResumeNotification.dismissAutomaticStatus(this)
-                        else BootResumeNotification.dismiss(this)
-                        foregroundAdmissionGeneration.incrementAndGet()
-                        foregroundPhase = CaptureLifetime.resetForExplicitIntent(foregroundPhase)
-                        captureControlFence.recordAcceptedControl(expectedControl)
-                    }
-                    CapturePolicy.INGRESS -> publishCaptureIngress()
-                    CapturePolicy.QUEUE_DRAIN -> innerStopListening()
-                    else -> error("Invalid recorder publication effect")
-                }
-            }
-            acceptedGeneration
-        }
-        if (generation == null) {
-            val rollbackFailure = intentRollbackFailure
-            if (rollbackFailure != null) {
-                pauseListeningAfterPersistenceFailure(
-                    operation = "restore recorder intent after rejected command",
-                    error = rollbackFailure,
-                )
-            } else {
-                reportError(getString(R.string.recorder_state_persist_failed))
-            }
-            return ListeningCommandResult(
-                accepted = false,
-                generation = listeningCommandGeneration.get(),
-            )
-        }
-        if (enabled) {
-            innerStartListening(generation)
-        }
-        return ListeningCommandResult(accepted = true, generation = generation)
-    }
-
     private fun isListeningEnabled(): Boolean = synchronized(listeningIntentLock) {
         durableListeningIntentEnabled
     }
@@ -1397,91 +1270,35 @@ open class ReverbService : Service() {
         resolveTargetLocked: () -> BufferSlot?,
     ): Boolean {
         check(audioHandler.looper == Looper.myLooper())
-        var previousActiveBuffer = activeBufferSlot
-        var switchingWhileRecording = false
-        var switchGeneration = Long.MIN_VALUE
-        var changed = false
-        var persistenceError: IOException? = null
-        var rollbackFailed = false
-        var failedWhileListening = false
+        return changeCapture(CapturePolicy.HANDOFF, null, drainOwner = drainOwner, resolve = resolveTargetLocked,
+            notifyTiles = notifyTiles).accepted
+    }
 
-        val accepted = synchronized(listeningIntentLock) {
-            if (serviceDestroying && drainOwner == null) return@synchronized false
-            if (!durableCaptureIntentAuthorityValid) return@synchronized false
-            // Completed PCM owns its data, but cannot replace a newer user's durable command.
-            if (drainOwner != null &&
-                drainOwner.commandGeneration != listeningCommandGeneration.get()) return@synchronized false
-            val resolved = resolveTargetLocked() ?: return@synchronized false
-            if (serviceDestroying && !(drainOwner != null &&
-                    activeBufferSlot == BufferSlot.ONE_SHOT && resolved == BufferSlot.LOOPING &&
-                    oneShotBufferEnabled && loopingBufferEnabled && oneShotAudioChunkStore.isFull() &&
-                    acceptedCaptureDrainIsCurrent(
-                        readContinuity = drainOwner.continuityGeneration,
-                        currentContinuity = captureContinuityGeneration.get(),
-                        readCommand = drainOwner.commandGeneration,
-                        currentCommand = listeningCommandGeneration.get(),
-                        readRelease = drainOwner.releaseGeneration,
-                        currentRelease = audioRecordReleaseGeneration.get(),
-                        inputStillOwned = audioRecord === drainOwner.input,
-                        recorderListening = state == STATE_LISTENING,
-                        listeningIntentEnabled = durableListeningIntentEnabled,
-                    )
-                )) return@synchronized false
-            if (activeBufferSlot == resolved) return@synchronized true
-
-            val prefs = getRecorderPreferences(this)
-            val previousStoredSlot = durableCaptureBufferSlot
-            val previousPreferences = snapshotCaptureIntentPreferences(prefs)
-            val listeningEnabled = durableListeningIntentEnabled
-            failedWhileListening = isLogicalListeningState(state, listeningEnabled)
-            val result = commitDestinationLocked(prefs, previousPreferences, previousStoredSlot, resolved,
-                handoff = true)
-            if (result <= 0) {
-                rollbackFailed = result < 0
-                if (rollbackFailed) {
-                    Log.e(TAG, "Unable to durably restore capture destination after failed handoff")
-                }
-                persistenceError = IOException("Unable to persist capture destination handoff")
-                return@synchronized false
-            }
-
-            durableCaptureBufferSlot = resolved
-            previousActiveBuffer = activeBufferSlot
-            switchingWhileRecording = isLogicalListeningState(state, listeningEnabled)
-            activeBufferSlot = resolved
-            if (switchingWhileRecording) {
-                switchGeneration = listeningCommandGeneration.incrementAndGet()
-                // This marker is tiny in-memory state only. Keep it inside the destination lock
-                // so older handoff callbacks cannot overwrite a newer winning slot transaction.
-                if (!serviceDestroying) {
-                    RecordingQuickTiles.beginHandoff(previousActiveBuffer, resolved, switchGeneration)
-                }
-            }
-            changed = true
-            publishCaptureIngress()
-            true
-        }
-
-        if (!accepted) {
-            persistenceError?.let { error ->
-                if (serviceDestroying || failedWhileListening || rollbackFailed) {
-                    // Losing the handoff transaction is an unexpected capture interruption, not
-                    // evidence that the user asked recording to stop. Preserve durable intent so
-                    // a later foreground bind can retry once persistence is healthy again.
-                    pauseListeningAfterPersistenceFailure("capture destination handoff", error)
-                } else {
-                    reportPersistentStoreFailure("capture destination handoff", error)
-                }
-            }
-            return false
-        }
-        if (!changed) return true
-
-        if (switchingWhileRecording) {
-            if (audioRecordGeneration != Long.MIN_VALUE) audioRecordGeneration = switchGeneration
-        }
-        if (!serviceDestroying) publishQuickTileSnapshotOnAudioThread(refreshTiles = notifyTiles)
-        return true
+    private fun resolveHandoffLocked(
+        drainOwner: AcceptedCaptureReadOwner?, resolveTargetLocked: () -> BufferSlot?,
+    ): BufferSlot? {
+        if (serviceDestroying && drainOwner == null) return null
+        if (!durableCaptureIntentAuthorityValid) return null
+        // Completed PCM owns its data, but cannot replace a newer user's durable command.
+        if (drainOwner != null &&
+            drainOwner.commandGeneration != listeningCommandGeneration.get()) return null
+        val resolved = resolveTargetLocked() ?: return null
+        if (serviceDestroying && !(drainOwner != null &&
+                activeBufferSlot == BufferSlot.ONE_SHOT && resolved == BufferSlot.LOOPING &&
+                oneShotBufferEnabled && loopingBufferEnabled && oneShotAudioChunkStore.isFull() &&
+                acceptedCaptureDrainIsCurrent(
+                    readContinuity = drainOwner.continuityGeneration,
+                    currentContinuity = captureContinuityGeneration.get(),
+                    readCommand = drainOwner.commandGeneration,
+                    currentCommand = listeningCommandGeneration.get(),
+                    readRelease = drainOwner.releaseGeneration,
+                    currentRelease = audioRecordReleaseGeneration.get(),
+                    inputStillOwned = audioRecord === drainOwner.input,
+                    recorderListening = state == STATE_LISTENING,
+                    listeningIntentEnabled = durableListeningIntentEnabled,
+                )
+            )) return null
+        return resolved
     }
 
     private fun syncOneShotFullQuickTileOnAudioThread(refreshTiles: Boolean = true) {
@@ -1577,58 +1394,61 @@ open class ReverbService : Service() {
         foregroundStartBlocked = foregroundStartBlocked, persistenceFailureBlocked = persistenceFailureBlocked,
     )
 
-    private fun innerStartListening(generation: Long = listeningCommandGeneration.get()) {
-        if (serviceDestroying || generation != listeningCommandGeneration.get() ||
-            !microphoneStartAllowed(isListeningEnabled())) return
-        state = STATE_LISTENING
-        publishCaptureIngress()
-        val attempt = newForegroundCaptureAttempt(generation)
-        try {
-            requireServiceStarted {
-                startForegroundService(Intent(this, javaClass))
+    private fun foregroundStep(event: Int, generation: Long, attempt: ForegroundCaptureAttempt? = null): Int {
+        val admission = foregroundAdmissionGeneration.get()
+        return CapturePolicy.foregroundStep(event, foregroundPhase, serviceDestroying, durableListeningIntentEnabled,
+            foregroundServiceTimedOut, persistenceFailureBlocked, attempt?.foregroundAtAttempt ?: appUiForeground,
+            generation, listeningCommandGeneration.get(), attempt?.admissionGeneration ?: admission, admission)
+    }
+
+    private fun innerStartListening(generation: Long? = null) {
+        val attempt = synchronized(listeningIntentLock) {
+            // Consume one eligible retry and publish its capture under the same
+            // lock. A winning Stop can no longer be followed by a stale LISTENING.
+            val current = generation ?: listeningCommandGeneration.get()
+            val retry = generation == null
+            val next = foregroundStep(if (retry) CapturePolicy.RETRY_FOCUS else CapturePolicy.ADMIT, current)
+            if (next < 0) return
+            if (retry) {
+                foregroundPhase = next
+                foregroundServiceTimedOut = false
             }
+            state = STATE_LISTENING
+            publishCaptureIngress()
+            newForegroundCaptureAttempt(current)
+        }
+        try {
+            requireServiceStarted { startForegroundService(Intent(this, javaClass)) }
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to start recorder foreground service", error)
-            pauseListeningAfterForegroundStartFailure(attempt, error)
-            return
+            completeForeground(attempt, error)
         }
     }
 
-    private fun newForegroundCaptureAttempt(generation: Long) = ForegroundCaptureAttempt(
-        commandGeneration = generation,
-        admissionGeneration = foregroundAdmissionGeneration.get(),
-        foregroundAtAttempt = appUiForeground,
-    )
+    private fun newForegroundCaptureAttempt(generation: Long) =
+        ForegroundCaptureAttempt(generation, foregroundAdmissionGeneration.get(), appUiForeground)
 
-    private fun pauseListeningAfterForegroundStartFailure(
-        attempt: ForegroundCaptureAttempt,
-        error: RuntimeException,
-    ) {
-        val pausedGeneration = synchronized(listeningIntentLock) {
-            if (serviceDestroying || !attempt.isCurrent(
-                    listeningCommandGeneration.get(), foregroundAdmissionGeneration.get(),
-                )
-            ) return
-            // Background microphone-FGS rejection can recover on genuine UI foregrounding.
-            // A failed eligible attempt must not be retried by its own error sheet losing
-            // and restoring focus. Keep the attempt snapshot even if delivery was delayed.
-            foregroundPhase = CaptureLifetime.startFailed(foregroundPhase, attempt.foregroundAtAttempt)
+    private fun completeForeground(attempt: ForegroundCaptureAttempt, error: RuntimeException? = null) {
+        if (error == null) check(audioHandler.looper == Looper.myLooper())
+        val generation = synchronized(listeningIntentLock) {
+            val event = if (error == null) CapturePolicy.ADMIT else CapturePolicy.DENIED
+            val next = foregroundStep(event, attempt.commandGeneration, attempt)
+            if (next < 0) return
+            if (error == null) {
+                state = STATE_LISTENING
+                publishCaptureIngress()
+                return@synchronized attempt.commandGeneration
+            }
+            foregroundPhase = next
             captureContinuityGeneration.incrementAndGet()
             state = STATE_PAUSED
-            val next = listeningCommandGeneration.incrementAndGet()
-            publishCaptureIngress()
-            next
+            listeningCommandGeneration.incrementAndGet().also { publishCaptureIngress() }
         }
-        RecordingIncidentStore.recordCaptureInterrupted(
-            this,
-            "Capture stopped after foreground service start restriction",
-        )
+        if (error == null) return startAudioInputOnAudioThread(generation)
+        RecordingIncidentStore.recordCaptureInterrupted(this, "Capture stopped after foreground service start restriction")
         postCaptureWork(pauseInput = true) post@ {
-            if (serviceDestroying || pausedGeneration != listeningCommandGeneration.get() ||
-                attempt.admissionGeneration != foregroundAdmissionGeneration.get() ||
-                state == STATE_LISTENING
-            ) return@post
-
+            if (serviceDestroying || generation != listeningCommandGeneration.get() ||
+                attempt.admissionGeneration != foregroundAdmissionGeneration.get() || state == STATE_LISTENING) return@post
             try {
                 sealActiveChunks()
             } catch (sealError: Exception) {
@@ -1642,22 +1462,6 @@ open class ReverbService : Service() {
         requestServiceStopWhenExportIdle()
     }
 
-    private fun startCaptureAfterForegroundAdmissionOnAudioThread(attempt: ForegroundCaptureAttempt) {
-        check(audioHandler.looper == Looper.myLooper())
-        synchronized(listeningIntentLock) {
-            if (serviceDestroying || !attempt.isCurrent(
-                    listeningCommandGeneration.get(), foregroundAdmissionGeneration.get(),
-                ) ||
-                !microphoneStartAllowed(durableListeningIntentEnabled)
-            ) return
-            // A delayed platform start observes intent on main, but cannot overtake a durable
-            // Stop or publish LISTENING from the intent value observed before that Stop.
-            state = STATE_LISTENING
-            publishCaptureIngress()
-        }
-        startAudioInputOnAudioThread(attempt.commandGeneration)
-    }
-
     private fun startAudioInputOnAudioThread(
         generation: Long = listeningCommandGeneration.get(),
         continuousRestart: Boolean = false,
@@ -1667,70 +1471,65 @@ open class ReverbService : Service() {
         if (audioRecordGeneration == generation && audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
             captureIo.currentInput()?.storage?.ring?.status()?.terminal == null && captureIo.currentInput() != null) return
 
-        // A newer Start can be admitted before the old Stop callback was posted. Settle
-        // that exact old session before a new marker can be armed, without changing new intent.
-        try {
-            if (synchronized(listeningIntentLock) { pendingKnownCaptureStop != null }) {
-                sealActiveChunks()
-                synchronized(listeningIntentLock) {
-                    if (serviceDestroying || generation != listeningCommandGeneration.get() || !durableListeningIntentEnabled) return
-                    check(pendingKnownCaptureStop == null) { "Capture restart overtook pending Stop drain" }
-                }
-            }
-            releaseAudioRecord()
-            if (!retireKnownStopDrainBeforeRestart(generation)) return
-        } catch (error: Exception) {
-            reportPendingKnownCaptureStopDrainFailure(error)
-            pauseListeningAfterPersistenceFailure("seal pending Stop before capture restart", error)
-            return
-        }
-        if (serviceDestroying || generation != listeningCommandGeneration.get() || state != STATE_LISTENING || !isListeningEnabled()) return
-        // Binding the paused UI should not probe microphone hardware. Resolve the
-        // requested configuration only when capture is actually about to start.
-        val hasActiveTarget = try {
-            loadConfiguration()
-            configurePersistentBuffer()
-            if (serviceDestroying || generation != listeningCommandGeneration.get() || !isListeningEnabled()) return
-            ensureActiveCaptureTargetOnAudioThread()
-        } catch (error: Exception) {
-            pauseListeningAfterPersistenceFailure("configure before capture", error)
-            return
-        }
-
-        if (serviceDestroying) return
-        // A same-Service foreground retry can recover the initializer's failed configuration.
-        // Publish that completed storage transition before a native microphone owner can exist.
-        captureStoresReady = true
-        val writable = hasActiveTarget && hasWritableCaptureTarget()
-        val currentGeneration = listeningCommandGeneration.get()
-        when (CapturePolicy.openInput(writable, generation, currentGeneration, serviceDestroying, state == STATE_LISTENING)) {
-            CapturePolicy.PAUSE_INPUT -> return pauseListeningForNoWritableBufferOnAudioThread(generation)
-            CapturePolicy.RETRY_INPUT -> {
-                if (!serviceDestroying && state == STATE_LISTENING && isListeningEnabled()) {
-                    postCaptureWork(pauseInput = true) post@ { startAudioInputOnAudioThread(currentGeneration) }
-                }
-                return
-            }
-            CapturePolicy.OPEN_INPUT -> trimBackgroundCaptureHeaders()
-            else -> return
-        }
         launchAudioInput(generation, continuousRestart)
     }
 
-    // Only platform effects run here. The same Rust state machine drives initial
-    // acquisition and DEAD_OBJECT recovery, with exact release/retirement rules.
+    // Only platform effects run here. Rust orders pending Stop retirement,
+    // configuration and the same input lifecycle used by DEAD_OBJECT recovery.
     private fun launchAudioInput(
         generation: Long, continuousRestart: Boolean, owner: CaptureInputOperationOwner? = null,
     ): Boolean {
         var record: CaptureAudioInput? = null
-        val result = CapturePolicy.launchInput(owner != null) { code ->
-            when (InputEffect.entries[code]) {
+        var target = false
+        var currentGeneration = generation
+        val result = CapturePolicy.startInput(owner != null) { code ->
+            when (val effect = InputEffect.entries[code]) {
+                InputEffect.PENDING_STOP -> synchronized(listeningIntentLock) { pendingKnownCaptureStop != null }
+                InputEffect.SEAL_STOP, InputEffect.RETIRE_STOP -> try {
+                    if (effect == InputEffect.SEAL_STOP) {
+                        sealActiveChunks()
+                        synchronized(listeningIntentLock) {
+                            if (serviceDestroying || generation != listeningCommandGeneration.get() ||
+                                !durableListeningIntentEnabled) return@synchronized false
+                            check(pendingKnownCaptureStop == null) { "Capture restart overtook pending Stop drain" }
+                            true
+                        }
+                    } else {
+                        releaseAudioRecord()
+                        retireKnownStopDrainBeforeRestart(generation)
+                    }
+                } catch (error: Exception) {
+                    reportPendingKnownCaptureStopDrainFailure(error)
+                    pauseListeningAfterPersistenceFailure("seal pending Stop before capture restart", error)
+                    false
+                }
+                InputEffect.PUBLISH_READY -> {
+                    if (serviceDestroying) return@startInput false
+                    captureStoresReady = true
+                    true
+                }
+                InputEffect.WRITABLE -> target && hasWritableCaptureTarget()
+                InputEffect.SAMPLE_GENERATION -> {
+                    currentGeneration = listeningCommandGeneration.get()
+                    !serviceDestroying && generation == currentGeneration
+                }
+                InputEffect.RETRY_ALLOWED -> !serviceDestroying && state == STATE_LISTENING && isListeningEnabled()
+                InputEffect.RETRY -> {
+                    val retry = currentGeneration
+                    postCaptureWork(pauseInput = true) { startAudioInputOnAudioThread(retry) }
+                }
+                InputEffect.PAUSE -> { pauseListeningForNoWritableBufferOnAudioThread(generation); true }
+                InputEffect.TRIM -> { trimBackgroundCaptureHeaders(); true }
                 InputEffect.SEAL -> { sealActiveChunks(); true }
                 InputEffect.CURRENT -> if (owner != null) continuingCaptureGeneration(owner) != null else
                     !serviceDestroying && generation == listeningCommandGeneration.get() && isListeningEnabled()
                 InputEffect.RELEASE -> releaseAudioRecordIfOwned(owner)
-                InputEffect.PREPARE -> try {
-                    prepareCaptureReadBuffersOnAudioThread()
+                InputEffect.CONFIGURE, InputEffect.SELECT_TARGET, InputEffect.PREPARE -> try {
+                    when (effect) {
+                        InputEffect.CONFIGURE -> { loadConfiguration(); configurePersistentBuffer() }
+                        InputEffect.SELECT_TARGET -> target = ensureActiveCaptureTargetOnAudioThread()
+                        else -> prepareCaptureReadBuffersOnAudioThread()
+                    }
                     true
                 } catch (error: Exception) {
                     if (owner != null) throw error
@@ -3617,6 +3416,69 @@ open class ReverbService : Service() {
         }
     }
 
+    // The native owner chooses which terminal effects are legal. Keep both
+    // synchronous preference commits and all marker ownership under the same lock.
+    private fun terminalStopLocked(
+        full: Boolean, message: String? = null, error: Throwable? = null, failures: MutableList<Throwable>? = null,
+    ): AutomaticCaptureStopDisposition {
+        val prefs = getRecorderPreferences(this)
+        val raw = snapshotCaptureIntentPreferences(prefs)
+        val reason = if (full) BootResumeFailure.NO_WRITABLE_BUFFER else BootResumeFailure.AUDIO_INPUT
+        val result = CapturePolicy.terminalStop(full) { code ->
+            when (val effect = TerminalEffect.entries[code]) {
+                TerminalEffect.COMMIT -> return@terminalStop commitRecorderPreferenceMutation(
+                    commit = { prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false).commit() },
+                    onException = { failure ->
+                        failures?.add(failure)
+                        val action = if (full) "Automatic Stop" else "Fatal recorder-stop"
+                        Log.e(TAG, "$action commit threw", failure)
+                        RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "$action preference commit", failure)
+                    },
+                )
+                TerminalEffect.ROLLBACK -> {
+                    val restored = if (full) restoreCaptureIntentAfterFailedMutation(prefs, raw, durableCaptureIntentAuthorityValid)
+                    else restoreCaptureIntentPreferences(prefs, raw) { failure ->
+                        failures?.add(failure)
+                        RecordingIncidentStore.recordUnexpectedErrorInBackground(this, "Fatal recorder intent rollback commit", failure)
+                    }
+                    if (!restored) Log.e(TAG, if (full) "Unable to restore listening intent after failed automatic stop"
+                        else "Unable to restore recorder intent after failed fatal stop")
+                }
+                TerminalEffect.BLOCK_PERSISTENCE -> persistenceFailureBlocked = true
+                TerminalEffect.REVOKE_AUTHORITY -> durableCaptureIntentAuthorityValid = false
+                TerminalEffect.RESERVE -> try { reserveKnownCaptureStopForDrain() } catch (failure: Exception) {
+                    Log.e(TAG, "Unable to reserve automatic Stop evidence", failure)
+                    return@terminalStop false
+                }
+                TerminalEffect.OWN_DRAIN -> ownStopDrainLocked()
+                TerminalEffect.DISABLE -> durableListeningIntentEnabled = false
+                TerminalEffect.NOTICE_CLEARED, TerminalEffect.NOTICE_RETAINED -> return@terminalStop BootResumeNotification.captureFailed(
+                    reason, effect == TerminalEffect.NOTICE_CLEARED, message, error)
+                TerminalEffect.DISMISS -> BootResumeNotification.dismiss(this)
+                TerminalEffect.PUBLISH -> {
+                    listeningCommandGeneration.incrementAndGet()
+                    captureContinuityGeneration.incrementAndGet()
+                    state = if (full) STATE_PAUSED else STATE_READY
+                    publishCaptureIngress()
+                }
+                TerminalEffect.LOST_INTENT, TerminalEffect.LOST_MARKER -> armedCaptureSession?.let { token ->
+                    val description = if (effect == TerminalEffect.LOST_INTENT) "Capture stopped because automatic-stop persistence failed"
+                        else "Capture stopped because known-Stop incident state could not be persisted"
+                    RecordingIncidentStore.recordAutomaticStopFailure(this, token, description)
+                    RecordingIncidentStore.discardUnadmittedCapture(token)
+                    armedCaptureSession = null
+                }
+            }
+            true
+        }
+        return AutomaticCaptureStopDisposition.entries[result]
+    }
+
+    private fun ownStopDrainLocked() {
+        if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
+        finishCapturePolicyAtKnownStop()
+    }
+
     private fun pauseListeningForNoWritableBufferOnAudioThread(
         generation: Long = listeningCommandGeneration.get(),
     ) {
@@ -3629,67 +3491,7 @@ open class ReverbService : Service() {
                     recorderListening = state == STATE_LISTENING,
                 )
             ) return
-            val prefs = getRecorderPreferences(this)
-            val previousPreferences = snapshotCaptureIntentPreferences(prefs)
-            val committed = commitRecorderPreferenceMutation(
-                commit = { prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false).commit() },
-                onException = { error ->
-                    Log.e(TAG, "Automatic Stop commit threw", error)
-                    RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                        this,
-                        "Automatic Stop preference commit",
-                        error,
-                    )
-                },
-            )
-            if (!committed) {
-                // commit() already changed this process' in-memory preferences. Restore the
-                // previous intent as well as we can so a failed planned stop cannot silently
-                // become a durable Stop or masquerade as one in this process.
-                val rollbackPersisted = restoreCaptureIntentAfterFailedMutation(
-                    prefs = prefs,
-                    snapshot = previousPreferences,
-                    authorityWasValid = durableCaptureIntentAuthorityValid,
-                )
-                if (!rollbackPersisted) {
-                    Log.e(TAG, "Unable to restore listening intent after failed automatic stop")
-                }
-                persistenceFailureBlocked = true
-            }
-            // Keep known-Stop incident state in the same lifetime transaction as the intent.
-            // onDestroy takes this lock before it can classify an armed marker as interrupted.
-            val incidentStopPersisted = committed && try {
-                reserveKnownCaptureStopForDrain()
-                true
-            } catch (error: Exception) {
-                Log.e(TAG, "Unable to reserve automatic Stop evidence", error)
-                false
-            }
-            if (committed) {
-                if (incidentStopPersisted) {
-                    if (knownStopDrainOwner == null) knownStopDrainOwner = pendingKnownCaptureStop
-                    finishCapturePolicyAtKnownStop()
-                }
-                durableListeningIntentEnabled = false
-            }
-            if (!BootResumeNotification.captureFailed(BootResumeFailure.NO_WRITABLE_BUFFER, intentCleared = committed) && committed)
-                BootResumeNotification.dismiss(this)
-            listeningCommandGeneration.incrementAndGet()
-            captureContinuityGeneration.incrementAndGet()
-            state = STATE_PAUSED
-            publishCaptureIngress()
-            val result = automaticCaptureStopDisposition(committed, incidentStopPersisted)
-            val description = when (result) {
-                AutomaticCaptureStopDisposition.KNOWN_STOP -> null
-                AutomaticCaptureStopDisposition.PERSISTENCE_FAILURE -> "Capture stopped because automatic-stop persistence failed"
-                AutomaticCaptureStopDisposition.INCIDENT_STATE_FAILURE -> "Capture stopped because known-Stop incident state could not be persisted"
-            }
-            if (description != null) armedCaptureSession?.let { token ->
-                RecordingIncidentStore.recordAutomaticStopFailure(this, token, description)
-                RecordingIncidentStore.discardUnadmittedCapture(token)
-                armedCaptureSession = null
-            }
-            result
+            terminalStopLocked(full = true)
         }
         when (disposition) {
             AutomaticCaptureStopDisposition.KNOWN_STOP -> {
@@ -4175,53 +3977,7 @@ open class ReverbService : Service() {
                 // cannot make an old null owner current again. Destination changes remain valid.
                 if (continuingCaptureGeneration(captureOwner) == null) return
             } else if (generation != listeningCommandGeneration.get()) return
-            val prefs = getRecorderPreferences(this)
-            val previousPreferences = snapshotCaptureIntentPreferences(prefs)
-            val committed = commitRecorderPreferenceMutation(
-                commit = { prefs.edit().putBoolean(PrefKey.AUDIO_MEMORY_ENABLED, false).commit() },
-                onException = { commitError ->
-                    intentFailures.add(commitError)
-                    Log.e(TAG, "Fatal recorder-stop commit threw", commitError)
-                    RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                        this,
-                        "Fatal recorder-stop preference commit",
-                        commitError,
-                    )
-                },
-            )
-            if (!committed) {
-                val rollbackPersisted = restoreCaptureIntentPreferences(
-                    prefs = prefs,
-                    snapshot = previousPreferences,
-                    onException = { rollbackError ->
-                        intentFailures.add(rollbackError)
-                        RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                            this,
-                            "Fatal recorder intent rollback commit",
-                            rollbackError,
-                        )
-                    },
-                )
-                if (!rollbackPersisted) {
-                    Log.e(TAG, "Unable to restore recorder intent after failed fatal stop")
-                }
-                // This failed Service instance must not act on recorder authority again. Restoring
-                // the exact raw preference pair only prevents the failed commit's process-local
-                // mutation from masquerading as durable state if a later Service is created in
-                // the same process.
-                durableCaptureIntentAuthorityValid = false
-            }
-            durableListeningIntentEnabled = false
-            // Runtime capture has failed regardless of preference persistence. Keep this Service's
-            // in-memory intent disabled and authority invalid on commit failure; a later Service
-            // may retry the prior durable intent only after decoding the restored/disk state.
-            if (!BootResumeNotification.captureFailed(BootResumeFailure.AUDIO_INPUT, committed, message, error) && committed)
-                BootResumeNotification.dismiss(this)
-            listeningCommandGeneration.incrementAndGet()
-            captureContinuityGeneration.incrementAndGet()
-            state = STATE_READY
-            publishCaptureIngress()
-            committed
+            terminalStopLocked(false, message, error, intentFailures) != AutomaticCaptureStopDisposition.PERSISTENCE_FAILURE
         }
         RecordingIncidentStore.recordCaptureInterrupted(
             this,
@@ -4331,61 +4087,6 @@ open class ReverbService : Service() {
             if (persistDurations) RecordingQuickTileStateCache.persistCurrentDurations(this, quickTileStateOwner)
         }
         return snapshot
-    }
-
-    private fun acceptQuickTileCommand(
-        bufferSlot: BufferSlot,
-    ): Boolean {
-        check(Looper.myLooper() == Looper.getMainLooper())
-        if (serviceDestroying) return false
-        val control = captureControlFence.snapshot()
-        val tap = ++nextCaptureTap
-        val stop = sampleCaptureStopTarget(bufferSlot)
-        return try {
-            captureCommands.submit(
-                // onStartCommand already transferred the started lifetime to this exact Service.
-                retainLifetime = {
-                    if (quickTileCommandNeedsMicrophoneForeground(foregroundServiceTypes)) {
-                        foregroundServiceTimedOut = false
-                        val exporting = hasActiveExport()
-                        promoteForeground(
-                            foregroundServiceTypesForWork(listening = true, exporting = exporting),
-                            exporting = exporting,
-                        )
-                    }
-                    true
-                },
-                enqueue = { postCaptureCommandCompletion(it) },
-                enqueueCommand = { postCaptureCommand(it, stop) },
-                onIdle = { mainHandler.post { releaseCaptureCommandStartedLifetimeIfIdle() } },
-                onRejected = {
-                    RecordingQuickTileStateCache.markRuntimeUnavailable(this)
-                    RecordingQuickTiles.refreshCachedSnapshot(this, requestSystemRefresh = true)
-                },
-            ) {
-                recorderErrors.captureProcessCommand(::reportTerminalCaptureFailure) {
-                    try {
-                        when (CapturePolicy.routeTap(tap, latestAcceptedStopTap, stop?.usesExactStop == true)) {
-                            CapturePolicy.TOGGLE -> executeQuickTileCommandOnAudioThread(bufferSlot, control)
-                            CapturePolicy.EXACT_STOP -> {
-                                executeCaptureStop(checkNotNull(stop), bufferSlot, control, tap)
-                                publishQuickTileSnapshotOnAudioThread(refreshTiles = true, persistDurations = true)
-                            }
-                            else -> publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
-                        }
-                    } catch (error: Exception) {
-                        Log.e(TAG, "Quick Settings capture command failed", error)
-                        reportError(userFacingError(getString(R.string.recorder_state_persist_failed), error))
-                        publishQuickTileSnapshotOnAudioThread(refreshTiles = true)
-                    }
-                }
-            }
-        } catch (error: RuntimeException) {
-            Log.e(TAG, "Unable to accept Quick Settings capture command", error)
-            RecordingQuickTileStateCache.markRuntimeUnavailable(this)
-            RecordingQuickTiles.refreshCachedSnapshot(this, requestSystemRefresh = true)
-            false
-        }
     }
 
     private fun executeQuickTileCommandOnAudioThread(
@@ -5327,7 +5028,7 @@ open class ReverbService : Service() {
                 val code = if (intent.hasExtra(EXTRA_QUICK_TILE_BUFFER_SLOT))
                     intent.getIntExtra(EXTRA_QUICK_TILE_BUFFER_SLOT, -1) else null
                 val slot = quickTileCommandBufferSlot(intent.action, code)
-                if (slot == null || !acceptQuickTileCommand(slot)) releaseCaptureCommandStartedLifetimeIfIdle()
+                if (slot == null || !submitTap(slot, null)) releaseCaptureCommandStartedLifetimeIfIdle()
             }
             ServiceWire.DEBUG_STOPPED -> {
                 // QA work can queue behind initialization without starting the microphone.
@@ -5336,7 +5037,7 @@ open class ReverbService : Service() {
             }
             ServiceWire.CAPTURE, ServiceWire.DEBUG_ENABLE -> {
                 if (command == ServiceWire.DEBUG_ENABLE && isDebuggableBuild() && !isListeningEnabled()) {
-                    setListeningEnabled(true)
+                    changeCapture(CapturePolicy.START, null)
                 }
                 return startCaptureCommand(intent, startId)
             }
@@ -5376,10 +5077,10 @@ open class ReverbService : Service() {
             promoteForeground(foregroundServiceTypesForWork(listening = true, exporting = exporting), exporting = exporting)
         } catch (error: RuntimeException) {
             Log.e(TAG, "Unable to enter microphone foreground state", error)
-            postCaptureWork post@ { pauseListeningAfterForegroundStartFailure(attempt, error) }
+            postCaptureWork post@ { completeForeground(attempt, error) }
             return START_NOT_STICKY
         }
-        if (!postCaptureWork(pauseInput = true) post@ { startCaptureAfterForegroundAdmissionOnAudioThread(attempt) }) {
+        if (!postCaptureWork(pauseInput = true) post@ { completeForeground(attempt) }) {
             requestServiceStopWhenExportIdle()
             return START_NOT_STICKY
         }
@@ -5723,107 +5424,65 @@ open class ReverbService : Service() {
     }
 
     private fun flushAndPersistBeforeShutdown() {
-        if (!::audioHandler.isInitialized) {
-            runTerminalStoreCleanup(
-                closeLoopingStore = loopingAudioChunkStore::close,
-                closeOneShotStore = oneShotAudioChunkStore::close,
-                onFailure = { error ->
-                    reportTerminalCaptureStoreFailure("close stores during early shutdown", error)
-                },
-            )
-            return
-        }
-        val waitForCompletion = captureStoresReady && shouldWaitForAudioThreadShutdown(
-            recorderState = state,
-            audioRecordPresent = audioRecord != null,
-        )
-        val waitResult = runOnAudioThreadAndWait(
-            waitForCompletion = waitForCompletion,
-            unblockAfterTimeout = {
-                state = STATE_READY
-
-                forceReleaseAudioRecordAfterShutdownTimeout()
-            },
-        ) {
-
-            try { runTerminalStoreCleanup(
-                // Keep the accepted gate tail's input/state owner until it has drained. New
-                // reads and every public admission are already closed by serviceDestroying.
-                seal = {
-                    if (captureStoresAdmitted) sealActiveChunks() else completePendingKnownCaptureStopAfterSeal()
-                },
-                releaseInput = {
-                    state = STATE_READY
-                    releaseAudioRecord()
-                },
-                closeLoopingStore = loopingAudioChunkStore::close,
-                closeOneShotStore = oneShotAudioChunkStore::close,
-                onFailure = { error ->
-                    reportPendingKnownCaptureStopDrainFailure(error)
-                    reportTerminalCaptureStoreFailure("seal/close stores during shutdown", error)
-                },
-            ) } finally { knownStopDrainOwner?.let(::finishKnownStopDrain) }
-        }
-        if (shouldCloseAudioStoresOffThread(waitResult)) {
-            // Rejection means store-close ownership never transferred to the audio thread.
-            state = STATE_READY
-
-            releaseAudioRecord()
-            runTerminalStoreCleanup(
-                closeLoopingStore = loopingAudioChunkStore::close,
-                closeOneShotStore = oneShotAudioChunkStore::close,
-                onFailure = { error ->
-                    reportTerminalCaptureStoreFailure("close stores after rejected shutdown", error)
-                },
-            )
-            knownStopDrainOwner?.let(::finishKnownStopDrain)
-        }
-    }
-
-    private fun runOnAudioThreadAndWait(
-        waitForCompletion: Boolean,
-        unblockAfterTimeout: () -> Unit,
-        block: () -> Unit,
-    ): AudioThreadShutdownWaitResult {
-        if (!::audioHandler.isInitialized) {
-            block()
-            return AudioThreadShutdownWaitResult.COMPLETED
-        }
-        if (Looper.myLooper() == audioHandler.looper) {
-            return if (postCaptureWork(pauseInput = true, terminalClose = true, onRejected = block, work = block))
-                AudioThreadShutdownWaitResult.QUEUED_PENDING else AudioThreadShutdownWaitResult.REJECTED
-        }
-
+        val initialized = ::audioHandler.isInitialized
         val latch = CountDownLatch(1)
-        val terminalWork = {
-            try { block() } finally { latch.countDown() }
+        fun unblock() {
+            state = STATE_READY
+            forceReleaseAudioRecordAfterShutdownTimeout()
         }
-        val posted = postCaptureWork(pauseInput = true, terminalClose = true,
-            onRejected = terminalWork, work = terminalWork)
-        if (!posted) {
-            Log.w(TAG, "Audio thread rejected shutdown work")
-            return AudioThreadShutdownWaitResult.REJECTED
+        fun shutdownWriter() {
+            try {
+                // Only the terminal writer owns the accepted PCM prefix and gate tail.
+                runTerminalStoreCleanup(
+                    seal = { if (captureStoresAdmitted) sealActiveChunks() else completePendingKnownCaptureStopAfterSeal() },
+                    releaseInput = { state = STATE_READY; releaseAudioRecord() },
+                    closeLoopingStore = loopingAudioChunkStore::close,
+                    closeOneShotStore = oneShotAudioChunkStore::close,
+                    onFailure = { error ->
+                        reportPendingKnownCaptureStopDrainFailure(error)
+                        reportTerminalCaptureStoreFailure("seal/close stores during shutdown", error)
+                    },
+                )
+            } finally {
+                try { knownStopDrainOwner?.let(::finishKnownStopDrain) } finally { latch.countDown() }
+            }
         }
-        if (!waitForCompletion) return AudioThreadShutdownWaitResult.QUEUED_PENDING
-        return try {
-            if (latch.await(3, TimeUnit.SECONDS)) {
-                AudioThreadShutdownWaitResult.COMPLETED
-            } else {
-                Log.w(TAG, "Timed out waiting for audio-thread shutdown work; unblocking capture")
-                unblockAfterTimeout()
-                if (latch.await(1, TimeUnit.SECONDS)) {
-                    AudioThreadShutdownWaitResult.COMPLETED
-                } else {
-                    Log.w(TAG, "Audio-thread shutdown work is still pending after capture release")
-                    AudioThreadShutdownWaitResult.QUEUED_PENDING
+        val route = try {
+            CapturePolicy.shutdown(initialized, initialized && Looper.myLooper() == audioHandler.looper,
+                captureStoresReady, state == STATE_LISTENING, audioRecord != null) { step ->
+                when (step) {
+                    0 -> postCaptureWork(pauseInput = true, terminalClose = true,
+                        onRejected = ::shutdownWriter, work = ::shutdownWriter)
+                    -1 -> {
+                        Log.w(TAG, "Timed out waiting for audio-thread shutdown work; unblocking capture")
+                        unblock()
+                        true
+                    }
+                    -2 -> {
+                        Log.w(TAG, "Audio-thread shutdown work is still pending after capture release")
+                        true
+                    }
+                    else -> latch.await(step.toLong(), TimeUnit.SECONDS)
                 }
             }
         } catch (_: InterruptedException) {
-            unblockAfterTimeout()
+            unblock()
             Thread.currentThread().interrupt()
             Log.w(TAG, "Interrupted while waiting for audio-thread shutdown work")
-            AudioThreadShutdownWaitResult.QUEUED_PENDING
+            return
         }
+        if (route == CapturePolicy.TRANSFERRED) return
+        if (route == CapturePolicy.REFUSED) {
+            Log.w(TAG, "Audio thread rejected shutdown work")
+            state = STATE_READY
+            releaseAudioRecord()
+        }
+        val reason = if (route == CapturePolicy.REFUSED) "close stores after rejected shutdown"
+            else "close stores during early shutdown"
+        runTerminalStoreCleanup(closeLoopingStore = loopingAudioChunkStore::close,
+            closeOneShotStore = oneShotAudioChunkStore::close,
+            onFailure = { reportTerminalCaptureStoreFailure(reason, it) })
+        if (route == CapturePolicy.REFUSED) knownStopDrainOwner?.let(::finishKnownStopDrain)
     }
 
     private fun handleDebugCommand(intent: Intent?) {

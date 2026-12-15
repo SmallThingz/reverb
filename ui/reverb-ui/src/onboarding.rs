@@ -190,6 +190,256 @@ pub fn page(facts: i32) -> i32 {
         | (((enabled && interactive) as i32) << 7)
 }
 
+/// Activity-local first run and subsequent Home admission. No handles, global
+/// mutable state, system queries or callbacks. The host stores the low word before
+/// processing commands. An effect may synchronously deliver another event: never
+/// restore an earlier word after returning from a launcher or view callback.
+pub mod owner {
+    use super::{MIC, NOTIFICATIONS, OVERLAY, RECOVERY, STORAGE};
+
+    // Request history is distinct from prompt attempts and live grants. Only
+    // the first four history bits plus Home notification pending are persisted.
+    const PENDING: i32 = 16;
+    const MIC_OK: i32 = 32;
+    const STORAGE_OK: i32 = 64;
+    const NOTIFIED: i32 = 256;
+    const REQUIRED: i32 = 1 << 12;
+    const DENIED: i32 = 1 << 13;
+    const FIRST_RUN: i32 = 1 << 14;
+    const FINISHING: i32 = 1 << 15;
+    const PAGE: i32 = 3 << 16; // 0 hidden; 1 permissions, 2 buffers, 3 audio
+    const ATTACHED: i32 = 1 << 18;
+    const CLOSED: i32 = 1 << 19;
+    const STATE: i32 = (1 << 20) - 1;
+
+    const BEFORE: i32 = i32::MIN;
+    const OPTIONAL: i32 = 1 << 20;
+    const AUDIO: i32 = 1 << 21;
+    const HOME: i32 = 1 << 22;
+    const INVITE: i32 = 1 << 23;
+    const RECOVERED: i32 = 1 << 24;
+    const PUBLISH: i32 = 1 << 25;
+    const SCHEDULE: i32 = 1 << 26;
+    const CANCEL: i32 = 1 << 27;
+    const OFFER: i32 = 1 << 28;
+    const LAUNCH: i32 = 1 << 29;
+    const NOTIFICATION_CHECK: i32 = 1 << 30;
+
+    fn set(state: i32, bit: i32, yes: bool) -> i32 {
+        if yes { state | bit } else { state & !bit }
+    }
+
+    // event: low byte; Android-sampled arguments in the next byte.
+    pub(super) fn transition(event: i32, state: i32) -> i32 {
+        let s = state & STATE;
+        let first = s & FIRST_RUN != 0;
+        let arg = (event >> 8) & 255;
+        let page = (s & PAGE) >> 16;
+        let op = event & 255;
+        if s & CLOSED != 0 {
+            return s;
+        }
+        match op {
+            0 => set(s, REQUIRED, s & (MIC_OK | STORAGE_OK) == (MIC_OK | STORAGE_OK)), // new owner
+            1 => s | ATTACHED,
+            2 => s | CLOSED,
+            3 | 4 => { // start, resume
+                let grants = (arg & 3) << 5;
+                let changed = s & (MIC_OK | STORAGE_OK) != grants;
+                let next = set((s & !(MIC_OK | STORAGE_OK)) | grants, REQUIRED, grants == (MIC_OK | STORAGE_OK));
+                let action = match (first, op, changed) {
+                    (true, 3, _) => OPTIONAL,
+                    (true, _, _) => OPTIONAL | AUDIO | BEFORE,
+                    (false, 3, _) => HOME,
+                    (false, _, true) => HOME | INVITE,
+                    _ => INVITE,
+                };
+                next | action | PUBLISH
+            }
+            5 => s & !DENIED | PUBLISH,
+            6 => { // A failed commit reopens editor input; success is consumed only when resumed.
+                let refresh = s & FINISHING != 0 && arg == 0;
+                set(s, FINISHING, arg != 0) | PUBLISH | if refresh { AUDIO } else { 0 }
+            }
+            7 if first && arg == 1 => (s & !FIRST_RUN) | HOME | PUBLISH,
+            8 if arg <= 3 && page != arg => {
+                let mark = arg == 1 && s & (32 << OVERLAY) == 0;
+                (s & !PAGE) | (arg << 16) | SCHEDULE
+                    | if mark { OFFER } else { 0 }
+                    | if arg != 3 { CANCEL } else { 0 }
+            }
+            9 => (s & !(31 << 7)) | ((arg & 31) << 7), // optional grants
+            10 => set(s, 32 << OVERLAY, arg != 0),
+            11 if arg <= NOTIFICATIONS => s | (1 << arg), // reserve before Android launch
+            12..=15 => { // contract result; never substitute a notification reread
+                let permission = op - 12;
+                let allowed = arg & 1 != 0;
+                let updated = set(s, 32 << permission, allowed) | PUBLISH | SCHEDULE;
+                match permission {
+                    MIC | STORAGE => {
+                        let required = set(updated, REQUIRED, arg & 2 != 0);
+                        set(required, DENIED, !first && !allowed)
+                            | if !first && allowed { HOME } else { 0 }
+                    }
+                    RECOVERY if allowed => updated | RECOVERED,
+                    NOTIFICATIONS => updated & !PENDING | if first { 0 } else { INVITE },
+                    _ => updated,
+                }
+            }
+            16 => { // Home must recheck grants independently of the last contract result.
+                if arg & 3 == 3 {
+                    let ready = (s | REQUIRED) & !DENIED;
+                    return ready | if arg & 4 != 0 && s & (1 << NOTIFICATIONS) == 0 {
+                        NOTIFICATION_CHECK
+                    } else { INVITE };
+                }
+                let request = 1 << if arg & 1 == 0 { MIC } else { STORAGE };
+                (s & !REQUIRED) | if s & request != 0 { DENIED } else { request | LAUNCH }
+            }
+            17 if arg == 0 => s | (1 << NOTIFICATIONS) | PENDING | LAUNCH,
+            17 => s | NOTIFIED | INVITE,
+            _ => s,
+        }
+    }
+
+    /// Admission at action time, not at render time. Finish intentionally does
+    /// not require granted permissions or an idle commit: process CAS owns it.
+    pub(super) fn gates(state: i32) -> i32 {
+        if state & CLOSED != 0 {
+            return 0;
+        }
+        if state & FIRST_RUN == 0 {
+            return i32::from(state & (REQUIRED | DENIED | PENDING) == REQUIRED);
+        }
+        let page = (state & PAGE) >> 16;
+        let editable = state & FINISHING == 0;
+        2 // refresh audio
+            | (i32::from(page == 1) << 2)
+            | (i32::from(page == 1 && state & ATTACHED != 0) << 3)
+            | (i32::from(page == 3) << 4)
+            | (i32::from(editable) << 5)
+            | (i32::from(editable && page == 3) << 6)
+    }
+    /// The low word is stored before touching launchers. Gates are part of
+    /// the state projection: drawing and repeated progress need no JNI.
+    pub fn dispatch(state: i32, op: i32, arg: i32) -> i64 {
+        let result = transition((op & 255) | ((arg & 255) << 8), state);
+        let next = result & STATE;
+        let mut effects = result & !STATE;
+        if op == 7 && effects & HOME != 0 {
+            effects |= 1 << 19;
+        }
+        if effects & LAUNCH != 0 {
+            effects |= if op == 17 { NOTIFICATIONS } else if arg & 1 == 0 { MIC } else { STORAGE };
+        }
+        (i64::from(effects) << 32) | i64::from(next | (gates(next) << 20))
+    }
+
+    #[test]
+    fn grant_reservation_precedes_launch_and_reentrant_result() {
+        for (op, arg, permission) in [(16, 0, MIC), (16, 1, STORAGE), (17, 0, NOTIFICATIONS)] {
+            let plan = dispatch(0, op, arg);
+            assert_eq!((plan >> 32) as i32, LAUNCH | permission);
+            assert_ne!(plan as i32 & (1 << permission), 0);
+        }
+        let first = dispatch(FIRST_RUN, 7, 1);
+        assert_ne!((first >> 32) as i32 & (1 << 19), 0);
+        assert_eq!(dispatch(first as i32, 7, 1) >> 32, 0);
+    }
+}
+
+/// Three-way merge for recording defaults. Inputs are comparisons of typed
+/// objects, not serialized curves; the adapter retains the exact instances.
+/// Bits 0..4 select edited fields; bits 5..6 are resolved format and silence.
+pub fn audio_merge(facts: i32) -> i32 {
+    let has = |mask| facts & mask != 0;
+    let changed = facts & 31;
+    let flac = if has(1) { has(32) } else { has(64) };
+    let silence = if has(2) { has(128) } else { has(256) };
+    let level_valid = if has(4) { has(512) } else { has(1024) };
+    let curve_conflict = has(8) && has(2048) && !has(4096 | 8192);
+    if (flac && !has(16384)) || !level_valid || curve_conflict {
+        return -1;
+    }
+    let measured = has(1 << 15);
+    let decoded = has(1 << 16);
+    let require_input = has(1 << 17);
+    let matches_input = has(1 << 18);
+    if has(16) && measured && (!decoded || (require_input && !matches_input)) {
+        return -1;
+    }
+    if silence && has(8) && require_input && !matches_input {
+        return -1;
+    }
+    changed | ((flac as i32) << 5) | ((silence as i32) << 6)
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::owner::{gates, transition};
+
+    #[test]
+    fn home_checks_platform_grants_and_reserves_before_reentrant_results() {
+        let state = |n: i32| n & 0xfffff;
+        let requested = transition(16, 0);
+        assert_eq!(requested, 1 | (1 << 29));
+        let denied = transition(12, state(requested));
+        assert_eq!(state(denied), 1 | 8192);
+        assert_eq!(transition(16, denied), state(denied));
+        let granted = transition(12 | (1 << 8), denied);
+        // Callback true while the platform still says storage missing.
+        assert_eq!(state(granted), 1 | 32);
+        assert_ne!(granted & (1 << 22), 0);
+        let storage = transition(16 | (1 << 8), granted);
+        assert_eq!(storage, 3 | 32 | (1 << 29));
+        let ready = transition(16 | (7 << 8), storage);
+        assert_ne!(ready & (1 << 30), 0);
+        let notification = transition(17, ready);
+        assert_eq!(state(notification) & 31, 27);
+        assert_eq!(gates(notification), 0);
+        let refused = transition(15, notification);
+        assert_eq!(state(refused) & (31 | 256), 11);
+        assert_eq!(gates(refused), 1);
+        assert_eq!(transition(16 | (7 << 8), refused), state(refused) | (1 << 23));
+    }
+
+    #[test]
+    fn only_a_resumed_commit_can_route_home_and_closed_is_terminal() {
+        let first = transition(1, 1 << 14);
+        let permission = transition(8 | 256, first);
+        assert_eq!(gates(permission), 2 | 4 | 8 | 32);
+        let resumed = transition(4, permission);
+        assert!(resumed < 0); // schedule before publishing the possibly reentrant snapshot
+        assert_eq!(resumed & (1 << 26), 0);
+        let audio = transition(8 | (3 << 8), resumed);
+        assert_eq!(gates(audio), 2 | 16 | 32 | 64);
+        let saving = transition(6 | 256, audio);
+        assert_eq!(gates(saving), 2 | 16);
+        let committed = transition(7 | 256, saving);
+        assert_ne!(committed & (1 << 22), 0);
+        assert_eq!(transition(7 | 256, committed) & (1 << 22), 0);
+        let disposed = transition(2, saving);
+        assert_eq!(gates(disposed), 0);
+        for event in 0..18 {
+            assert_eq!(transition(event | 256, disposed), disposed);
+        }
+    }
+
+    #[test]
+    fn audio_merge_preserves_latest_unedited_values_and_rejects_conflicts() {
+        let normal = 1024 | 16384;
+        assert_eq!(super::audio_merge(normal | 64 | 256), 32 | 64);
+        assert_eq!(super::audio_merge(normal | 64 | 256 | 1 | 2), 3);
+        assert_eq!(super::audio_merge(1024 | 1 | 32), -1);
+        assert_eq!(super::audio_merge(normal | 8 | 2048), -1);
+        assert_eq!(super::audio_merge(normal | 8 | 2048 | 4096), 8);
+        assert_eq!(super::audio_merge(normal | 8 | 2048 | 8192), 8);
+        assert_eq!(super::audio_merge(normal | 8 | 256 | (1 << 17)), -1);
+        assert_eq!(super::audio_merge(normal | 16 | (1 << 15)), -1);
+        assert_eq!(super::audio_merge(normal | 16), 16);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

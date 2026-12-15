@@ -64,27 +64,10 @@ internal fun hasIllegalRecordingNameCharacters(name: String): Boolean =
 internal const val FILE_COPY_BUFFER_BYTES = 128 * 1024
 private const val VERIFIED_FILE_IDENTITY_QUERY = "reverb_identity"
 private const val STAGING_OUTPUT_PREFIX = "reverb-partial-"
-private const val STAGING_SESSION_SEPARATOR = "__"
-private const val MAX_RECORDING_COMPONENT_UTF8_BYTES = 255
-private const val STAGING_NAME_DIGEST_PREFIX = "~"
 private val OUTPUT_STAGING_SESSION_ID = UUID.randomUUID().toString()
 
-internal enum class StagingOutputKind(
-    val storageCode: Byte,
-    private val legacyWireName: String,
-) {
-    EXPORT(1, "export"), // Legacy pre-verification-marker staging.
-    EXPORT_TRACKED(2, "export-v2"),
-    COPY(3, "copy"),
-    ;
-
-    companion object {
-        fun fromWireValue(value: String): StagingOutputKind? {
-            val code = value.toIntOrNull()
-            if (code != null) return entries.firstOrNull { it.storageCode.toInt() == code }
-            return entries.firstOrNull { it.legacyWireName == value }
-        }
-    }
+internal enum class StagingOutputKind(val storageCode: Byte) {
+    EXPORT(1), EXPORT_TRACKED(2), COPY(3),
 }
 
 internal data class StagingOutputMetadata(
@@ -3696,76 +3679,25 @@ internal fun normalizeFileRecordingDisplayName(name: String): String {
     return if (isReservedFileRecordingArtifactName(sanitized)) "$FALLBACK_DISPLAY_NAME $sanitized" else sanitized
 }
 
-internal fun decodeRecordingBasename(encodedName: String): String? = runCatching {
-    Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(Base64.getUrlDecoder().decode(encodedName))).toString()
-        .takeIf(::isDirectChildRecordingName)
-}.getOrNull()
-
-private fun stagingFinalNameDigest(name: String): String =
-    MessageDigest.getInstance("SHA-256").digest(name.toByteArray(Charsets.UTF_8)).toHexString()
-
 internal fun stagingOutputName(
     finalDisplayName: String,
     token: String,
     sessionId: String = OUTPUT_STAGING_SESSION_ID,
     kind: StagingOutputKind = StagingOutputKind.COPY,
 ): String {
-    if (!isDirectChildRecordingName(finalDisplayName)) throw IOException("Output staging requires a recording basename")
-    val extension = finalDisplayName.substringAfterLast('.', "tmp").lowercase().ifBlank { "tmp" }
-    val encodedName = Base64.getUrlEncoder().withoutPadding()
-        .encodeToString(finalDisplayName.toByteArray(Charsets.UTF_8))
-    fun buildName(nameField: String) = buildString {
-        append(STAGING_OUTPUT_PREFIX)
-        append(kind.storageCode.toInt())
-        append(STAGING_SESSION_SEPARATOR)
-        append(sessionId)
-        append(STAGING_SESSION_SEPARATOR)
-        append(token)
-        append(STAGING_SESSION_SEPARATOR)
-        append(nameField)
-        append('.')
-        append(extension)
+    val field = when (StorageReceipts.component(finalDisplayName, sessionId, token)) {
+        1 -> Base64.getUrlEncoder().withoutPadding().encodeToString(finalDisplayName.toByteArray(Charsets.UTF_8))
+        2 -> "~" + StorageReceipts.digest(finalDisplayName)
+        0 -> throw IOException("Output staging requires a recording basename")
+        else -> throw IOException("Output staging identity exceeds the filename component budget")
     }
-    val inlineName = buildName(encodedName)
-    if (inlineName.toByteArray(Charsets.UTF_8).size <= MAX_RECORDING_COMPONENT_UTF8_BYTES) return inlineName
-    // The verified-export journal already owns durable recovery authority. Long names use
-    // that same record for their full display name rather than expanding the path component.
-    val compactName = buildName(STAGING_NAME_DIGEST_PREFIX + stagingFinalNameDigest(finalDisplayName))
-    if (compactName.toByteArray(Charsets.UTF_8).size > MAX_RECORDING_COMPONENT_UTF8_BYTES) {
-        throw IOException("Output staging identity exceeds the filename component budget")
-    }
-    return compactName
+    val extension = finalDisplayName.substringAfterLast('.').lowercase()
+    return "$STAGING_OUTPUT_PREFIX${kind.storageCode}__${sessionId}__${token}__${field}.$extension"
 }
-
-private data class StagingOutputNameParts(
-    val kind: StagingOutputKind,
-    val sessionId: String,
-    val nameField: String,
-) {
-    fun metadata(verifiedFinalDisplayName: String?): StagingOutputMetadata? {
-        val finalName = if (nameField.startsWith(STAGING_NAME_DIGEST_PREFIX)) {
-            val candidate = verifiedFinalDisplayName?.takeIf(::isDirectChildRecordingName) ?: return null
-            if (nameField != STAGING_NAME_DIGEST_PREFIX + stagingFinalNameDigest(candidate)) return null
-            candidate
-        } else decodeRecordingBasename(nameField) ?: return null
-        return StagingOutputMetadata(kind, sessionId, finalName)
-    }
-}
-
-private fun parseStagingOutputNameParts(name: String): StagingOutputNameParts? = runCatching {
-    if (!isStagingOutputName(name)) return@runCatching null
-    val stem = name.substringBeforeLast('.', name).removePrefix(STAGING_OUTPUT_PREFIX)
-    val parts = stem.split(STAGING_SESSION_SEPARATOR, limit = 4)
-    if (parts.size != 4) return@runCatching null
-    val kind = StagingOutputKind.fromWireValue(parts[0]) ?: return@runCatching null
-    val sessionId = parts[1].takeIf { it.isNotBlank() } ?: return@runCatching null
-    if (parts[2].isBlank()) return@runCatching null
-    StagingOutputNameParts(kind, sessionId, parts[3])
-}.getOrNull()
 
 internal fun isDurableSaveCopyStagingName(name: String, finalName: String): Boolean {
-    val metadata = parseStagingOutputNameParts(name)?.metadata(finalName) ?: return false
-    return metadata.kind == StagingOutputKind.COPY && metadata.finalDisplayName == finalName
+    val parsed = StorageReceipts.read(StorageReceipts.NAME, name, finalName) as StagingOutputRecovery? ?: return false
+    return parsed.metadata.kind == StagingOutputKind.COPY && parsed.metadata.finalDisplayName == finalName
 }
 
 internal data class StagingOutputRecovery(
@@ -3777,18 +3709,8 @@ internal data class StagingOutputRecovery(
 internal fun resolveStagingOutputRecovery(
     name: String,
     readVerifiedRecovery: () -> VerifiedExportStagingRecovery?,
-): StagingOutputRecovery? {
-    val parts = parseStagingOutputNameParts(name) ?: return null
-    val inlineMetadata = parts.metadata(null)
-    if (inlineMetadata == null && !parts.nameField.startsWith(STAGING_NAME_DIGEST_PREFIX)) return null
-    val verified = if (parts.kind == StagingOutputKind.EXPORT_TRACKED) readVerifiedRecovery() else null
-    val metadata = inlineMetadata ?: parts.metadata(verified?.finalDisplayName) ?: return null
-    val legacyMarkers = verified?.legacyMarkers.orEmpty()
-    if (legacyMarkers.isNotEmpty() && verified?.finalDisplayName != null &&
-        metadata.finalDisplayName != verified.finalDisplayName
-    ) return null
-    return StagingOutputRecovery(metadata, verified?.fingerprint, legacyMarkers)
-}
+): StagingOutputRecovery? =
+    StorageReceipts.read(StorageReceipts.NAME, name, load = readVerifiedRecovery) as StagingOutputRecovery?
 
 internal fun shouldRecoverStagingOutput(
     metadata: StagingOutputMetadata?,

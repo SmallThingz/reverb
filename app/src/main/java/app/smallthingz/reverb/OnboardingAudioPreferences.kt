@@ -56,39 +56,30 @@ internal fun resolveOnboardingAudioSelection(
     currentHistogram: String? = null,
     currentInput: SilenceCalibrationInput? = null,
 ): OnboardingAudioCommit? {
-    val format = if (selected.outputCompressionEnabled == original.outputCompressionEnabled) {
-        currentFormat
-    } else if (selected.outputCompressionEnabled) {
-        ExportFormat.FLAC
-    } else {
-        ExportFormat.WAV
-    }
-    if (format == ExportFormat.FLAC && sampleFormat != PcmSampleFormat.PCM_16) return null
-    val silenceEnabled = if (selected.skipSilenceEnabled == original.skipSilenceEnabled) {
-        currentSilence.enabled
-    } else {
-        selected.skipSilenceEnabled
-    }
-    val compression = selected.flacCompression?.takeIf { it != original.flacCompression }
-        ?: currentCompression
-    if (!validFlacCompression(compression)) return null
-
-    val selectedCurve = selected.silenceConfig
-    val curveChanged = selectedCurve != null && selectedCurve.points != original.silenceConfig?.points
-    if (curveChanged && original.silenceConfig != null &&
-        currentSilence.points != original.silenceConfig.points && currentSilence.points != selectedCurve?.points
-    ) return null
-    val curve = if (curveChanged) checkNotNull(selectedCurve) else currentSilence
-    val histogramChanged = selected.silenceHistogram != original.silenceHistogram
-    val histogram = if (histogramChanged) selected.silenceHistogram else currentHistogram
-    val measured = decodeSilenceCalibrationHistogram(histogram)
-    if (histogramChanged && histogram != null && measured == null) return null
-    if (histogramChanged && measured != null && currentInput != null && measured.input != currentInput) return null
-    // A dormant manually edited curve does not claim a calibration measurement.
-    if (silenceEnabled && curveChanged && currentInput != null &&
-        decodeSilenceCalibrationHistogram(selected.silenceHistogram)?.input != currentInput
-    ) return null
-    return OnboardingAudioCommit(format, curve.copy(enabled = silenceEnabled), compression, histogram)
+    val curve = selected.silenceConfig
+    val originalPoints = original.silenceConfig?.points
+    val measured = decodeSilenceCalibrationHistogram(selected.silenceHistogram)
+    fun bit(set: Boolean, mask: Int) = if (set) mask else 0
+    val facts = bit(selected.outputCompressionEnabled != original.outputCompressionEnabled, 1) or
+        bit(selected.skipSilenceEnabled != original.skipSilenceEnabled, 2) or
+        bit(selected.flacCompression != null && selected.flacCompression != original.flacCompression, 4) or
+        bit(curve != null && curve.points != originalPoints, 8) or
+        bit(selected.silenceHistogram != original.silenceHistogram, 16) or
+        bit(selected.outputCompressionEnabled, 32) or bit(currentFormat == ExportFormat.FLAC, 64) or
+        bit(selected.skipSilenceEnabled, 128) or bit(currentSilence.enabled, 256) or
+        bit(selected.flacCompression?.let(::validFlacCompression) == true, 512) or
+        bit(validFlacCompression(currentCompression), 1024) or bit(originalPoints != null, 2048) or
+        bit(currentSilence.points == originalPoints, 4096) or bit(currentSilence.points == curve?.points, 8192) or
+        bit(sampleFormat == PcmSampleFormat.PCM_16, 16384) or bit(selected.silenceHistogram != null, 32768) or
+        bit(measured != null, 65536) or bit(currentInput != null, 131072) or bit(measured?.input == currentInput, 262144)
+    val merge = LibraryRouter.route(0x4f420000, facts)
+    if (merge < 0) return null
+    return OnboardingAudioCommit(
+        if (merge and 32 != 0) ExportFormat.FLAC else ExportFormat.WAV,
+        (if (merge and 8 != 0) checkNotNull(curve) else currentSilence).copy(enabled = merge and 64 != 0),
+        if (merge and 4 != 0) checkNotNull(selected.flacCompression) else currentCompression,
+        if (merge and 16 != 0) selected.silenceHistogram else currentHistogram,
+    )
 }
 
 internal data class OnboardingConfiguration(

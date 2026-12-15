@@ -80,7 +80,7 @@ const RENAME: i32 = 2;
 const DESCRIPTOR: i32 = 3;
 const PLATFORM_DECIMAL: i32 = -1;
 
-fn compare(mode: i32, before: &[u16], after: &[u16]) -> i32 {
+pub(crate) fn compare(mode: i32, before: &[u16], after: &[u16]) -> i32 {
     if mode == RENAME && fields::<2>(before, b"nio").is_some() {
         return (before == after) as i32;
     }

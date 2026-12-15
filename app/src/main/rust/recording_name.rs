@@ -89,7 +89,7 @@ fn supported(name: &[u16]) -> bool {
     byte_eq(extension, b"wav", ascii_fold) || byte_eq(extension, b"flac", ascii_fold)
 }
 
-fn accepts(name: &[u16], mode: i32) -> bool {
+pub(crate) fn accepts(name: &[u16], mode: i32) -> bool {
     match mode {
         DIRECT => direct(name),
         SUPPORTED => supported(name),
@@ -109,7 +109,7 @@ pub unsafe extern "system" fn recording_name(env: Env, _: Object, name: Object, 
     utf16_bounded(env, name, usize::MAX, |units| accepts(units, mode)).unwrap_or(false) as u8
 }
 
-fn width(name: &[u16], index: usize, malformed: usize) -> (usize, usize) {
+pub(crate) fn width(name: &[u16], index: usize, malformed: usize) -> (usize, usize) {
     match name[index] {
         0..=0x7f => (1, 1),
         0x80..=0x7ff => (1, 2),

@@ -1,16 +1,12 @@
 //! Pending deletion v1..v4. Parsing the envelope does NOT authorize a
 //! deletion: platform UUID, storage-id, digest and live proof checks remain
 //! mandatory. A torn file hint is only for preserving a claim.
-use crate::jni::{Env, Object};
-use crate::journal_wire::{envelope, read};
+use crate::journal_wire::envelope;
 use crate::utf16::{equal_ascii, number};
 
 const FILE: i32 = 1;
 
-#[export_name = "Java_app_smallthingz_reverb_DeletionWire_version"]
-extern "system" fn version(
-    _: Env,
-    _: Object,
+pub(crate) fn version(
     source: i32,
     has_claim_fields: u8,
     token: u8,
@@ -53,7 +49,7 @@ fn storage(field: &[u16]) -> Option<i32> {
 // End offsets for up to 11 fields, source/target storage, count high/low.
 // Avoid allocating a list and a String per field, including on malformed
 // tails with an attacker-controlled number of separators.
-fn scan(text: &[u16], torn: bool) -> Option<[i32; 15]> {
+pub(crate) fn scan(text: &[u16], torn: bool) -> Option<[i32; 15]> {
     let [118, version @ 49..=52, 124, ..] = text else {
         return None;
     };
@@ -106,9 +102,4 @@ fn scan(text: &[u16], torn: bool) -> Option<[i32; 15]> {
             Some(())
         },
     )
-}
-
-#[export_name = "Java_app_smallthingz_reverb_DeletionWire_scan"]
-unsafe extern "system" fn inspect(env: Env, _: Object, raw: Object, torn: u8) -> Object {
-    read(env, raw, |text| scan(text, torn != 0))
 }

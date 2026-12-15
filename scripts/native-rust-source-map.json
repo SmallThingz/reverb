@@ -241,17 +241,18 @@
       ]
     },
     "src/main/java/app/smallthingz/reverb/SettingsScreen.kt": {
-      "compiled_sha256": "49cab7a11750fc4bc92c2c5a021c856f39867d35327ed066ca263f7ab7de5dbd",
+      "compiled_sha256": "66b398da310a7f672eab916f7d5e8d62cf2ef25e5ec9627fbd61f76e460ea0f7",
       "inverse": [
         [204, 204, "import kotlin.math.roundToLong\n"],
         [1012, 1012, "    val wakeLockEnabled: Boolean = false,\n"],
         [1283, 1331, ""],
         [1958, 1958, "    PrefKey.WAKE_LOCK_ENABLED,\n"],
-        [4022, 4022, "internal fun settingsEditedDuringPersistence(submittedRevision: Long, currentRevision: Long): Boolean =\n    submittedRevision != currentRevision\n\n"],
-        [4518, 4518, "internal fun settingsShouldRehydrate(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && !hasUnsavedChanges\n\n"],
-        [4678, 4678, "\ninternal fun settingsSupersededHydrationMayReleaseInteraction(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && hasUnsavedChanges\n"],
-        [5360, 5444, "    if (!minutes.isFinite() || minutes < 0.0) return null\n    val seconds = minutes * 60.0\n    if (seconds > Int.MAX_VALUE.toDouble()) return null\n    return seconds.roundToLong().toInt()\n"],
-        [6161, 6267, "    if (memoryInMegabytes <= 0.0) return 0L\n    if (memoryInMegabytes >= Long.MAX_VALUE / BYTES_IN_MEGABYTE.toDouble()) return Long.MAX_VALUE\n    return (memoryInMegabytes * BYTES_IN_MEGABYTE.toDouble()).roundToLong()\n"]
+        [3313, 3798, "if (previousMode != newMode) return true\n    if (\n        previousSampleRate != newSampleRate ||\n        previousChannelMode != newChannelMode ||\n        previousSampleFormat != newSampleFormat\n    ) return true\n    return when (newMode) {\n        RetentionMode.TIME -> newTimeSeconds > previousTimeSeconds\n        RetentionMode.SIZE -> newSizeBytes > previousSizeBytes\n    }"],
+        [4132, 4132, "internal fun settingsEditedDuringPersistence(submittedRevision: Long, currentRevision: Long): Boolean =\n    submittedRevision != currentRevision\n\n"],
+        [4628, 4628, "internal fun settingsShouldRehydrate(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && !hasUnsavedChanges\n\n"],
+        [4788, 4788, "\ninternal fun settingsSupersededHydrationMayReleaseInteraction(\n    active: Boolean,\n    persisting: Boolean,\n    hasUnsavedChanges: Boolean,\n): Boolean = active && !persisting && hasUnsavedChanges\n"],
+        [5470, 5554, "    if (!minutes.isFinite() || minutes < 0.0) return null\n    val seconds = minutes * 60.0\n    if (seconds > Int.MAX_VALUE.toDouble()) return null\n    return seconds.roundToLong().toInt()\n"],
+        [6271, 6377, "    if (memoryInMegabytes <= 0.0) return 0L\n    if (memoryInMegabytes >= Long.MAX_VALUE / BYTES_IN_MEGABYTE.toDouble()) return Long.MAX_VALUE\n    return (memoryInMegabytes * BYTES_IN_MEGABYTE.toDouble()).roundToLong()\n"]
       ]
     },
     "src/reference/java/app/smallthingz/reverb/PredictiveBackMotionReference.kt": {

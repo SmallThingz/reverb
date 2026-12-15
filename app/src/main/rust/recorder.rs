@@ -634,7 +634,8 @@ pub extern "system" fn needs_stop_evidence(
 // ownership-sensitive assignment in one critical section. Rust never holds
 // a lock, VM pin, or reference across another invocation.
 #[repr(i32)]
-enum InputEffect {
+#[derive(Clone, Copy)]
+pub(crate) enum InputEffect {
     Seal,
     Current,
     Release,
@@ -649,6 +650,18 @@ enum InputEffect {
     Ready,
     Queue,
     Activate,
+    PendingStop,
+    SealStop,
+    RetireStop,
+    Configure,
+    SelectTarget,
+    PublishReady,
+    Writable,
+    SampleGeneration,
+    Pause,
+    RetryAllowed,
+    Retry,
+    Trim,
 }
 
 const RETIRED: i32 = 0;
@@ -732,4 +745,250 @@ pub unsafe extern "system" fn launch_input(
         return RETIRED;
     };
     launch(recovery != 0, |op| effect(op as i32)).unwrap_or(RETIRED)
+}
+
+// Shared cold path for public controls and automatic buffer handoffs. This is
+// synchronous under the service intent monitor. The commit callback may reenter;
+// sample recording state during publication, not at admission. Effects 1..5 are
+// preference/Stop operations; 6..15 are the existing session receipt opcodes +5.
+const SESSION_BASE: i32 = 5;
+const VERSION_COMMAND: i32 = SESSION_BASE + 7;
+const READ_COMMAND: i32 = SESSION_BASE + 8;
+const INGRESS: i32 = SESSION_BASE + 10;
+const SELECT_SLOT: i32 = 16;
+const HANDOFF_SLOT: i32 = 17;
+const MARK_HANDOFF: i32 = 18;
+const ACCEPT_SELECTION: i32 = 19;
+const REFRESH: i32 = 2;
+const ADOPT: i32 = 3;
+const BEGIN: i32 = 4;
+
+pub(crate) fn transition(
+    kind: i32,
+    valid: bool,
+    previous: bool,
+    stored: bool,
+    active: bool,
+    effect: impl Fn(i32) -> Option<bool>,
+) -> Option<i32> {
+    if !matches!(kind, SELECT | START | STOP | HANDOFF) || (!valid && matches!(kind, SELECT | HANDOFF)) {
+        return Some(0);
+    }
+    let receipt = transact(kind, valid, previous, stored, active, &effect)?;
+    if receipt <= 0 {
+        // A rejected handoff never republishes ingress. Explicit failures do,
+        // including a rollback that just revoked durable intent authority.
+        if kind != HANDOFF {
+            effect(INGRESS)?;
+        }
+        return Some(receipt);
+    }
+    if kind == START || kind == STOP {
+        let mut plan = listening_publication(kind == START, receipt);
+        while plan != 0 {
+            effect(SESSION_BASE + (plan & 15))?;
+            plan >>= 4;
+        }
+        return Some(if kind == START { BEGIN } else { ACCEPT });
+    }
+    let changed = receipt & PUBLISH != 0;
+    let live = if !changed {
+        if kind == SELECT {
+            effect(READ_COMMAND)?;
+        }
+        false
+    } else if kind == SELECT {
+        effect(SELECT_SLOT)?
+    } else {
+        effect(HANDOFF_SLOT)?
+    };
+    // Explicit selection versions even an idle repair; a fallback only
+    // versions live capture. Publish the marker before unlocking in both cases.
+    if changed && (kind == SELECT || live) {
+        effect(VERSION_COMMAND)?;
+    }
+    if live {
+        effect(MARK_HANDOFF)?;
+    }
+    if kind == SELECT {
+        effect(ACCEPT_SELECTION)?;
+    }
+    if changed || kind == SELECT {
+        effect(INGRESS)?;
+    }
+    Some(if live { ADOPT } else if changed { REFRESH } else { ACCEPT })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_transition"]
+pub unsafe extern "system" fn capture_transition(
+    env: Env,
+    _: Object,
+    kind: i32,
+    valid: u8,
+    previous: u8,
+    stored: u8,
+    active: u8,
+    callback: Object,
+) -> i32 {
+    let Some(effect) = predicate(env, callback) else { return 0 };
+    transition(kind, valid != 0, previous != 0, stored != 0, active != 0, effect).unwrap_or(0)
+}
+
+// Automatic Stop and fatal input failure have intentionally different
+// rollback semantics. A failed automatic Stop preserves intent but blocks
+// persistence; a fatal Stop always disables this instance and revokes its
+// authority even after successfully repairing the process-local preference map.
+#[repr(i32)]
+#[derive(Clone, Copy)]
+pub(crate) enum Terminal {
+    Commit,
+    Rollback,
+    BlockPersistence,
+    RevokeAuthority,
+    Reserve,
+    OwnDrain,
+    Disable,
+    NoticeCleared,
+    NoticeRetained,
+    Dismiss,
+    Publish,
+    LostIntent,
+    LostMarker,
+}
+
+pub(crate) fn terminate(full: bool, effect: impl Fn(Terminal) -> Option<bool>) -> Option<i32> {
+    use Terminal::*;
+    let committed = effect(Commit)?;
+    if !committed {
+        effect(Rollback)?;
+        effect(if full { BlockPersistence } else { RevokeAuthority })?;
+    }
+    let reserved = full && committed && effect(Reserve)?;
+    if reserved {
+        effect(OwnDrain)?;
+    }
+    if committed || !full {
+        effect(Disable)?;
+    }
+    // A failed commit still reports the reason, but never dismisses a notice.
+    if !effect(if committed { NoticeCleared } else { NoticeRetained })? && committed {
+        effect(Dismiss)?;
+    }
+    effect(Publish)?;
+    if full && !reserved {
+        effect(if committed { LostMarker } else { LostIntent })?;
+    }
+    Some(if !committed { 1 } else if full && !reserved { 2 } else { 0 })
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_terminalStop"]
+pub unsafe extern "system" fn terminal_stop(env: Env, _: Object, full: u8, callback: Object) -> i32 {
+    let Some(effect) = predicate(env, callback) else { return 1 };
+    terminate(full != 0, |op| effect(op as i32)).unwrap_or(1)
+}
+
+// An ordinary Start must retire the exact old pending Stop *before* probing
+// hardware or arming a new session. DEAD_OBJECT recovery instead retains the
+// existing configuration and follows the continuity checks in launch().
+pub(crate) fn start_input(recovery: bool, effect: impl Fn(InputEffect) -> Option<bool>) -> Option<i32> {
+    use InputEffect::*;
+    if !recovery {
+        if (effect(PendingStop)? && !effect(SealStop)?) || !effect(RetireStop)? || !effect(Ready)? {
+            return Some(RETIRED);
+        }
+        if !effect(Configure)? || !effect(Current)? || !effect(SelectTarget)? || !effect(PublishReady)? {
+            return Some(RETIRED);
+        }
+        let writable = effect(Writable)?;
+        // Selection may have advanced the generation. A full destination
+        // still requires the generation-checked automatic Stop rather than retry.
+        let current = effect(SampleGeneration)?;
+        if !writable {
+            effect(Pause)?;
+            return Some(RETIRED);
+        }
+        if !current {
+            if effect(RetryAllowed)? {
+                effect(Retry)?;
+            }
+            return Some(RETIRED);
+        }
+        effect(Trim)?;
+    }
+    launch(recovery, effect)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_startInput"]
+pub unsafe extern "system" fn start_input_jni(env: Env, _: Object, recovery: u8, callback: Object) -> i32 {
+    let Some(effect) = predicate(env, callback) else { return RETIRED };
+    start_input(recovery != 0, |op| effect(op as i32)).unwrap_or(RETIRED)
+}
+
+// UI commands own terminal feedback; an obsolete tile must refresh its
+// projection instead. Both use the same ordering for blocked versus exact Stop.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_tapRoute"]
+pub extern "system" fn tap_route(env: Env, obj: Object, tap: i64, last_stop: i64, exact: u8, tile: u8) -> i32 {
+    route_tap(env, obj, tap, last_stop, exact) + if tile == 0 { 0 } else { 3 }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_configurationRetry"]
+pub extern "system" fn configuration_retry(
+    _: Env, _: Object, unavailable: u8, blocked: u8, admitted: u8,
+    pending: u8, listening: u8, closing: u8, other: u8,
+) -> u8 {
+    (unavailable != 0 && blocked != 0 && admitted != 0 &&
+        pending | listening | closing | other == 0) as u8
+}
+
+// Locked, cold lifecycle transitions. Compare both complete epochs: a
+// redundant explicit Start may preserve the command but replace its admission.
+// Successful submission and deferred admission never renew the retry budget.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_foregroundStep"]
+pub extern "system" fn foreground_step(
+    _: Env, _: Object, event: i32, phase: i32, closing: u8, enabled: u8, timeout: u8,
+    storage_failed: u8, focused: u8, expected: i64, current: i64, ticket: i64, live_ticket: i64,
+) -> i32 {
+    if closing != 0 || expected != current || ticket != live_ticket || !(0..8).contains(&phase) {
+        return -1;
+    }
+    let table = &crate::capture_policy::REVERB_CAPTURE_LIFETIME;
+    let key = (enabled != 0) as usize | ((phase & 4) as usize >> 1)
+        | (((timeout != 0) as usize) << 2) | (((storage_failed != 0) as usize) << 3)
+        | (((focused != 0) as usize) << 5) | (((phase & 3 == 1) as usize) << 6);
+    match event {
+        0 if table[key] & 1 != 0 => phase, // submit or adopt
+        1 if table[key] & 4 != 0 => table[160 + phase as usize] as i32, // focus retry
+        2 => table[(if focused == 0 { 144 } else { 152 }) + phase as usize] as i32, // denied
+        _ => -1,
+    }
+}
+
+// Only failure to transfer permits synchronous close. No timeout, interruption
+// or pending completion ever transfers ownership back from the writer.
+pub(crate) fn shutdown(
+    initialized: bool, writer: bool, ready: bool, listening: bool, attached: bool,
+    effect: impl Fn(i32) -> Option<bool>,
+) -> Option<i32> {
+    if !initialized {
+        return Some(0); // early shutdown
+    }
+    if !effect(0)? {
+        return Some(2); // post refused
+    }
+    if !writer && ready && (listening || attached) && !effect(3)? {
+        effect(-1)?; // unblock native read; keep in-flight PCM ownership
+        if !effect(1)? {
+            effect(-2)?; // diagnostics only
+        }
+    }
+    Some(1)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_shutdown"]
+pub unsafe extern "system" fn shutdown_jni(
+    env: Env, _: Object, initialized: u8, writer: u8, ready: u8,
+    listening: u8, attached: u8, callback: Object,
+) -> i32 {
+    let Some(effect) = predicate(env, callback) else { return 1 };
+    shutdown(initialized != 0, writer != 0, ready != 0, listening != 0, attached != 0, effect).unwrap_or(1)
 }

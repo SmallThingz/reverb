@@ -22,7 +22,10 @@ pub(crate) struct Table {
     pub exception_occurred: unsafe extern "system" fn(Env) -> Object,
     _slot_16: *const c_void,
     pub exception_clear: unsafe extern "system" fn(Env),
-    _slots_18_to_22: [*const c_void; 5],
+    _slot_18: *const c_void,
+    pub push_local_frame: unsafe extern "system" fn(Env, i32) -> i32,
+    pub pop_local_frame: unsafe extern "system" fn(Env, Object) -> Object,
+    _slots_21_to_22: [*const c_void; 2],
     pub delete_local_ref: unsafe extern "system" fn(Env, Object),
     pub is_same_object: unsafe extern "system" fn(Env, Object, Object) -> u8,
     _slots_25_to_29: [*const c_void; 5],
@@ -109,6 +112,8 @@ const _: () = {
     assert!(offset_of!(Table, throw_new) == 14 * pointer);
     assert!(offset_of!(Table, exception_occurred) == 15 * pointer);
     assert!(offset_of!(Table, exception_clear) == 17 * pointer);
+    assert!(offset_of!(Table, push_local_frame) == 19 * pointer);
+    assert!(offset_of!(Table, pop_local_frame) == 20 * pointer);
     assert!(offset_of!(Table, delete_local_ref) == 23 * pointer);
     assert!(offset_of!(Table, is_same_object) == 24 * pointer);
     assert!(offset_of!(Table, new_object_a) == 30 * pointer);

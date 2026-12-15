@@ -1,6 +1,8 @@
 package app.smallthingz.reverb
 
 import app.smallthingz.reverb.OutputCleanupReplay.Step as Cleanup
+import app.smallthingz.reverb.StorageReceipts.Effect as Receipt
+import app.smallthingz.reverb.StorageReceipts.Query
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -15,14 +17,8 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
-import java.util.Base64
 import java.util.UUID
 
-private const val OUTPUT_CLEANUP_RECORD_VERSION = "v3"
-private const val VERIFIED_EXPORT_STAGING_VERSION_V1 = "v1"
-private const val VERIFIED_EXPORT_STAGING_VERSION_V2 = "v2"
-private const val VERIFIED_EXPORT_STAGING_VERSION = "v3"
-private const val VERIFIED_EXPORT_STAGING_JOB_VERSION = "v4"
 private val outputCleanupJournalLock = Any()
 private val verifiedExportStagingLock = Any()
 
@@ -81,85 +77,21 @@ internal inline fun providerDeleteAttemptCompleted(
     return providerOutputCleanupCompleted(observeState())
 }
 
-private fun encodeCleanupRecord(
-    version: String,
-    storageType: RecordingStorageType,
-    id: String,
-    byteCount: Long,
-    sha256Hex: String,
-    fileKey: String?,
-    providerIdentity: String?,
-): String = buildString {
-    append(version).append('|')
-    append(storageType.storageCode.toInt()).append('|')
-    append(encodeCleanupField(id)).append('|')
-    append(byteCount).append('|')
-    append(sha256Hex.lowercase()).append('|')
-    append(encodeCleanupField(fileKey.orEmpty())).append('|')
-    append(encodeCleanupField(providerIdentity.orEmpty()))
+internal fun encodePendingOutputCleanupRecord(record: PendingOutputCleanupRecord) = with(record) {
+    StorageReceipts.write(StorageReceipts.CLEANUP, 0, storageType.storageCode.toString(), id,
+        byteCount.toString(), sha256Hex.lowercase(), fileKey, providerIdentity)
 }
 
-internal fun encodePendingOutputCleanupRecord(record: PendingOutputCleanupRecord): String =
-    encodeCleanupRecord(
-        OUTPUT_CLEANUP_RECORD_VERSION,
-        record.storageType,
-        record.id,
-        record.byteCount,
-        record.sha256Hex,
-        record.fileKey,
-        record.providerIdentity,
-    )
+internal fun decodePendingOutputCleanupRecord(raw: String) =
+    StorageReceipts.read(StorageReceipts.CLEANUP, raw) as PendingOutputCleanupRecord?
 
-private fun IntArray.field(raw: String, i: Int): String = raw.substring(this[i - 1] + 1, this[i])
-
-private fun IntArray.cleanupFields(raw: String): PendingOutputCleanupRecord? {
-    val storage = RecordingStorageType.fromStorageCode(this[9]) ?: return null
-    val id = decodeCleanupField(field(raw, 2)) ?: return null
-    if (!recordingStorageIdIsValid(storage, id)) return null
-    val size = (this[10].toLong() shl 32) or (this[11].toLong() and 0xffffffffL)
-    return PendingOutputCleanupRecord(
-        storage, id, size, field(raw, 4).lowercase(),
-        decodeCleanupField(field(raw, 5))?.takeIf { it.isNotBlank() },
-        if (this[6] == 0) null else decodeCleanupField(field(raw, 6))?.takeIf { it.isNotBlank() },
-    )
+internal fun encodeVerifiedExportStagingRecord(record: VerifiedExportStagingRecord) = with(record) {
+    StorageReceipts.write(StorageReceipts.STAGE, 0, storageType.storageCode.toString(), id,
+        byteCount.toString(), sha256Hex.lowercase(), fileKey, providerIdentity, finalDisplayName, jobId)
 }
 
-internal fun decodePendingOutputCleanupRecord(raw: String): PendingOutputCleanupRecord? =
-    OutputCleanupReplay.scan(raw, staging = false, hint = false)?.cleanupFields(raw)
-
-internal fun encodeVerifiedExportStagingRecord(record: VerifiedExportStagingRecord): String =
-    encodeCleanupRecord(
-        if (record.jobId != null) VERIFIED_EXPORT_STAGING_JOB_VERSION
-        else if (record.finalDisplayName == null) VERIFIED_EXPORT_STAGING_VERSION_V2 else VERIFIED_EXPORT_STAGING_VERSION,
-        record.storageType,
-        record.id,
-        record.byteCount,
-        record.sha256Hex,
-        record.fileKey,
-        record.providerIdentity,
-    ) + record.finalDisplayName?.let { "|" + encodeCleanupField(it) }.orEmpty() +
-        record.jobId?.let { "|" + encodeCleanupField(it) }.orEmpty()
-
-internal fun decodeVerifiedExportStagingRecord(raw: String): VerifiedExportStagingRecord? {
-    val row = OutputCleanupReplay.scan(raw, staging = true, hint = false) ?: return null
-    val finalDisplayName = if (row[7] == 0) null else decodeRecordingBasename(row.field(raw, 7)) ?: return null
-    val fields = row.cleanupFields(raw) ?: return null
-    val jobId = if (row[8] == 0) null else {
-        val decoded = decodeCleanupField(row.field(raw, 8)) ?: return null
-        if (runCatching { java.util.UUID.fromString(decoded).toString() }.getOrNull() != decoded) return null
-        decoded
-    }
-    return VerifiedExportStagingRecord(
-        fields.storageType,
-        fields.id,
-        fields.byteCount,
-        fields.sha256Hex,
-        fields.fileKey,
-        fields.providerIdentity,
-        finalDisplayName,
-        jobId,
-    )
-}
+internal fun decodeVerifiedExportStagingRecord(raw: String) =
+    StorageReceipts.read(StorageReceipts.STAGE, raw) as VerifiedExportStagingRecord?
 
 internal enum class PendingOutputCleanupMatch {
     EXACT,
@@ -173,32 +105,11 @@ internal fun classifyPendingOutputCleanup(
     sha256Hex: String,
     fileKey: String?,
     providerIdentity: String? = null,
-): PendingOutputCleanupMatch {
-    if (record.byteCount != byteCount || !record.sha256Hex.equals(sha256Hex, ignoreCase = true)) {
-        return PendingOutputCleanupMatch.REPLACED
-    }
-    return when (record.storageType) {
-        RecordingStorageType.FILE -> {
-            val expected = record.fileKey ?: return PendingOutputCleanupMatch.UNPROVEN
-            val current = fileKey ?: return PendingOutputCleanupMatch.UNPROVEN
-            if (fileIdentityMatches(expected, current)) PendingOutputCleanupMatch.EXACT
-            else PendingOutputCleanupMatch.REPLACED
-        }
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> {
-            val expected = record.providerIdentity ?: return PendingOutputCleanupMatch.UNPROVEN
-            val current = providerIdentity ?: return PendingOutputCleanupMatch.UNPROVEN
-            // Matching bytes across different revision sources cannot authorize deletion
-            // or establish replacement. A verified different digest was handled above.
-            if (record.storageType == RecordingStorageType.MEDIASTORE &&
-                mediaStoreRevisionSourceChanged(expected, current)
-            ) return PendingOutputCleanupMatch.UNPROVEN
-            if (providerRecordingIdentityMatches(expected, current)) PendingOutputCleanupMatch.EXACT
-            else PendingOutputCleanupMatch.REPLACED
-        }
-    }
-}
+): PendingOutputCleanupMatch = PendingOutputCleanupMatch.entries[StorageReceipts.matchProof(
+    record.storageType.storageCode.toInt(),
+    record.byteCount == byteCount && record.sha256Hex.equals(sha256Hex, ignoreCase = true), false,
+    record.fileKey, record.providerIdentity, fileKey, providerIdentity,
+)]
 
 internal fun pendingOutputCleanupMatches(
     record: PendingOutputCleanupRecord,
@@ -217,70 +128,34 @@ internal fun pendingFileOutputCleanupHasDeleteAuthority(record: PendingOutputCle
     record.storageType == RecordingStorageType.FILE &&
         record.fileKey?.let(::deletionClaimIdentityHasPinnedDescriptorAuthority) == true
 
-internal fun pendingOutputCleanupSuppressedId(raw: String): String? {
-    // A torn record may still hide its target. This result never authorizes deletion.
-    val row = OutputCleanupReplay.scan(raw, staging = false, hint = true) ?: return null
-    return decodeCleanupField(row.field(raw, 2))?.takeIf { it.isNotBlank() }
-}
+// Only a suppression hint. Never grants deletion authority.
+internal fun pendingOutputCleanupSuppressedId(raw: String) =
+    StorageReceipts.read(StorageReceipts.SUPPRESSION, raw) as String?
 
 internal fun pendingOutputCleanupIds(context: Context): Set<String> = synchronized(outputCleanupJournalLock) {
     pendingOutputCleanupEntriesLocked(context).mapNotNullTo(mutableSetOf(), ::pendingOutputCleanupSuppressedId)
 }
 
-internal fun suppressionOnlyFileOutputRecord(
-    id: String,
-    digest: CopyDigest,
-): PendingOutputCleanupRecord? {
-    if (id.isBlank() || digest.byteCount < 0L) return null
-    return PendingOutputCleanupRecord(
-        storageType = RecordingStorageType.FILE,
-        id = id,
-        byteCount = digest.byteCount,
-        sha256Hex = digest.sha256.toHexString(),
-        fileKey = null,
-        providerIdentity = null,
-    )
-}
+private fun suppressionRecord(kind: Int, type: RecordingStorageType, id: String, digest: CopyDigest) =
+    if (!StorageReceipts.admit(kind, type.storageCode.toInt(), digest.byteCount, id.isNotBlank(), false, false)) null
+    else PendingOutputCleanupRecord(type, id, digest.byteCount, digest.sha256.toHexString(), null, null)
 
-internal fun suppressFileOutputWithoutDeletion(
-    context: Context,
-    id: String,
-    digest: CopyDigest,
-): Boolean = runOutputCleanupFailClosed {
-    val record = suppressionOnlyFileOutputRecord(id, digest)
-        ?: return@runOutputCleanupFailClosed false
-    // The current bytes are enough to keep this failed publication hidden, but the
-    // unexpected object identity was never verified and therefore gains no delete authority.
-    putPendingOutputCleanup(context, record) != null
-}
+internal fun suppressionOnlyFileOutputRecord(id: String, digest: CopyDigest) =
+    suppressionRecord(1, RecordingStorageType.FILE, id, digest)
 
-internal fun suppressionOnlyProviderOutputRecord(
-    storageType: RecordingStorageType,
-    id: String,
-    digest: CopyDigest,
-): PendingOutputCleanupRecord? {
-    if (storageType == RecordingStorageType.FILE || id.isBlank() || digest.byteCount <= 0L) return null
-    return PendingOutputCleanupRecord(
-        storageType = storageType,
-        id = id,
-        byteCount = digest.byteCount,
-        sha256Hex = digest.sha256.toHexString(),
-        fileKey = null,
-        providerIdentity = null,
-    )
-}
+internal fun suppressionOnlyProviderOutputRecord(storageType: RecordingStorageType, id: String, digest: CopyDigest) =
+    suppressionRecord(2, storageType, id, digest)
+
+// Deliberately omit object identity: suppress import without ever granting deletion authority.
+internal fun suppressFileOutputWithoutDeletion(context: Context, id: String, digest: CopyDigest) =
+    runOutputCleanupFailClosed {
+        suppressionOnlyFileOutputRecord(id, digest)?.let { putPendingOutputCleanup(context, it) } != null
+    }
 
 internal fun suppressProviderOutputWithoutDeletion(
-    context: Context,
-    storageType: RecordingStorageType,
-    id: String,
-    digest: CopyDigest,
-): Boolean = runOutputCleanupFailClosed {
-    val record = suppressionOnlyProviderOutputRecord(storageType, id, digest) ?: return@runOutputCleanupFailClosed false
-    // Deliberately omit provider identity. The cleanup replay classifier therefore remains
-    // UNPROVEN while these exact bytes occupy the URI: enough to suppress Library import,
-    // never enough to authorize physical deletion of an uncertain provider object.
-    putPendingOutputCleanup(context, record) != null
+    context: Context, storageType: RecordingStorageType, id: String, digest: CopyDigest,
+) = runOutputCleanupFailClosed {
+    suppressionOnlyProviderOutputRecord(storageType, id, digest)?.let { putPendingOutputCleanup(context, it) } != null
 }
 
 /** Only a durable save's independently verified published output can retire its ambiguous-publication hiding. */
@@ -296,16 +171,7 @@ private fun publishedProviderSaveSuppressionEntries(
     id: String,
     digest: CopyDigest,
 ): Set<String>? {
-    val selected = pendingOutputCleanupRawEntriesForId(entries, id)
-    if (selected.isEmpty()) return entries
-    val hash = digest.sha256.toHexString()
-    for (raw in selected) {
-        val record = decodePendingOutputCleanupRecord(raw) ?: return null
-        if (record.storageType != storageType || record.byteCount != digest.byteCount ||
-            !record.sha256Hex.equals(hash, ignoreCase = true) || record.fileKey != null || record.providerIdentity != null
-        ) return null
-    }
-    return entries - selected
+    return StorageReceipts.select(Query.PUBLISHED, entries, id, storageType, digest = digest)?.retained
 }
 
 /** The durable save completion hook runs after catalog registration and the full output recheck. */
@@ -370,52 +236,43 @@ private fun readPublishedSaveCompletionProof(
     expected: StableOutputFingerprint,
     documentSuppression: Set<String>?,
 ): PublishedSaveCompletionProof? {
-    if (documentSuppression != null &&
-        publishedProviderSaveSuppressionEntries(documentSuppression, target.storageType, target.id, expected.digest) == null
-    ) return null
-
-    val current = readStableOutputFingerprint(context, target.storageType, target.id, expected.providerIdentity,
-        expectedByteCount = expected.digest.byteCount, allowNativeRevisionDrift = true)
-    if (current == null || !verifiedSaveOutputFingerprintMatches(target.storageType, expected, current)) return null
-    val upgradingMediaStore = target.storageType == RecordingStorageType.MEDIASTORE &&
-        !providerRecordingIdentityMatches(expected.providerIdentity.orEmpty(), current.providerIdentity.orEmpty())
-    if (upgradingMediaStore || !documentSuppression.isNullOrEmpty()) {
-        val uri = target.uri ?: return null
-        if (target.staging || uri.toString() != target.id) return null
-        if (upgradingMediaStore) {
-            if (!providerRecordingIdentityMatches(target.publishedIdentity, expected.providerIdentity.orEmpty())) return null
-        } else if (!documentRecordingBelongsToTree(target.id, target.directoryId)) return null
-        val identity = current.providerIdentity ?: return null
-        val metadata = resolveProviderCatalogObservation(context, target.storageType, uri, identity)
-        if (metadata == null || metadata.displayName != target.displayName ||
-            !providerRecordingIdentityMatches(identity, metadata.identity)
-        ) return null
+    var current: StableOutputFingerprint? = null
+    val accepted = StorageReceipts.effects(StorageReceipts.COMPLETION,
+        target.storageType == RecordingStorageType.MEDIASTORE, documentSuppression != null,
+        !documentSuppression.isNullOrEmpty()) { op ->
+        when (Receipt.entries[op]) {
+            Receipt.ELIGIBLE -> (publishedProviderSaveSuppressionEntries(requireNotNull(documentSuppression),
+                target.storageType, target.id, expected.digest) != null).proof()
+            Receipt.FRESH_PROOF -> {
+                val read = readStableOutputFingerprint(context, target.storageType, target.id, expected.providerIdentity,
+                    expectedByteCount = expected.digest.byteCount, allowNativeRevisionDrift = true) ?: return@effects 0
+                current = read
+                verifiedSaveOutputFingerprintMatches(target.storageType, expected, read).proof()
+            }
+            Receipt.RECEIPT -> providerRecordingIdentityMatches(expected.providerIdentity.orEmpty(),
+                current?.providerIdentity.orEmpty()).proof()
+            Receipt.AVAILABLE -> (!target.staging && target.uri?.toString() == target.id).proof()
+            Receipt.SAME_TARGET -> providerRecordingIdentityMatches(target.publishedIdentity, expected.providerIdentity.orEmpty()).proof()
+            Receipt.SAME_TREE -> documentRecordingBelongsToTree(target.id, target.directoryId).proof()
+            Receipt.CATALOG -> {
+                val identity = current?.providerIdentity ?: return@effects 0
+                val metadata = resolveProviderCatalogObservation(context, target.storageType, requireNotNull(target.uri), identity)
+                    ?: return@effects 0
+                (metadata.displayName == target.displayName && providerRecordingIdentityMatches(identity, metadata.identity)).proof()
+            }
+            else -> error("Unexpected publication proof")
+        }
     }
-    return PublishedSaveCompletionProof(current, documentSuppression)
+    return if (accepted == 1) PublishedSaveCompletionProof(requireNotNull(current), documentSuppression) else null
 }
 
 private fun stagingDigestMatches(record: VerifiedExportStagingRecord, fingerprint: StableOutputFingerprint): Boolean =
     record.byteCount == fingerprint.digest.byteCount &&
         record.sha256Hex.equals(fingerprint.digest.sha256.toHexString(), ignoreCase = true)
 
-internal fun verifiedExportStagingRecordMatches(
-    record: VerifiedExportStagingRecord,
-    fingerprint: StableOutputFingerprint,
-): Boolean {
-    if (!stagingDigestMatches(record, fingerprint)) return false
-    return when (record.storageType) {
-        RecordingStorageType.FILE -> {
-            val expected = record.fileKey ?: return false
-            fingerprint.fileKey?.let { fileIdentityMatches(expected, it) } == true
-        }
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> {
-            val expected = record.providerIdentity ?: return false
-            fingerprint.providerIdentity?.let { providerRecordingIdentityMatches(expected, it) } == true
-        }
-    }
-}
+internal fun verifiedExportStagingRecordMatches(record: VerifiedExportStagingRecord, fingerprint: StableOutputFingerprint) =
+    StorageReceipts.matchProof(record.storageType.storageCode.toInt(), stagingDigestMatches(record, fingerprint), false,
+        record.fileKey, record.providerIdentity, fingerprint.fileKey, fingerprint.providerIdentity) == 0
 
 internal fun verifiedProviderPublicationMatches(
     expected: StableOutputFingerprint,
@@ -424,63 +281,28 @@ internal fun verifiedProviderPublicationMatches(
     sameProviderObjectAcrossMutation(expected.providerIdentity, published.providerIdentity)
 
 internal fun outputCleanupFingerprintForTarget(
-    target: RecordingOutputTarget,
-    verifiedFingerprint: StableOutputFingerprint,
+    target: RecordingOutputTarget, verifiedFingerprint: StableOutputFingerprint,
 ): StableOutputFingerprint {
-    val publishedIdentity = target.publishedIdentity.takeIf { it.isNotBlank() }
-        ?: return verifiedFingerprint
-    return when (target.storageType) {
-        RecordingStorageType.FILE -> verifiedFingerprint.copy(
-            fileKey = publishedIdentity,
-            providerIdentity = null,
-        )
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> verifiedFingerprint.copy(
-            fileKey = null,
-            providerIdentity = publishedIdentity,
-        )
-    }
+    val identity = target.publishedIdentity.takeIf { it.isNotBlank() } ?: return verifiedFingerprint
+    return if (target.storageType == RecordingStorageType.FILE) StableOutputFingerprint(verifiedFingerprint.digest, identity, null)
+    else StableOutputFingerprint(verifiedFingerprint.digest, null, identity)
 }
+
+private fun outputMatches(type: RecordingStorageType, expected: StableOutputFingerprint,
+    actual: StableOutputFingerprint, publication: Boolean) =
+    StorageReceipts.matchProof(type.storageCode.toInt(), copyDigestMatches(expected.digest, actual.digest), publication,
+        expected.fileKey, expected.providerIdentity, actual.fileKey, actual.providerIdentity) == 0
 
 internal fun stableOutputFingerprintMatches(
-    storageType: RecordingStorageType,
-    expected: StableOutputFingerprint,
-    actual: StableOutputFingerprint,
-): Boolean {
-    if (!copyDigestMatches(expected.digest, actual.digest)) return false
-    return when (storageType) {
-        RecordingStorageType.FILE -> {
-            val expectedIdentity = expected.fileKey ?: return false
-            actual.fileKey?.let { fileIdentityMatches(expectedIdentity, it) } == true
-        }
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> {
-            val expectedIdentity = expected.providerIdentity ?: return false
-            actual.providerIdentity?.let { providerRecordingIdentityMatches(expectedIdentity, it) } == true
-        }
-    }
-}
+    storageType: RecordingStorageType, expected: StableOutputFingerprint, actual: StableOutputFingerprint,
+) = outputMatches(storageType, expected, actual, false)
 
-/** Legacy MediaStore rebinding is available only to callers supplying a fresh complete payload read. */
+/** Revision upgrades require an independently verified full read. */
 internal fun verifiedSaveOutputFingerprintMatches(
-    storageType: RecordingStorageType,
-    expected: StableOutputFingerprint,
-    actual: StableOutputFingerprint,
-): Boolean {
-    if (stableOutputFingerprintMatches(storageType, expected, actual)) return true
-    if (!copyDigestMatches(expected.digest, actual.digest)) return false
-    return when (storageType) {
-        RecordingStorageType.FILE -> false
-        RecordingStorageType.DOCUMENT -> sameDocumentOutputObjectAndSize(expected.providerIdentity, actual.providerIdentity)
-        RecordingStorageType.MEDIASTORE -> isLegacyMediaStoreRevisionUpgrade(
-            expected.providerIdentity.orEmpty(), actual.providerIdentity.orEmpty(),
-        )
-    }
-}
+    storageType: RecordingStorageType, expected: StableOutputFingerprint, actual: StableOutputFingerprint,
+) = outputMatches(storageType, expected, actual, true)
 
-private fun sameDocumentOutputObjectAndSize(before: String?, after: String?): Boolean {
+internal fun sameDocumentOutputObjectAndSize(before: String?, after: String?): Boolean {
     val first = before?.let(::parseDocumentNativeIdentity) ?: return false
     val second = after?.let(::parseDocumentNativeIdentity) ?: return false
     return first.id == second.id && first.device == second.device && first.inode == second.inode &&
@@ -502,23 +324,11 @@ internal fun putVerifiedExportStaging(
     fingerprint: StableOutputFingerprint,
     jobId: String? = null,
 ): Boolean {
-    if (!target.staging || fingerprint.digest.byteCount <= 0L || !isDirectChildRecordingName(target.displayName)) return false
-    when (target.storageType) {
-        RecordingStorageType.FILE -> if (fingerprint.fileKey.isNullOrBlank()) return false
-        RecordingStorageType.DOCUMENT,
-        RecordingStorageType.MEDIASTORE,
-        -> if (fingerprint.providerIdentity.isNullOrBlank()) return false
-    }
-    val record = VerifiedExportStagingRecord(
-        storageType = target.storageType,
-        id = target.id,
-        byteCount = fingerprint.digest.byteCount,
-        sha256Hex = fingerprint.digest.sha256.toHexString(),
-        fileKey = fingerprint.fileKey,
-        providerIdentity = fingerprint.providerIdentity,
-        finalDisplayName = target.displayName,
-        jobId = jobId,
-    )
+    if (!StorageReceipts.admit(3, target.storageType.storageCode.toInt(), fingerprint.digest.byteCount,
+            target.staging && isDirectChildRecordingName(target.displayName),
+            !fingerprint.fileKey.isNullOrBlank(), !fingerprint.providerIdentity.isNullOrBlank())) return false
+    val record = VerifiedExportStagingRecord(target.storageType, target.id, fingerprint.digest.byteCount,
+        fingerprint.digest.sha256.toHexString(), fingerprint.fileKey, fingerprint.providerIdentity, target.displayName, jobId)
     return synchronized(verifiedExportStagingLock) {
         val current = verifiedExportStagingEntriesLocked(context)
         writeVerifiedExportStagingEntriesLocked(
@@ -538,13 +348,7 @@ internal fun verifiedExportStagingEntriesAfterFingerprintRemoval(
     storageType: RecordingStorageType,
     id: String,
     expectedFingerprint: StableOutputFingerprint,
-): Set<String> = entries.filterNotTo(mutableSetOf()) { raw ->
-    decodeVerifiedExportStagingRecord(raw)?.let { record ->
-        record.storageType == storageType &&
-            record.id == id &&
-            verifiedExportStagingRecordMatches(record, expectedFingerprint)
-    } == true
-}
+): Set<String> = checkNotNull(StorageReceipts.select(Query.REMOVE, entries, id, storageType, expectedFingerprint)).retained
 
 internal fun removeVerifiedExportStaging(
     context: Context,
@@ -569,27 +373,7 @@ internal fun verifiedExportStagingEntriesAfterJobCompletion(
     storageType: RecordingStorageType,
     completedDigest: CopyDigest,
 ): Set<String>? {
-    if (runCatching { java.util.UUID.fromString(jobId).toString() }.getOrNull() != jobId ||
-        completedDigest.byteCount <= 0L || completedDigest.sha256.size != 32) return null
-    val expectedHash = completedDigest.sha256.toHexString()
-    val remaining = LinkedHashSet<String>()
-    for (raw in entries) {
-        val record = decodeVerifiedExportStagingRecord(raw)
-        if (record == null) {
-            val hint = OutputCleanupReplay.scan(raw, staging = true, hint = true)
-            val recoveredJob = hint?.field(raw, 8)?.let(::decodeCleanupField)?.let { candidate ->
-                runCatching { java.util.UUID.fromString(candidate).toString() }.getOrNull()
-            }
-            if (recoveredJob == jobId) return null
-            remaining += raw
-        } else if (record.jobId != jobId) {
-            remaining += raw
-        } else if (record.storageType != storageType || record.byteCount != completedDigest.byteCount ||
-            record.sha256Hex != expectedHash) {
-            return null
-        }
-    }
-    return remaining
+    return StorageReceipts.select(Query.JOB, entries, jobId, storageType, digest = completedDigest)?.retained
 }
 
 /** The caller has just revalidated the exact durable published output. No source is deleted here. */
@@ -633,53 +417,14 @@ internal fun verifiedExportStagingRecovery(
     return null
 }
 
-// Only accept marker bytes that a supported writer could have produced. In particular,
-// a malformed optional field must not gain authority by decoding to an absent field.
-private fun canonicalLegacyStagingMarker(raw: String, record: VerifiedExportStagingRecord, currentIdentity: String): Boolean {
-    val numericIdentity = currentIdentity.substringBeforeLast(':')
-    val legacyNameIdentity = "provider:MEDIASTORE:" + numericIdentity.substringAfter(':').substringAfter(':')
-    if (record.providerIdentity != numericIdentity && record.providerIdentity != legacyNameIdentity) return false
-    val encoded = encodeVerifiedExportStagingRecord(record)
-    if (raw == encoded) return true
-    if (record.finalDisplayName != null || record.jobId != null) return false
-    val oldPrefix = "$VERIFIED_EXPORT_STAGING_VERSION_V1|${record.storageType.name}|"
-    return raw == oldPrefix + encoded.substringAfter('|').substringAfter('|')
-}
-
 internal fun verifiedExportStagingRecoveryForFingerprint(
     entries: Set<String>,
     storageType: RecordingStorageType,
     id: String,
     fingerprint: StableOutputFingerprint,
 ): VerifiedExportStagingRecovery? {
-    var legacyMarkers: MutableSet<String>? = null
-    var found = false
-    var finalName: String? = null
-    var conflictingNames = false
-    for (raw in entries) {
-        val record = decodeVerifiedExportStagingRecord(raw) ?: continue
-        if (record.storageType != storageType || record.id != id) continue
-        if (!verifiedExportStagingRecordMatches(record, fingerprint)) {
-            val stored = record.providerIdentity ?: continue
-            val current = fingerprint.providerIdentity ?: continue
-            if (storageType != RecordingStorageType.MEDIASTORE ||
-                !isLegacyMediaStoreRevisionUpgrade(stored, current) ||
-                !stagingDigestMatches(record, fingerprint) || !canonicalLegacyStagingMarker(raw, record, current)
-            ) continue
-            if (legacyMarkers == null) legacyMarkers = mutableSetOf()
-            legacyMarkers.add(raw)
-        }
-        // Durable jobs own their rename/recovery transaction, including its publication receipt.
-        if (record.jobId != null) return null
-        found = true
-        val name = record.finalDisplayName ?: continue
-        if (finalName == null) finalName = name
-        else if (finalName != name) conflictingNames = true
-    }
-    if (!found || (legacyMarkers != null && conflictingNames)) return null
-    // Conflicting names cannot grant naming authority. Legacy records still prove their
-    // fingerprint, but only an unambiguous new record can resolve a compact staging name.
-    return VerifiedExportStagingRecovery(fingerprint, if (conflictingNames) null else finalName, legacyMarkers.orEmpty())
+    val proof = StorageReceipts.select(Query.RECOVER, entries, id, storageType, fingerprint) ?: return null
+    return VerifiedExportStagingRecovery(fingerprint, proof.name, proof.retained)
 }
 
 /** Called only after listing has published a verified nonjob staging row. */
@@ -690,12 +435,8 @@ internal fun retireListedStagingMarkers(
     legacyMarkers: Set<String>,
 ): Boolean = synchronized(verifiedExportStagingLock) {
     val current = verifiedExportStagingEntriesLocked(context)
-    val remaining = current.filterNotTo(mutableSetOf()) { raw ->
-        val record = decodeVerifiedExportStagingRecord(raw)
-        record != null && record.jobId == null && record.id == id &&
-            record.storageType == RecordingStorageType.MEDIASTORE &&
-            (raw in legacyMarkers || verifiedExportStagingRecordMatches(record, fingerprint))
-    }
+    val remaining = StorageReceipts.select(Query.RETIRE, current, id, RecordingStorageType.MEDIASTORE,
+        fingerprint, legacy = legacyMarkers)?.retained ?: return@synchronized false
     writeVerifiedExportStagingEntriesLocked(context, remaining)
 }
 
@@ -848,9 +589,7 @@ private fun pendingOutputCleanupEntriesLocked(context: Context): Set<String> =
 internal fun pendingOutputCleanupRawEntriesForId(
     entries: Set<String>,
     id: String,
-): Set<String> = entries.filterTo(mutableSetOf()) { raw ->
-    pendingOutputCleanupSuppressedId(raw) == id
-}
+): Set<String> = checkNotNull(StorageReceipts.select(Query.ID, entries, id)).retained
 
 private fun pendingOutputCleanupRawEntries(context: Context, id: String): Set<String> =
     synchronized(outputCleanupJournalLock) {
@@ -862,13 +601,7 @@ internal fun pendingOutputCleanupRawMatchingFingerprint(
     id: String,
     storageType: RecordingStorageType,
     expectedFingerprint: StableOutputFingerprint,
-): String? = entries.firstOrNull { raw ->
-    decodePendingOutputCleanupRecord(raw)?.let { record ->
-        record.id == id && pendingOutputCleanupRecordMatchesFingerprint(
-            record, storageType, expectedFingerprint,
-        )
-    } == true
-}
+): String? = StorageReceipts.select(Query.FIRST, entries, id, storageType, expectedFingerprint)?.retained?.firstOrNull()
 
 internal fun pendingOutputCleanupEntriesAfterAppend(
     entries: Set<String>,
@@ -1287,10 +1020,3 @@ private fun outputCleanupClaimToken(record: PendingOutputCleanupRecord, storageI
     }.toByteArray(StandardCharsets.UTF_8)
     return UUID.nameUUIDFromBytes(seed).toString()
 }
-
-private fun encodeCleanupField(value: String): String = Base64.getUrlEncoder().withoutPadding()
-    .encodeToString(value.toByteArray(StandardCharsets.UTF_8))
-
-private fun decodeCleanupField(value: String): String? = runCatching {
-    String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8)
-}.getOrNull()

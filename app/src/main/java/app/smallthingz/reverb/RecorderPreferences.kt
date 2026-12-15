@@ -403,6 +403,15 @@ internal fun onboardingPreferenceRollbackSnapshot(
         durablePreferenceValueSnapshot(rawPreferences, key)
     }
 
+/** Both transactions write the same retention fields on their original editor. */
+internal fun SharedPreferences.Editor.putRetention(value: RetentionConfiguration): SharedPreferences.Editor =
+    putInt(PrefKey.RETENTION_MODE, value.mode.storageCode.toInt())
+        .putLong(PrefKey.ONE_SHOT_RETENTION_SECONDS, value.oneShotSeconds)
+        .putLong(PrefKey.ONE_SHOT_AUDIO_MEMORY_SIZE, value.oneShotSizeBytes)
+        .putLong(PrefKey.RETENTION_SECONDS, value.loopingSeconds)
+        .putLong(PrefKey.AUDIO_MEMORY_SIZE, value.loopingSizeBytes)
+        .putString(PrefKey.RETENTION_CONFIG_DIGEST, retentionConfigurationDigest(value))
+
 @SuppressLint("UseKtx") // commit() Boolean is required by the retention transaction.
 internal fun finishOnboarding(
     context: Context,
@@ -454,12 +463,7 @@ internal fun finishOnboarding(
                             if (histogram == null) remove(PrefKey.SILENCE_CALIBRATION_HISTOGRAM)
                             else putString(PrefKey.SILENCE_CALIBRATION_HISTOGRAM, histogram)
                         }
-                        .putInt(PrefKey.RETENTION_MODE, updated.mode.storageCode.toInt())
-                        .putLong(PrefKey.ONE_SHOT_RETENTION_SECONDS, updated.oneShotSeconds)
-                        .putLong(PrefKey.ONE_SHOT_AUDIO_MEMORY_SIZE, updated.oneShotSizeBytes)
-                        .putLong(PrefKey.RETENTION_SECONDS, updated.loopingSeconds)
-                        .putLong(PrefKey.AUDIO_MEMORY_SIZE, updated.loopingSizeBytes)
-                        .putString(PrefKey.RETENTION_CONFIG_DIGEST, retentionConfigurationDigest(updated))
+                        .putRetention(updated)
                         .commit()
                 },
                 restoreRecovery = { writeRetentionRecoveryConfiguration(context, current) },

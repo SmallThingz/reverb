@@ -1,5 +1,6 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.StorageReceipts.Effect as Receipt
 import android.content.Context
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.net.Uri
@@ -7,11 +8,9 @@ import android.util.Log
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
-import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
-import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -630,86 +629,27 @@ object RecordingRepository {
                 writePendingDeletionEntries(context, pendingDeletionEntries(context) - raw)
                 continue
             }
-            if (!pendingDeletionTargetsHaveManagedFileAuthority(
-                    intent,
-                    managedRecordingFileDirectoryIds(context),
-                )
-            ) {
-                // Keep the raw intent as suppression evidence, but never claim/read/delete an
-                // arbitrary absolute path recovered from corrupt or legacy durable metadata.
-                continue
-            }
+            if (!pendingDeletionTargetsHaveManagedFileAuthority(intent, managedRecordingFileDirectoryIds(context))) continue
             val recording = byId[intent.id]
             val claim = deletionClaimFile(intent)
-            if (claim != null) {
-                val claimObservation = observeStoragePath(claim)
-                when (claimedFileReplayAction(claimObservation)) {
-                    ClaimedFileReplayAction.WAIT -> continue
-                    ClaimedFileReplayAction.NO_CLAIM -> Unit
-                    ClaimedFileReplayAction.REPLAY -> when (
-                        val replayResult = replayClaimedFileDeletion(intent, claim,
-                            restoreMove = { source, target -> moveClaimForRecovery(context, source, target) }) {
+            val pinnedFile = intent.storageType == RecordingStorageType.FILE && intent.fileIdentity != null
+            val decision = StorageReceipts.effects(StorageReceipts.REPLAY, claim != null, pinnedFile, recording != null) { op ->
+                when (Receipt.entries[op]) {
+                    Receipt.CLAIM_STATE -> claimedFileReplayAction(observeStoragePath(requireNotNull(claim))).ordinal
+                    Receipt.REPLAY -> replayClaimedFileDeletion(intent, requireNotNull(claim),
+                        restoreMove = { source, target -> moveClaimForRecovery(context, source, target) }) {
                             pendingDeletionMoveTargetMatchesCurrentAsset(context, intent)
-                        }
-                    ) {
-                        FileDeletionClaimResult.RETRY -> continue
-                        FileDeletionClaimResult.MISMATCH_PRESERVED -> {
-                            // The claim was restored/preserved rather than physically deleted.
-                            // Retire only the intent; keep catalog metadata until authoritative
-                            // reconciliation observes the restored/replacement bytes.
-                            if (!confirmFileDirectoryStateDurable(File(intent.id))) continue
-                            removePendingDeletionLocked(context, intent.id)
-                            continue
-                        }
-                        FileDeletionClaimResult.DELETED -> {
-                            if (!claimedFileReplayRetiresCatalog(replayResult) ||
-                                !confirmFileDirectoryStateDurable(File(intent.id))
-                            ) {
-                                continue
-                            }
-                            if (recording != null) dao.deleteById(intent.id)
-                            removePendingDeletionLocked(context, intent.id)
-                            continue
-                        }
-                    }
+                        }.ordinal
+                    Receipt.PARENT -> confirmFileDirectoryStateDurable(File(intent.id)).proofCode()
+                    Receipt.FILE_STATE -> fileRecordingAssetState(File(intent.id)).ordinal
+                    Receipt.PROVIDER_STATE -> recordingAssetState(context, requireNotNull(recording)).ordinal
+                    Receipt.CONFIRM_MISSING -> confirmMissingFileRecordingDurable(File(intent.id)).proofCode()
+                    else -> error("Unexpected deletion replay effect")
                 }
             }
-            if (intent.storageType == RecordingStorageType.FILE && intent.fileIdentity != null) {
-                val source = File(intent.id)
-                when (pendingDeletionReplayAction(intent, fileRecordingAssetState(source))) {
-                    PendingDeletionReplayAction.WAIT -> continue
-                    PendingDeletionReplayAction.ABANDON_INTENT -> {
-                        // A persisted intent alone never authorizes a second physical delete
-                        // after process loss. Only a claim file created before the crash may
-                        // finish deletion above. A still-present source is preserved.
-                        removePendingDeletionLocked(context, intent.id)
-                        continue
-                    }
-                    PendingDeletionReplayAction.CLEAN_CATALOG -> {
-                        if (!confirmMissingFileRecordingDurable(source)) continue
-                        if (recording != null) dao.deleteById(intent.id)
-                        removePendingDeletionLocked(context, intent.id)
-                        continue
-                    }
-                }
-            }
-            if (recording == null) {
-                removePendingDeletionLocked(context, intent.id)
-                continue
-            }
-            when (pendingDeletionReplayAction(intent, recordingAssetState(context, recording))) {
-                PendingDeletionReplayAction.WAIT -> continue
-                PendingDeletionReplayAction.ABANDON_INTENT -> {
-                    removePendingDeletionLocked(context, intent.id)
-                    continue
-                }
-                PendingDeletionReplayAction.CLEAN_CATALOG -> {
-                    // Physical deletion is never replayed. This only removes metadata after
-                    // confirmed deletion or a positive observation that the asset is absent.
-                    dao.deleteById(intent.id)
-                    removePendingDeletionLocked(context, intent.id)
-                }
-            }
+            // Suspending SQL stays outside JNI, strictly before durable journal retirement.
+            if (decision == 2) dao.deleteById(intent.id)
+            if (decision == 1 || decision == 2) removePendingDeletionLocked(context, intent.id)
         }
     }
 
@@ -1483,10 +1423,6 @@ internal fun moveSourceCleanupAction(
     else -> MoveSourceCleanupAction.KEEP_SOURCE
 }
 
-private const val PENDING_DELETION_V1_PREFIX = "v1|"
-private const val PENDING_DELETION_V2_PREFIX = "v2|"
-private const val PENDING_DELETION_V3_PREFIX = "v3|"
-private const val PENDING_DELETION_V4_PREFIX = "v4|"
 internal const val DELETION_CLAIM_PREFIX = ".reverb-delete-"
 private const val DELETION_CLAIM_SUFFIX = ".pending"
 
@@ -1547,45 +1483,17 @@ internal fun revalidateConsentedDeletionIntent(
 
 private object DeletionWire {
     init { System.loadLibrary("reverb_file_move") }
-    val encoder: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
     const val PRESENT = 1
     const val MISSING = 2
     external fun replay(present: Boolean, missing: Boolean, evidence: Boolean): Int
-    external fun version(source: Int, hasClaimFields: Boolean, token: Boolean, identity: Boolean,
-        moving: Boolean, completeTarget: Boolean): Int
-    external fun scan(raw: String, torn: Boolean): IntArray?
 }
 
 internal fun encodePendingDeletionIntent(intent: PendingDeletionIntent): String = with(intent) {
-    val source = storageType?.storageCode?.toInt() ?: 0
-    val version = DeletionWire.version(source, claimToken != null || fileIdentity != null,
-        !claimToken.isNullOrBlank(), !fileIdentity.isNullOrBlank(), pendingDeletionHasAnyMoveTargetField(this),
-        moveTargetStorageType != null && !moveTargetId.isNullOrBlank() && !moveTargetIdentity.isNullOrBlank())
-    if (version == 0) return ""
-    val encoded = encodePendingDeletionField(id)
-    val identity = fileIdentity?.let(::encodePendingDeletionField).orEmpty()
-    val target = moveTargetId?.let(::encodePendingDeletionField).orEmpty()
-    val proof = moveTargetIdentity?.let(::encodePendingDeletionField).orEmpty()
-    // V4 has 10 separators, version, 20 count digits, deletion and two storage codes.
-    val capacity = 35L + encoded.length + sha256Hex.length + claimToken.orEmpty().length +
-        identity.length + target.length + proof.length
-    buildString(capacity.coerceAtMost(8192L).toInt()) {
-        append('v').append(version).append('|').append(encoded).append('|')
-        append(byteCount).append('|').append(sha256Hex.lowercase()).append('|').append(if (assetDeleted) '1' else '0')
-        if (version >= 3) append('|').append(source).append('|').append(claimToken.orEmpty()).append('|').append(identity)
-        if (version == 4) {
-            append('|').append(checkNotNull(moveTargetStorageType).storageCode.toInt()).append('|')
-            append(target).append('|').append(proof)
-        }
-    }
+    val code = storageType?.storageCode?.toInt()
+    StorageReceipts.write(StorageReceipts.DELETION, code ?: 0, id, byteCount.toString(), sha256Hex.lowercase(),
+        if (assetDeleted) "1" else "0", code?.toString(), claimToken, fileIdentity,
+        moveTargetStorageType?.storageCode?.toString(), moveTargetId, moveTargetIdentity)
 }
-
-private fun encodePendingDeletionField(value: String): String =
-    DeletionWire.encoder.encodeToString(value.toByteArray(StandardCharsets.UTF_8))
-
-private fun decodePendingDeletionField(value: String): String? =
-    runCatching { String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8) }
-        .getOrNull()?.takeIf { it.isNotBlank() }
 
 internal fun pendingDeletionTargetsHaveManagedFileAuthority(
     intent: PendingDeletionIntent,
@@ -1607,76 +1515,14 @@ internal fun pendingDeletionHasAnyMoveTargetField(intent: PendingDeletionIntent)
     intent.moveTargetStorageType != null || intent.moveTargetId != null || intent.moveTargetIdentity != null
 
 
-// The native scan returns field ends, storage codes and a positive byte count.
-// Non-ASCII decimals defer to the runtime's Character.digit implementation.
-private fun IntArray.field(raw: String, index: Int): String = raw.substring(this[index - 1] + 1, this[index])
-private fun IntArray.storage(raw: String, index: Int): RecordingStorageType? {
-    val code = this[if (index == 5) 11 else 12]
-    return RecordingStorageType.fromStorageCode(if (code == -1) field(raw, index).toIntOrNull() ?: return null else code)
-}
+internal fun decodePendingDeletionIntent(raw: String) =
+    StorageReceipts.read(StorageReceipts.DELETION, raw) as PendingDeletionIntent?
 
-internal fun decodePendingDeletionIntent(raw: String): PendingDeletionIntent? {
-    val fields = DeletionWire.scan(raw, torn = false) ?: return null
-    val id = decodePendingDeletionField(fields.field(raw, 1)) ?: return null
-    val size = (fields[13].toLong() shl 32) or (fields[14].toLong() and 0xffffffffL)
-    val bytes = if (size > 0L) size else fields.field(raw, 2).toLongOrNull()?.takeIf { it > 0L } ?: return null
-    val hash = fields.field(raw, 3).lowercase()
-    val deleted = raw[fields[3] + 1] == '1'
-    if (raw[1] == '1') return PendingDeletionIntent(id, bytes, hash, deleted)
+internal fun pendingDeletionSuppressedId(raw: String) =
+    StorageReceipts.read(StorageReceipts.DELETION_HINT, raw) as String?
 
-    val source = fields.storage(raw, 5) ?: return null
-    if (!recordingStorageIdIsValid(source, id)) return null
-    val token: String?
-    val identity: String?
-    if (source == RecordingStorageType.FILE) {
-        token = runCatching { UUID.fromString(fields.field(raw, 6)).toString() }.getOrNull() ?: return null
-        identity = decodePendingDeletionField(fields.field(raw, 7)) ?: return null
-    } else {
-        if (raw[1] != '4' || fields.field(raw, 6).isNotBlank() || fields.field(raw, 7).isNotBlank()) return null
-        token = null
-        identity = null
-    }
-    if (raw[1] != '4') return PendingDeletionIntent(id, bytes, hash, deleted, source, token, identity)
-
-    val target = fields.storage(raw, 8) ?: return null
-    val targetId = decodePendingDeletionField(fields.field(raw, 9)) ?: return null
-    if (!recordingStorageIdIsValid(target, targetId)) return null
-    val targetIdentity = decodePendingDeletionField(fields.field(raw, 10)) ?: return null
-    return PendingDeletionIntent(id, bytes, hash, deleted, source, token, identity, target, targetId, targetIdentity)
-}
-
-private fun isEncodedPendingDeletionEntry(raw: String): Boolean =
-    raw.startsWith(PENDING_DELETION_V1_PREFIX) ||
-    raw.startsWith(PENDING_DELETION_V2_PREFIX) ||
-    raw.startsWith(PENDING_DELETION_V3_PREFIX) ||
-    raw.startsWith(PENDING_DELETION_V4_PREFIX)
-
-private fun looksLikeVersionedPendingDeletionEntry(raw: String): Boolean {
-    if (!raw.startsWith('v')) return false
-    val separator = raw.indexOf('|')
-    if (separator <= 1) return false
-    return raw.substring(1, separator).all(Char::isDigit)
-}
-
-internal fun pendingDeletionSuppressedId(raw: String): String? {
-    if (!isEncodedPendingDeletionEntry(raw)) {
-        return raw.takeIf { it.isNotBlank() && !looksLikeVersionedPendingDeletionEntry(it) }
-    }
-    // All recognized versions start with a three-character prefix and the encoded ID.
-    // Suppression needs no digest/identity/token authority, including for torn records.
-    val end = raw.indexOf('|', startIndex = PENDING_DELETION_V1_PREFIX.length)
-        .let { if (it < 0) raw.length else it }
-    return decodePendingDeletionField(raw.substring(PENDING_DELETION_V1_PREFIX.length, end))
-}
-
-internal fun tornPendingDeletionFileSourceId(raw: String): String? {
-    if (decodePendingDeletionIntent(raw) != null) return null
-    val fields = DeletionWire.scan(raw, torn = true) ?: return null
-    if (fields.storage(raw, 5) != RecordingStorageType.FILE) return null
-    val sourceId = decodePendingDeletionField(fields.field(raw, 1)) ?: return null
-    val source = File(sourceId)
-    return sourceId.takeIf { source.isAbsolute && source.parentFile != null }
-}
+internal fun tornPendingDeletionFileSourceId(raw: String): String? =
+    if (decodePendingDeletionIntent(raw) != null) null else StorageReceipts.read(StorageReceipts.TORN_FILE, raw) as String?
 
 private fun pendingDeletionOwnsClaimPath(rawEntries: Set<String>, claimPath: String): Boolean =
     rawEntries.any { raw ->
@@ -1738,40 +1584,39 @@ internal fun preserveOrphanedDeletionClaims(
     return confirmFileDirectoryStateDurable(source)
 }
 
-internal fun deletionClaimTokenFromFileName(name: String): String? {
-    if (!name.startsWith(DELETION_CLAIM_PREFIX) || !name.endsWith(DELETION_CLAIM_SUFFIX)) return null
-    val token = name.removePrefix(DELETION_CLAIM_PREFIX).removeSuffix(DELETION_CLAIM_SUFFIX)
-    if (token.length != 36) return null
-    val parsed = runCatching { UUID.fromString(token) }.getOrNull() ?: return null
-    return token.takeIf { parsed.toString().equals(token, ignoreCase = true) }
-}
+internal fun deletionClaimTokenFromFileName(name: String) =
+    StorageReceipts.read(StorageReceipts.CLAIM_TOKEN, name) as String?
 
-internal fun isDeletionClaimFileName(name: String): Boolean =
-    deletionClaimTokenFromFileName(name) != null
+internal fun isDeletionClaimFileName(name: String): Boolean = deletionClaimTokenFromFileName(name) != null
 
 private fun publishOrphanedDeletionClaim(source: File, claim: File, restoreMove: (File, File) -> Unit): Boolean {
-    val parent = source.parentFile ?: claim.parentFile ?: return false
-    val extension = source.name.substringAfterLast('.', "").takeIf { it.isNotBlank() }
-    val suffix = extension?.let { ".$it" }.orEmpty()
-    val tokenLabel = deletionClaimTokenFromFileName(claim.name)?.take(8) ?: return false
-    val base = "recovered-delete-journal-${System.currentTimeMillis()}-$tokenLabel"
-    for (index in 0 until 10_000) {
-        val candidateName = if (index == 0) "$base$suffix" else "$base-$index$suffix"
-        val candidate = File(parent, candidateName)
-        try {
-            restoreMove(claim, candidate)
-            return confirmFileDirectoryStateDurable(candidate)
-        } catch (_: FileAlreadyExistsException) {
-            continue
-        } catch (error: IOException) {
-            Log.w("RecordingRepository", "Unable to publish orphaned deletion claim: ${claim.absolutePath}", error)
-            return false
-        } catch (error: SecurityException) {
-            Log.w("RecordingRepository", "Unable to publish orphaned deletion claim: ${claim.absolutePath}", error)
-            return false
+    val token = deletionClaimTokenFromFileName(claim.name) ?: return false
+    return publishRecoveredClaim(source, claim, restoreMove, "journal", token)
+}
+
+private fun publishRecoveredClaim(source: File, claim: File, move: (File, File) -> Unit, reason: String, token: String): Boolean {
+    var base: String? = null
+    val parent = source.parentFile ?: claim.parentFile
+    val suffix = source.name.substringAfterLast('.', "").takeIf { it.isNotBlank() }?.let { ".$it" }.orEmpty()
+    return StorageReceipts.effects(StorageReceipts.RECOVER_NAME, reason == "race", false, false) { index ->
+        val target = if (index < 0) source else {
+            if (parent == null) return@effects 0
+            if (base == null) base = "recovered-delete-$reason-${System.currentTimeMillis()}-${token.take(8)}"
+            File(parent, if (index == 0) "$base$suffix" else "$base-$index$suffix")
         }
-    }
-    return false
+        try {
+            move(claim, target)
+            confirmFileDirectoryStateDurable(target).proofCode()
+        } catch (_: FileAlreadyExistsException) {
+            2
+        } catch (error: Exception) {
+            if (error !is IOException && error !is SecurityException) throw error
+            if (index < 0) 2 else {
+                Log.w("RecordingRepository", "Unable to recover deletion claim: ${claim.absolutePath}", error)
+                0
+            }
+        }
+    } == 1
 }
 
 internal fun pendingDeletionMatchesDigest(intent: PendingDeletionIntent, digest: CopyDigest): Boolean {
@@ -1834,42 +1679,31 @@ internal fun deleteClaimedFile(
 ): FileDeletionClaimResult {
     val source = File(intent.id)
     val claim = deletionClaimFile(intent) ?: return FileDeletionClaimResult.RETRY
-    fun replayExistingClaim() = when (claimedFileReplayAction(observeStoragePath(claim))) {
-        ClaimedFileReplayAction.REPLAY -> replayClaimedFileDeletion(
-            intent = intent,
-            claim = claim,
-            restoreMove = restoreMove,
-            failureObserved = failureObserved,
-            moveTargetStillCurrent = moveTargetStillCurrent,
-        )
-        ClaimedFileReplayAction.NO_CLAIM,
-        ClaimedFileReplayAction.WAIT,
-        -> FileDeletionClaimResult.RETRY
+    val result = StorageReceipts.effects(StorageReceipts.CLAIM, false, false, false) { op ->
+        when (Receipt.entries[op]) {
+            Receipt.CLAIM_STATE -> claimedFileReplayAction(observeStoragePath(claim)).ordinal
+            Receipt.TRY_CLAIM -> try {
+                Files.move(source.toPath(), claim.toPath())
+                confirmFileDirectoryStateDurable(source).proofCode()
+            } catch (_: NoSuchFileException) {
+                2
+            } catch (_: FileAlreadyExistsException) {
+                2
+            } catch (error: Exception) {
+                if (error !is IOException && error !is SecurityException) throw error
+                failureObserved?.invoke(error)
+                Log.w("RecordingRepository", "Unable to atomically claim recording for deletion: ${intent.id}", error)
+                0
+            }
+            else -> error("Unexpected claim effect")
+        }
     }
-    try {
-        Files.move(source.toPath(), claim.toPath())
-        if (!confirmFileDirectoryStateDurable(source)) return FileDeletionClaimResult.RETRY
-    } catch (_: NoSuchFileException) {
-        return replayExistingClaim()
-    } catch (_: FileAlreadyExistsException) {
-        return replayExistingClaim()
-    } catch (error: IOException) {
-        failureObserved?.invoke(error)
-        Log.w("RecordingRepository", "Unable to atomically claim recording for deletion: ${intent.id}", error)
-        return FileDeletionClaimResult.RETRY
-    } catch (error: SecurityException) {
-        failureObserved?.invoke(error)
-        Log.w("RecordingRepository", "Unable to atomically claim recording for deletion: ${intent.id}", error)
-        return FileDeletionClaimResult.RETRY
-    }
-    return replayClaimedFileDeletion(
-        intent = intent,
-        claim = claim,
-        restoreMove = restoreMove,
-        failureObserved = failureObserved,
-        moveTargetStillCurrent = moveTargetStillCurrent,
-    )
+    if (result != 1) return FileDeletionClaimResult.RETRY
+    return replayClaimedFileDeletion(intent, claim, restoreMove = restoreMove, failureObserved = failureObserved,
+        moveTargetStillCurrent = moveTargetStillCurrent)
 }
+
+private fun Boolean.proofCode() = if (this) 1 else 0
 
 internal fun deletionClaimIdentityHasPinnedDescriptorAuthority(identity: String): Boolean {
     val proof = CatalogWire.pinned(identity)
@@ -1900,89 +1734,42 @@ internal fun replayClaimedFileDeletion(
 ): FileDeletionClaimResult {
     val resolvedClaim = claim ?: return FileDeletionClaimResult.RETRY
     val expectedIdentity = intent.fileIdentity ?: return FileDeletionClaimResult.RETRY
-    fun preserveMismatch(): FileDeletionClaimResult {
-        // A recovery copy may retire its existing claim, but target loss cannot recursively publish another copy.
-        if (!restoreMismatchedClaim) return FileDeletionClaimResult.RETRY
-        val preserved = restoreOrPublishMismatchedClaim(intent, resolvedClaim, restoreMove)
-        return if (preserved) FileDeletionClaimResult.MISMATCH_PRESERVED else FileDeletionClaimResult.RETRY
-    }
-    if (!deletionClaimIdentityHasPinnedDescriptorAuthority(expectedIdentity)) {
-        return preserveMismatch()
-    }
-    val verifiedClaim = readClaimFingerprint(resolvedClaim, expectedIdentity)
-        ?: return FileDeletionClaimResult.RETRY
-    val verifiedIdentity = verifiedClaim.fileKey ?: return FileDeletionClaimResult.RETRY
-    if (!sameFileObjectAcrossRename(expectedIdentity, verifiedIdentity) ||
-        !pendingDeletionMatchesDigest(intent, verifiedClaim.digest)
-    ) {
-        return preserveMismatch()
-    }
-    if (pendingDeletionHasAnyMoveTargetField(intent)) {
-        val targetStillCurrent = runCatching { moveTargetStillCurrent?.invoke() == true }.getOrDefault(false)
-        if (!targetStillCurrent) {
-            return preserveMismatch()
+    var proof: StableOutputFingerprint? = null
+    val result = StorageReceipts.effects(StorageReceipts.VERIFY_CLAIM, restoreMismatchedClaim,
+        pendingDeletionHasAnyMoveTargetField(intent), false) { op ->
+        when (Receipt.entries[op]) {
+            Receipt.PINNED -> deletionClaimIdentityHasPinnedDescriptorAuthority(expectedIdentity).proofCode()
+            Receipt.FINGERPRINT -> {
+                proof = readClaimFingerprint(resolvedClaim, expectedIdentity)
+                (proof?.fileKey != null).proofCode()
+            }
+            Receipt.SAME_OBJECT -> sameFileObjectAcrossRename(expectedIdentity, requireNotNull(proof?.fileKey)).proofCode()
+            Receipt.MATCH_DIGEST -> pendingDeletionMatchesDigest(intent, requireNotNull(proof).digest).proofCode()
+            Receipt.TARGET_CURRENT -> runCatching { moveTargetStillCurrent?.invoke() == true }.getOrDefault(false).proofCode()
+            Receipt.RECHECK -> fileIdentityMatches(requireNotNull(proof?.fileKey),
+                runCatching { identityBeforeDelete(resolvedClaim) }.getOrDefault("")).proofCode()
+            Receipt.RESTORE -> restoreOrPublishMismatchedClaim(intent, resolvedClaim, restoreMove).proofCode()
+            Receipt.DELETE -> try {
+                (Files.deleteIfExists(resolvedClaim.toPath()) && confirmFileDirectoryStateDurable(resolvedClaim)).proofCode()
+            } catch (error: Exception) {
+                if (error !is IOException && error !is SecurityException) throw error
+                failureObserved?.invoke(error)
+                Log.w("RecordingRepository", "Unable to delete claimed recording: ${resolvedClaim.absolutePath}", error)
+                0
+            }
+            else -> error("Unexpected claimed-file effect")
         }
     }
-    val currentIdentity = runCatching { identityBeforeDelete(resolvedClaim) }.getOrDefault("")
-    if (!fileIdentityMatches(verifiedIdentity, currentIdentity)) {
-        return preserveMismatch()
-    }
-    return try {
-        if (!Files.deleteIfExists(resolvedClaim.toPath())) return FileDeletionClaimResult.RETRY
-        if (!confirmFileDirectoryStateDurable(resolvedClaim)) return FileDeletionClaimResult.RETRY
-        FileDeletionClaimResult.DELETED
-    } catch (error: IOException) {
-        failureObserved?.invoke(error)
-        Log.w("RecordingRepository", "Unable to delete claimed recording: ${resolvedClaim.absolutePath}", error)
-        FileDeletionClaimResult.RETRY
-    } catch (error: SecurityException) {
-        failureObserved?.invoke(error)
-        Log.w("RecordingRepository", "Unable to delete claimed recording: ${resolvedClaim.absolutePath}", error)
-        FileDeletionClaimResult.RETRY
+    return when (result) {
+        1 -> FileDeletionClaimResult.DELETED
+        2 -> FileDeletionClaimResult.MISMATCH_PRESERVED
+        else -> FileDeletionClaimResult.RETRY
     }
 }
 
 private fun restoreOrPublishMismatchedClaim(
-    intent: PendingDeletionIntent,
-    claim: File,
-    restoreMove: (File, File) -> Unit,
-): Boolean {
-    val original = File(intent.id)
-    try {
-        restoreMove(claim, original)
-        return confirmFileDirectoryStateDurable(original)
-    } catch (_: FileAlreadyExistsException) {
-        // A new object now owns the original path. Preserve the claimed replacement under
-        // a visible recovery name rather than overwriting either object.
-    } catch (_: IOException) {
-        // Fall through to a separate recovery filename.
-    } catch (_: SecurityException) {
-        // Fall through to a separate recovery filename.
-    }
-
-    val parent = original.parentFile ?: claim.parentFile ?: return false
-    val extension = original.name.substringAfterLast('.', "").takeIf { it.isNotBlank() }
-    val suffix = extension?.let { ".$it" }.orEmpty()
-    val base = "recovered-delete-race-${System.currentTimeMillis()}-${intent.claimToken?.take(8).orEmpty()}"
-    var index = 0
-    while (index < 10_000) {
-        val candidateName = if (index == 0) "$base$suffix" else "$base-$index$suffix"
-        val candidate = File(parent, candidateName)
-        try {
-            restoreMove(claim, candidate)
-            return confirmFileDirectoryStateDurable(candidate)
-        } catch (_: FileAlreadyExistsException) {
-            index++
-        } catch (error: IOException) {
-            Log.w("RecordingRepository", "Unable to publish mismatched deletion claim: ${claim.absolutePath}", error)
-            return false
-        } catch (error: SecurityException) {
-            Log.w("RecordingRepository", "Unable to publish mismatched deletion claim: ${claim.absolutePath}", error)
-            return false
-        }
-    }
-    return false
-}
+    intent: PendingDeletionIntent, claim: File, restoreMove: (File, File) -> Unit,
+) = publishRecoveredClaim(File(intent.id), claim, restoreMove, "race", intent.claimToken.orEmpty())
 
 internal enum class PendingDeletionReplayAction { WAIT, ABANDON_INTENT, CLEAN_CATALOG }
 

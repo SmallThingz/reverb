@@ -1,7 +1,7 @@
-//! Bounded fields for persisted text journals. Only valid records allocate
-//! a JVM offsets array. The original string stays owned by the caller.
+//! Bounded envelopes over the caller-owned original UTF-16 row. Field offsets
+//! are consumed in Rust; no arrays of offsets cross the JNI boundary.
 use crate::jni::{Env, Object};
-use crate::utf16::{equal_ascii, number, utf16};
+use crate::utf16::{equal_ascii, number};
 
 pub(crate) fn envelope<const N: usize>(
     text: &[u16],
@@ -21,27 +21,11 @@ pub(crate) fn envelope<const N: usize>(
     (allow_tail || start == text.len() + 1).then_some(out)
 }
 
-pub(crate) unsafe fn read<const N: usize>(
-    env: Env,
-    raw: Object,
-    scan: impl FnOnce(&[u16]) -> Option<[i32; N]>,
-) -> Object {
-    let Some(fields) = utf16(env, raw, scan).flatten() else {
-        return core::ptr::null_mut();
-    };
-    let j = &**env;
-    let result = (j.new_int_array)(env, N as i32);
-    if !result.is_null() {
-        (j.set_int_region)(env, result, 0, N as i32, fields.as_ptr());
-    }
-    result
-}
-
 fn lower_hex(c: u16) -> bool {
     matches!(c, 48..=57 | 97..=102)
 }
 
-fn uuid(token: &[u16]) -> bool {
+pub(crate) fn uuid(token: &[u16]) -> bool {
     token.len() == 36
         && token.iter().enumerate().all(|(i, &c)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -74,7 +58,7 @@ fn encoded(field: &[u16]) -> bool {
     }
 }
 
-fn publication(text: &[u16]) -> Option<[i32; 14]> {
+pub(crate) fn publication(text: &[u16]) -> Option<[i32; 14]> {
     let mut claim_restore = false;
     let mut phase = 0;
     envelope(text, 12, false, |i, field, out| {
@@ -116,11 +100,6 @@ fn publication(text: &[u16]) -> Option<[i32; 14]> {
     })
 }
 
-#[export_name = "Java_app_smallthingz_reverb_FileCopyWire_scan"]
-unsafe extern "system" fn inspect(env: Env, _: Object, raw: Object) -> Object {
-    read(env, raw, publication)
-}
-
 // Immutable plan per receipt. These bits restrict presentation and replay;
 // none grant authority to mutate the filesystem without the pinned proof.
 #[export_name = "Java_app_smallthingz_reverb_FileCopyWire_plan"]
@@ -155,16 +134,20 @@ extern "system" fn recovery(
     matches: u8,
     complete: u8,
 ) -> i32 {
-    match (phase, observed != 0) {
+    copy_recovery(phase,observed!=0,matches!=0,complete!=0)
+}
+
+pub(crate) fn copy_recovery(phase: i32, observed: bool, matches: bool, complete: bool) -> i32 {
+    match (phase, observed) {
         (1, false) => 1,                    // inspect unverified reservation
-        (_, false) if matches == 0 => 0,    // different requested name
+        (_, false) if !matches => 0,    // different requested name
         (2, false) => 2,                    // created: read fresh fingerprint
         (3 | 4, false) => 3,                // verified: validate pinned fingerprint
         (1, true) => 4,                     // interruption during create
-        (2, true) if matches == 0 => 5,     // replacement
-        (2, true) if complete == 0 => 6,    // incomplete bytes
+        (2, true) if !matches => 5,     // replacement
+        (2, true) if !complete => 6,    // incomplete bytes
         (2, true) => 7,                     // force file and directory before verification
-        (3 | 4, true) if matches != 0 => 8, // unchanged
+        (3 | 4, true) if matches => 8, // unchanged
         _ => 9,                             // no proof
     }
 }
@@ -237,15 +220,4 @@ pub(crate) fn cleanup_row(text: &[u16], staging: bool, hint: bool) -> Option<[i3
         }
         Some(())
     })
-}
-
-#[export_name = "Java_app_smallthingz_reverb_OutputCleanupReplay_scan"]
-unsafe extern "system" fn inspect_cleanup(
-    env: Env,
-    _: Object,
-    raw: Object,
-    staging: u8,
-    hint: u8,
-) -> Object {
-    read(env, raw, |text| cleanup_row(text, staging != 0, hint != 0))
 }

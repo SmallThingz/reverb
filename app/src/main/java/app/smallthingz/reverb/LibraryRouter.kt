@@ -20,6 +20,8 @@ internal object LibraryRouter {
     init { System.loadLibrary("reverb_file_move") }
 
     external fun route(gesture: Int, flags: Int): Int
+    external fun firstRun(state: Int, event: Int, arg: Int): Long
+    external fun editSettings(frame: LongArray, op: Int, value: Boolean, extra: Boolean, a: Long, b: Long): Int
     external fun pendingProgress(previous: Float, sample: Float, facts: Int): Long
 
     const val EXPIRED = -1

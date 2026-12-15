@@ -10,6 +10,8 @@ macro_rules! route {
 
 route!(Java_app_smallthingz_reverb_LibraryRouter_route(gesture: i32, flags: i32) -> i32,
     reverb_library_route(gesture, flags));
+route!(Java_app_smallthingz_reverb_LibraryRouter_firstRun(state: i32, event: i32, arg: i32) -> i64,
+    reverb_ui::onboarding::owner::dispatch(state, event, arg));
 route!(Java_app_smallthingz_reverb_LibraryRouter_pendingProgress(previous: f32, sample: f32, facts: i32) -> i64,
     reverb_ui::library_chrome::progress(previous, sample, facts));
 route!(Java_app_smallthingz_reverb_LibraryRouter_placement(count: i32, keyed: u8, index: i32) -> i32,
@@ -59,3 +61,18 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_curveControls(previous: i32, hz
 route!(Java_app_smallthingz_reverb_LibraryRouter_curveDrag(x: f32, y: f32, dx: f32, dy: f32, slop: f32,
     left: f32, top: f32, width: f32, height: f32) -> i64,
     reverb_ui::curve::Plot { left, top, width, height }.drag(x, y, dx, dy, slop));
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_editSettings(
+    env: Env, _: Object, storage: Object, op: i32, value: u8, extra: u8, a: i64, b: i64,
+) -> i32 {
+    use reverb_ui::settings::draft::{dispatch, Frame};
+    let mut frame = Frame::default();
+    let size = frame.len() as i32;
+    if storage.is_null() || ((**env).get_array_length)(env, storage) != size { return -1; }
+    ((**env).get_long_region)(env, storage, 0, size, frame.as_mut_ptr());
+    if ((**env).exception_check)(env) != 0 { return -1; }
+    let result = dispatch(&mut frame, op, value != 0, extra != 0, a, b);
+    ((**env).set_long_region)(env, storage, 0, size, frame.as_ptr());
+    result
+}

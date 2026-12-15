@@ -16,7 +16,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
@@ -146,8 +145,10 @@ internal class NativeSettingsOwner(
                 refreshBattery()
                 val request = autoStartPermissionRequest
                 autoStartPermissionRequest = null
-                if (request != null && featureOwnerReady(request) && !restartAccessMissing) {
-                    editSnapshot(snapshot.copy(autoStartAfterRestart = true))
+                if (request != null) {
+                    val facts = (if (featureOwnerReady(request)) 1 else 0) or (if (restartAccessMissing) 2 else 0)
+                    if (LibraryRouter.route(0x5354000a, facts) != 0)
+                        editSnapshot(snapshot.copy(autoStartAfterRestart = true))
                 }
                 notifyChanged()
                 AutoStartAfterRestart.refresh(context)
@@ -197,7 +198,9 @@ internal class NativeSettingsOwner(
     fun canUseHydrationToolbarBack(renderedActivation: Any = state.activation): Boolean =
         view.isAttachedToWindow && view.hasWindowFocus() && canNavigateWhileHydrating(renderedActivation)
 
-    fun featureOwnerReady(renderedActivation: Any = state.activation): Boolean = acceptsInput(renderedActivation) && !state.persisting &&
+    fun featureOwnerReady(renderedActivation: Any = state.activation): Boolean = acceptsInput(renderedActivation) && liveFeatureWindow()
+
+    private fun liveFeatureWindow() = !state.persisting &&
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && view.isAttachedToWindow
 
     fun featureInputReady(renderedActivation: Any = state.activation): Boolean = featureOwnerReady(renderedActivation) && view.hasWindowFocus()
@@ -418,42 +421,38 @@ internal class NativeSettingsOwner(
         draft.edited(next)
     }
 
-    fun channelChanged(owner: Any, value: ChannelMode) {
-        if (!acceptsInput(owner)) return
-        val next = snapshot.copy(channelMode = value)
-        audioOptions = NativeSettingsAudioOptions(next.sampleRate, routes)
-        editSnapshot(next)
+    // Immutable projection: no JNI and no captured callback per slider motion.
+    private val recordingEdits = LibraryRouter.route(0x5354000e, 0)
+    private fun action(owner: Any, field: Int): Int {
+        if (!acceptsInput(owner)) return 0
+        val command = (recordingEdits ushr (field * 3)) and 7
+        if (command >= 4 && (!liveFeatureWindow() || !view.hasWindowFocus())) return 0
+        return command
     }
 
-    fun sampleFormatChanged(owner: Any, value: PcmSampleFormat) {
-        if (!acceptsInput(owner)) return
-        editResolvedAudio(snapshot.copy(sampleFormat = value))
+    private inline fun change(owner: Any, field: Int, update: SettingsSnapshot.() -> SettingsSnapshot) {
+        val command = action(owner, field)
+        if (command != 0) applyChange(command, snapshot.update())
     }
 
-    fun sampleRateChanged(owner: Any, value: Int) {
-        if (acceptsInput(owner)) editSnapshot(snapshot.copy(sampleRate = value))
+    private fun applyChange(command: Int, next: SettingsSnapshot) {
+        val current = state.displayed
+        if (command == 2) audioOptions = NativeSettingsAudioOptions(next.sampleRate, routes)
+        val edited = current.copy(snapshot = next)
+        draft.edited(if (command == 3) resolveAudio(edited, current.snapshot.sampleRate) else edited,
+            explicitOutputChoice = command == 5)
     }
 
-    fun sourceChanged(owner: Any, value: AudioSourceMode) {
-        if (!acceptsInput(owner)) return
-        editResolvedAudio(snapshot.copy(source = value))
+    fun channelChanged(owner: Any, value: ChannelMode) = change(owner, 0) { copy(channelMode = value) }
+    fun sampleFormatChanged(owner: Any, value: PcmSampleFormat) = change(owner, 1) { copy(sampleFormat = value) }
+    fun sampleRateChanged(owner: Any, value: Int) = change(owner, 2) { copy(sampleRate = value) }
+    fun sourceChanged(owner: Any, value: AudioSourceMode) = change(owner, 3) { copy(source = value) }
+    fun routeChanged(owner: Any, value: InputRouteMode) = change(owner, 4) { copy(route = value) }
+    fun outputCompressionChanged(owner: Any, enabled: Boolean) = change(owner, 5) {
+        copy(format = if (enabled) ExportFormat.FLAC else ExportFormat.WAV)
     }
-
-    fun routeChanged(owner: Any, value: InputRouteMode) {
-        if (!acceptsInput(owner)) return
-        editResolvedAudio(snapshot.copy(route = value))
-    }
-
-    fun outputCompressionChanged(owner: Any, enabled: Boolean) {
-        if (featureInputReady(owner)) editSnapshot(
-            snapshot.copy(format = if (enabled) ExportFormat.FLAC else ExportFormat.WAV),
-            explicitOutputChoice = true,
-        )
-    }
-
-    fun compressionLevelChanged(owner: Any, level: Int) {
-        if (featureInputReady(owner)) editSnapshot(snapshot.copy(flacCompression = level))
-    }
+    fun compressionLevelChanged(owner: Any, level: Int) = change(owner, 6) { copy(flacCompression = level) }
+    fun notificationEnabledChanged(owner: Any, enabled: Boolean) = change(owner, 7) { copy(quickSaveEnabled = enabled) }
 
     fun silenceChanged(owner: Any, rendered: SilenceGateConfig, revision: Long, next: SilenceGateConfig) {
         if (!featureInputReady(owner)) return
@@ -475,10 +474,6 @@ internal class NativeSettingsOwner(
         return calibration.running && calibration.holding
     }
 
-    fun notificationEnabledChanged(owner: Any, enabled: Boolean) {
-        if (featureInputReady(owner)) editSnapshot(snapshot.copy(quickSaveEnabled = enabled))
-    }
-
     /** The wheel publishes after its binding accepts the receipt, including terminal/error paths. */
     fun notificationSecondsChanged(seconds: Int) {
         // Rebinding this wheel synchronously would invalidate its own admitted commit.
@@ -493,11 +488,6 @@ internal class NativeSettingsOwner(
 
     private fun editSnapshot(next: SettingsSnapshot, explicitOutputChoice: Boolean = false) {
         draft.edited(state.displayed.copy(snapshot = next), explicitOutputChoice)
-    }
-
-    private fun editResolvedAudio(next: SettingsSnapshot) {
-        val current = state.displayed
-        draft.edited(resolveAudio(current.copy(snapshot = next), current.snapshot.sampleRate))
     }
 
     private fun resolveAudio(value: SettingsUiDraft, fallback: Int): SettingsUiDraft {
@@ -557,61 +547,55 @@ internal class NativeSettingsOwner(
         if (ownsHydrationBack) notifyChanged()
     }
 
-    fun reviewAllFilesAccess(owner: Any) {
-        if (!featureInputReady(owner)) return
-        if (!openAllFilesAccessReview(context)) feedback(R.string.no_app_available)
-    }
+    fun reviewAllFilesAccess(owner: Any) = review(owner, 0)
+    fun reviewAudioReadAccess(owner: Any) = review(owner, 1)
+    fun reviewBattery(owner: Any) = review(owner, 2)
+    fun reviewResumeNotifications(owner: Any) = review(owner, 3)
+    fun reviewRestartAccess(owner: Any) = review(owner, 4)
 
-    fun reviewAudioReadAccess(owner: Any) {
-        if (!featureInputReady(owner) || recordingAudioReadPermission() == null) return
-        if (!openRecordingAudioAccessReview(context)) feedback(R.string.no_app_available)
-    }
-
-    fun reviewBattery(owner: Any) {
+    private fun review(owner: Any, row: Int) {
         if (!acceptsInput(owner)) return
-        if (!openBatteryOptimizationReview(context)) feedback(R.string.no_app_available)
-    }
-
-    fun reviewResumeNotifications(owner: Any) {
-        if (!acceptsInput(owner)) return
-        try {
-            context.startActivity(BootResumeNotification.reviewIntent(context))
-        } catch (error: ActivityNotFoundException) {
-            feedback(R.string.settings_notification_access_failed, error)
-        } catch (error: SecurityException) {
-            feedback(R.string.settings_notification_access_failed, error)
+        val focused = row < 2 && liveFeatureWindow() && view.hasWindowFocus()
+        val facts = row or (if (focused) 8 else 0) or
+            (if (row == 1 && focused && recordingAudioReadPermission() != null) 16 else 0)
+        val launched = when (LibraryRouter.route(0x5354000c, facts)) {
+            1 -> openAllFilesAccessReview(context)
+            2 -> openRecordingAudioAccessReview(context)
+            3 -> openBatteryOptimizationReview(context)
+            4 -> return launchReview(notification = true)
+            5 -> return launchReview()
+            else -> return
         }
+        if (!launched) feedback(R.string.no_app_available)
     }
 
-    fun reviewRestartAccess(owner: Any) {
-        if (!acceptsInput(owner)) return
+    private fun launchReview(notification: Boolean = false, pending: Boolean = false) {
         try {
-            context.startActivity(BootResumeActivity.overlayReviewIntent(context))
-        } catch (error: ActivityNotFoundException) {
-            feedback(R.string.settings_restart_access_failed, error)
-        } catch (error: SecurityException) {
-            feedback(R.string.settings_restart_access_failed, error)
+            context.startActivity(if (notification) BootResumeNotification.reviewIntent(context)
+                else BootResumeActivity.overlayReviewIntent(context))
+        } catch (error: RuntimeException) {
+            if (error !is ActivityNotFoundException && error !is SecurityException) throw error
+            if (pending) cancelAutoStartPermissionRequest()
+            feedback(if (notification) R.string.settings_notification_access_failed
+                else R.string.settings_restart_access_failed, error)
         }
     }
 
     fun autoStartChanged(owner: Any, enabled: Boolean) {
-        if (!featureInputReady(owner) || !autoStartChoice.loaded) return
-        if (enabled && autoStartChoice.saving) return
+        if (!featureInputReady(owner)) return
+        val choice = autoStartChoice
+        val command = LibraryRouter.route(0x5354000b, (if (choice.loaded) 1 else 0) or
+            (if (enabled) 2 else 0) or (if (choice.saving) 4 else 0))
+        if (command == 0) return
         cancelAutoStartPermissionRequest()
-        if (!enabled || BootResumeActivity.overlayAvailable(context)) {
-            editSnapshot(snapshot.copy(autoStartAfterRestart = enabled))
-            return
-        }
-        autoStartPermissionRequest = owner
-        notifyChanged()
-        try {
-            context.startActivity(BootResumeActivity.overlayReviewIntent(context))
-        } catch (error: ActivityNotFoundException) {
-            cancelAutoStartPermissionRequest()
-            feedback(R.string.settings_restart_access_failed, error)
-        } catch (error: SecurityException) {
-            cancelAutoStartPermissionRequest()
-            feedback(R.string.settings_restart_access_failed, error)
+        val ask = command == 2
+        val access = LibraryRouter.route(0x53540009, (if (ask) 1 else 0) or
+            (if (ask && BootResumeActivity.overlayAvailable(context)) 2 else 0))
+        if (access == 1) editSnapshot(snapshot.copy(autoStartAfterRestart = enabled))
+        else {
+            autoStartPermissionRequest = owner
+            notifyChanged()
+            launchReview(pending = true)
         }
     }
 
@@ -642,38 +626,16 @@ internal class NativeSettingsOwner(
                 onTerminal = { outcome ->
                     outcome.fold(
                         onSuccess = { result ->
-                            val messageParts = buildList {
-                                if (result.moved > 0) {
-                                    add(
-                                        appResources.getQuantityString(
-                                            R.plurals.move_recordings_done, result.moved, result.moved,
-                                        ),
-                                    )
-                                }
-                                if (result.failed > 0) {
-                                    add(
-                                        appResources.getQuantityString(
-                                            R.plurals.move_recordings_failed_count, result.failed, result.failed,
-                                        ),
-                                    )
-                                }
-                                if (result.cleanupFailed > 0) {
-                                    add(
-                                        appResources.getQuantityString(
-                                            R.plurals.move_recordings_cleanup_failed,
-                                            result.cleanupFailed, result.cleanupFailed,
-                                        ),
-                                    )
-                                }
-                                if (result.hasFailures) add(appResources.getString(R.string.failure_reason_unknown))
-                            }
-                            val message = messageParts.joinToString(" ").ifBlank {
-                                appResources.getString(R.string.move_recordings_none)
-                            }
-                            AppFeedbackCenter.post(
-                                message,
-                                if (result.hasFailures) FeedbackTone.ERROR else FeedbackTone.SUCCESS,
-                            )
+                            val parts = LibraryRouter.route(0x5354000d, (if (result.moved > 0) 1 else 0) or
+                                (if (result.failed > 0) 2 else 0) or (if (result.cleanupFailed > 0) 4 else 0))
+                            val message = buildList<String> {
+                                fun quantity(id: Int, count: Int) = add(appResources.getQuantityString(id, count, count))
+                                if (parts and 1 != 0) quantity(R.plurals.move_recordings_done, result.moved)
+                                if (parts and 2 != 0) quantity(R.plurals.move_recordings_failed_count, result.failed)
+                                if (parts and 4 != 0) quantity(R.plurals.move_recordings_cleanup_failed, result.cleanupFailed)
+                                if (parts and 8 != 0) add(appResources.getString(R.string.failure_reason_unknown))
+                            }.joinToString(" ").ifBlank { appResources.getString(R.string.move_recordings_none) }
+                            AppFeedbackCenter.post(message, if (parts and 8 != 0) FeedbackTone.ERROR else FeedbackTone.SUCCESS)
                         },
                         onFailure = { error ->
                             AppFeedbackCenter.post(
@@ -759,11 +721,12 @@ internal class NativeSettingsOwner(
 
     private fun startHydration() {
         val next = scope.launch(start = CoroutineStart.LAZY) {
-            var retryDelayMillis = DURABLE_UI_RETRY_INITIAL_MILLIS
-            var failureReported = false
-            while (draft.needsHydration) {
-                val revision = state.editRevision
-                val hydrated = runDurableUiAttempt {
+            hydrateRecordingPreferences(
+                pending = { draft.needsHydration },
+                revision = { state.editRevision },
+                report = { feedback(R.string.recorder_state_persist_failed, it) },
+            ) {
+                runDurableUiAttempt {
                     var readMalformedSilence: DurablePreferenceValueSnapshot? = null
                     val result = draft.hydrate(
                         readDurable = {
@@ -785,20 +748,6 @@ internal class NativeSettingsOwner(
                     }
                     result == SettingsDraftHydrationResult.APPLIED
                 }
-                if (hydrated.succeeded) break
-                if (!settingsHydrationMayApply(revision, state.editRevision)) {
-                    if (draft.needsHydration) {
-                        retryDelayMillis = DURABLE_UI_RETRY_INITIAL_MILLIS
-                        continue
-                    }
-                    break
-                }
-                if (!failureReported) {
-                    feedback(R.string.recorder_state_persist_failed, hydrated.failure)
-                    failureReported = true
-                }
-                delay(retryDelayMillis)
-                retryDelayMillis = nextDurableUiRetryDelayMillis(retryDelayMillis)
             }
         }
         hydrationJob = next
