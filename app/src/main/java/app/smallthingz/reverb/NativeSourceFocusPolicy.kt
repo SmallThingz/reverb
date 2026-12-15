@@ -30,6 +30,7 @@ internal class NativeSourceFocusPolicy(
     private val clearOwnerFocus: () -> Unit,
 ) : AutoCloseable, View.OnAttachStateChangeListener {
     private val state = NativeSourceFocusState<View>()
+    private val geometry = NativeDirectionalFocus()
     private val matrixLocation = IntArray(2)
     private var observer: ViewTreeObserver? = null
     private var invalidationLayoutRequested = false
@@ -165,7 +166,7 @@ internal class NativeSourceFocusPolicy(
         while (parent != null && parent !== root && !canFocus(parent)) parent = parent.parent as? ViewGroup
         var group = parent ?: root
         while (true) {
-            if (requestBest(accessibleChildren(group, candidates).filter { it !== active },
+            if (requestBest(accessibleChildren(group, candidates, active),
                     source, focusDirection, direction)) return true
             if (group === root) return false
             var ancestor = group.parent as? ViewGroup
@@ -175,13 +176,15 @@ internal class NativeSourceFocusPolicy(
         }
     }
 
-    private fun accessibleChildren(group: ViewGroup, candidates: IdentityHashMap<View, Boolean>): List<View> {
+    private fun accessibleChildren(group: ViewGroup, candidates: IdentityHashMap<View, Boolean>,
+        excluded: View? = null): List<View> {
         val result = ArrayList<View>()
         fun visit(parent: ViewGroup) {
             for (index in 0 until parent.childCount) {
                 val child = parent.getChildAt(index)
-                if (child in candidates) result += child
-                else if (child is ViewGroup && child.visibility == View.VISIBLE) visit(child)
+                if (child in candidates) {
+                    if (child !== excluded) result += child
+                } else if (child is ViewGroup && child.visibility == View.VISIBLE) visit(child)
             }
         }
         visit(group)
@@ -190,7 +193,7 @@ internal class NativeSourceFocusPolicy(
 
     private fun requestBest(candidates: List<View>, origin: FocusRect,
         direction: FocusDirection, androidDirection: Int): Boolean {
-        val candidate = nativeBestDirectionalFocusCandidate(candidates, origin, direction) {
+        val candidate = geometry.best(candidates, origin, direction) {
             if (eligibleForSearch(it)) bounds(it) else null
         } ?: return false
         return requestTarget(candidate, androidDirection)
@@ -278,6 +281,7 @@ internal class NativeSourceFocusPolicy(
         root.findFocus()?.takeIf { it !== root }?.let(state::focused)
     }
     override fun onViewDetachedFromWindow(view: View) {
+        geometry.clear()
         retireScheduledInvalidation()
         observer?.takeIf { it.isAlive }?.removeOnGlobalFocusChangeListener(globalFocus)
         observer = null

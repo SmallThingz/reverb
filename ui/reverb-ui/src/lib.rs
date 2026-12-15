@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod curve;
+pub mod focus;
 pub mod gesture;
 pub mod home;
 pub mod incidents;

@@ -149,3 +149,21 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_orderRecover
     (table.release_int_elements)(env, ids, data, 0);
     result
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_CaptureWriter_chunkFacts(
+    env: Env, _: Object, bytes: Object, length: i64, facts: Object,
+) -> i32 {
+    let j = &**env;
+    if bytes.is_null() || facts.is_null() || (j.get_array_length)(env, bytes) != 128
+        || (j.get_array_length)(env, facts) != 7
+    {
+        return -1;
+    }
+    let Some(projected) = critical(env, bytes, false, |p| project_chunk(&*p.cast(), length)) else {
+        return -1;
+    };
+    let Some(values) = projected else { return 0 };
+    (j.set_long_region)(env, facts, 0, values.len() as i32, values.as_ptr());
+    if (j.exception_check)(env) != 0 { -1 } else { 1 }
+}

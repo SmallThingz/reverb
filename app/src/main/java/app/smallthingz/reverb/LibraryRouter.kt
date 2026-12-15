@@ -19,6 +19,7 @@ internal object LibraryRouter {
 
     init { System.loadLibrary("reverb_file_move") }
 
+    external fun focusCandidates(rectangles: FloatArray, count: Int, mode: Int): Int
     external fun route(gesture: Int, flags: Int): Int
     external fun firstRunPages(previous: Int, current: Int): Int
     external fun firstRun(state: Int, event: Int, arg: Int): Long

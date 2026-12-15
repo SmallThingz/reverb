@@ -8,6 +8,7 @@ import app.smallthingz.reverb.CaptureWriter.Preservation
 import app.smallthingz.reverb.CaptureWriter.Preserve
 import app.smallthingz.reverb.CaptureWriter.Cold
 import app.smallthingz.reverb.CaptureWriter.Recovery
+import app.smallthingz.reverb.CaptureWriter.Reopen
 import app.smallthingz.reverb.CaptureWriter.Retirement
 import app.smallthingz.reverb.CaptureWriter.Shrink
 import app.smallthingz.reverb.CaptureWriter.Truncate
@@ -328,7 +329,7 @@ internal class PersistentAudioChunkStore internal constructor(
     private var retentionReadBuffer: ByteArray? = null
     // Slot writes are serialized by this store; the descriptor consumes the array synchronously.
     private val chunkSlotBytes = ByteArray(CHUNK_SLOT_BYTES)
-    private val chunkHeaderBytes = ByteArray(CHUNK_HEADER_BYTES)
+    private val chunkHeaderScratch = ChunkHeaderScratch()
     private var activePayloadCrc = CRC32()
     private val writerMode: Int get() = retentionMode.storageCode.toInt() or
         (if (overwriteOldest) CaptureWriter.LOOPING else 0)
@@ -1502,15 +1503,6 @@ internal class PersistentAudioChunkStore internal constructor(
     internal enum class ChunkState(val code: Byte) {
         ACTIVE(1),
         FINALIZED(2),
-        ;
-
-        companion object {
-            fun fromCode(code: Int): ChunkState? = when (code) {
-                ACTIVE.code.toInt() -> ACTIVE
-                FINALIZED.code.toInt() -> FINALIZED
-                else -> null
-            }
-        }
     }
 
     // Keep the projection returned by the v3 decoder; no boxed nullable
@@ -1521,13 +1513,18 @@ internal class PersistentAudioChunkStore internal constructor(
             r.sampleFrames, r.payloadChecksum, r.headerGeneration)
     }
 
+    private class ChunkHeaderScratch {
+        val bytes = ByteArray(CHUNK_HEADER_BYTES)
+        val facts = LongArray(7)
+    }
+
     // Detached metadata only: neither the lane scratch nor a descriptor escapes the read.
     // The tooling fallback has no platform stamp and never enters the Android cache.
     private class ChunkHeaderSnapshot(
         val length: Long,
         val stamp: ChunkHeaderStamp?,
         val id: UInt,
-        val state: ChunkState,
+        private val recovery: Int,
         val generation: Long,
         val createdAtMillis: Long,
         val payloadBytes: Long,
@@ -1536,9 +1533,20 @@ internal class PersistentAudioChunkStore internal constructor(
         val channelCount: Int,
         val sampleFormat: PcmSampleFormat,
         val payloadChecksum: Int,
-        val continuesPreviousChunk: Boolean,
     ) {
+        val state: ChunkState get() = if (recovery and 2 != 0) ChunkState.FINALIZED else ChunkState.ACTIVE
+        val continuesPreviousChunk: Boolean get() = recovery and 4 != 0
+        val aligned: Long get() = if (recovery and 8 != 0) -1L else (recovery ushr 4).toLong()
+        val frameBytes: Int get() = channelCount * sampleFormat.bytesPerSample
         val payloadOffsetBytes: Long get() = CHUNK_HEADER_BYTES.toLong()
+
+        fun record(file: File, checksum: Int) = ChunkRecord(
+            id = id, file = file, state = ChunkState.FINALIZED, createdAtMillis = createdAtMillis,
+            payloadBytes = aligned, sampleFrames = aligned / frameBytes, sampleRate = sampleRate,
+            channelCount = channelCount, sampleFormat = sampleFormat, payloadChecksum = checksum,
+            headerGeneration = generation, payloadOffsetBytes = payloadOffsetBytes,
+            continuesPreviousChunk = continuesPreviousChunk,
+        )
     }
 
     private fun releaseDirectoryAfterTerminalLocked() {
@@ -1885,7 +1893,7 @@ internal class PersistentAudioChunkStore internal constructor(
 
     private data class StartupChunkRead(val file: File, val id: UInt?, val header: ChunkHeaderSnapshot?)
 
-    private fun readStartupChunk(file: File, bytes: ByteArray): StartupChunkRead? {
+    private fun readStartupChunk(file: File, scratch: ChunkHeaderScratch): StartupChunkRead? {
         val native = if (Build.VERSION.SDK_INT >= 28) {
             try {
                 Os.lstat(file.path)
@@ -1907,7 +1915,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val name = file.name
         val id = name.toUIntOrNull()?.takeIf { name == it.toString() }
         return StartupChunkRead(file, id, if (id == null) null else
-            readChunkHeaderSnapshot(file, allowCached = true, observedStat = native, bytes = bytes))
+            readChunkHeaderSnapshot(file, allowCached = true, observedStat = native, scratch = scratch))
     }
 
     private fun scanChunkFilesLocked(
@@ -1920,7 +1928,7 @@ internal class PersistentAudioChunkStore internal constructor(
             ?: throw IOException("Unable to list chunks directory: ${chunksDirectory.absolutePath}")
         val parallelism = if (files.size >= 512) minOf(4, Runtime.getRuntime().availableProcessors()) else 1
         // The owner runs lane zero; workers finish before ordered recovery mutates any file.
-        val headers = Array(parallelism) { if (it == 0) chunkHeaderBytes else ByteArray(CHUNK_HEADER_BYTES) }
+        val headers = Array(parallelism) { if (it == 0) chunkHeaderScratch else ChunkHeaderScratch() }
         forEachOrderedStartupRead(files, parallelism, read = { file, lane ->
             readStartupChunk(file, headers[lane])
         }) { startup ->
@@ -2399,65 +2407,44 @@ internal class PersistentAudioChunkStore internal constructor(
         prefetchedFinalizedHeader: ChunkHeaderSnapshot?,
     ): ChunkRecord? {
         val header = prefetchedFinalizedHeader ?: readChunkHeaderSnapshot(file, allowCached = true) ?: return null
-        if (header.id != filenameId) return null
-        if (header.sampleRate <= 0 || header.channelCount !in 1..MAX_CHANNEL_COUNT) return null
-        val frameBytesLong = header.channelCount.toLong() * header.sampleFormat.bytesPerSample.toLong()
-        if (frameBytesLong <= 0L || frameBytesLong > Int.MAX_VALUE.toLong()) return null
-        val frameBytes = frameBytesLong.toInt()
+        if (header.id != filenameId || header.aligned == 0L) return null
+        // A finalized, already validated row needs no mutation and no second JNI call.
+        if (header.state == ChunkState.FINALIZED) return header.record(file, header.payloadChecksum)
+        return ActiveRecoveryIo(file, header).run()
+    }
 
-        val actualPayload = (header.length - header.payloadOffsetBytes).coerceAtLeast(0L)
-        val finalized = header.state == ChunkState.FINALIZED
-        val alignedActualPayload = CaptureWriter.recover(
-            actualPayload, frameBytes, finalized, header.payloadBytes, header.sampleFrames,
-        )
-        if (alignedActualPayload == 0L) return null
-        val checksum = if (finalized) {
-            header.payloadChecksum
-        } else {
-            // ACTIVE metadata can lag the payload after a crash, but the latest valid mutable
-            // slot describes a prefix that already crossed a successful fsync. Never bless that
-            // known-durable prefix again from whatever bytes happen to occupy the file now: prove
-            // its geometry/checksum first. Bytes appended after that checkpoint have no prior CRC,
-            // so they remain best-effort crash recovery once the authoritative prefix is intact.
-            requireUnpinnedMutationLocked(File(chunksDirectory, filenameId.toString()))
-            if (alignedActualPayload < 0L) return null
-            // Reuse storage only. Reopen and recompute the full CRC after any torn-tail repair.
-            val scratch = ByteArray(minOf(alignedActualPayload, 64L * 1024).toInt())
-            if (header.payloadBytes > 0L) {
-                val checkpointChecksum = crc32FilePayload(file, header.payloadOffsetBytes, header.payloadBytes, scratch)
-                if (checkpointChecksum != header.payloadChecksum) return null
-            }
+    private inner class ActiveRecoveryIo(private val file: File, private val header: ChunkHeaderSnapshot) :
+        java.util.function.LongBinaryOperator, Closeable {
+        private lateinit var buffer: ByteArray
+        private var access: RandomAccessFile? = null
+        private var record: ChunkRecord? = null
 
-            // If the crash tore the final frame, preserve the original bytes before aligning the
-            // live copy; even undecodable trailing bytes are never silently destroyed.
-            RandomAccessFile(file, "rw").use { access ->
-                val alignedEnd = header.payloadOffsetBytes + alignedActualPayload
-                if (actualPayload != alignedActualPayload) {
-                    preserveTornFrameLocked(file, access, alignedEnd, header.length, frameBytes, "partial-frame")
-                }
-                access.setLength(alignedEnd)
+        fun run(): ChunkRecord? = use {
+            val result = CaptureWriter.reopenActive(header.length - header.payloadOffsetBytes, header.aligned,
+                header.payloadBytes, header.payloadChecksum, this)
+            if (result < 0) throw IOException("Unable to settle recovered active chunk")
+            record
+        }
+
+        override fun close() {
+            val current = access
+            access = null
+            current?.close()
+        }
+
+        override fun applyAsLong(op: Long, arg: Long): Long {
+            when (Reopen.entries[op.toInt()]) {
+                Reopen.PIN -> requireUnpinnedMutationLocked(File(chunksDirectory, header.id.toString()))
+                Reopen.SCRATCH -> buffer = ByteArray(arg.toInt())
+                Reopen.CHECKSUM -> return crc32FilePayload(file, header.payloadOffsetBytes, arg, buffer).toLong()
+                Reopen.ACCESS -> access = RandomAccessFile(file, "rw")
+                Reopen.PRESERVE -> preserveTornFrameLocked(file, requireNotNull(access), arg, header.length, header.frameBytes, "partial-frame")
+                Reopen.LENGTH -> requireNotNull(access).setLength(arg)
+                Reopen.CLOSE -> close()
+                Reopen.SEAL -> record = header.record(file, arg.toInt()).also { writeMutableChunkSlot(it) }
             }
-            crc32FilePayload(file, header.payloadOffsetBytes, alignedActualPayload, scratch)
+            return 1L
         }
-        val record = ChunkRecord(
-            id = header.id,
-            file = file,
-            state = ChunkState.FINALIZED,
-            createdAtMillis = header.createdAtMillis,
-            payloadBytes = alignedActualPayload,
-            sampleFrames = alignedActualPayload / frameBytes,
-            sampleRate = header.sampleRate,
-            channelCount = header.channelCount,
-            sampleFormat = header.sampleFormat,
-            payloadChecksum = checksum,
-            headerGeneration = header.generation,
-            payloadOffsetBytes = header.payloadOffsetBytes,
-            continuesPreviousChunk = header.continuesPreviousChunk,
-        )
-        if (header.state == ChunkState.ACTIVE) {
-            writeMutableChunkSlot(record)
-        }
-        return record
     }
 
     private fun createActiveChunkLocked(startedAtMillis: Long? = null): ChunkRecord? {
@@ -3400,7 +3387,7 @@ internal class PersistentAudioChunkStore internal constructor(
         access: RandomAccessFile,
     ) {
         requireUnpinnedMutationLocked(record.file)
-        val bytes = chunkHeaderBytes
+        val bytes = chunkHeaderScratch.bytes
         if (!CaptureWriter.encodeChunkHeader(
                 bytes, record.id.toInt(), record.createdAtMillis, record.sampleRate,
                 record.channelCount, sampleFormatCode(record.sampleFormat), record.continuesPreviousChunk,
@@ -3468,8 +3455,9 @@ internal class PersistentAudioChunkStore internal constructor(
         file: File,
         allowCached: Boolean,
         observedStat: StructStat? = null,
-        bytes: ByteArray = chunkHeaderBytes,
+        scratch: ChunkHeaderScratch = chunkHeaderScratch,
     ): ChunkHeaderSnapshot? {
+        val bytes = scratch.bytes
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 val before = observedStat ?: Os.lstat(file.path)
@@ -3492,7 +3480,7 @@ internal class PersistentAudioChunkStore internal constructor(
                     }
                     if (!stamp.matches(Os.fstat(opened)) || !stamp.matches(Os.lstat(file.path))
                     ) throw IOException("Chunk changed during header read")
-                    parseChunkHeader(bytes, stamp.size, stamp)
+                    parseChunkHeader(scratch, stamp.size, stamp)
                 }
                 if (key != null && snapshot?.state == ChunkState.FINALIZED) {
                     synchronized(chunkHeaderCacheLock) {
@@ -3516,30 +3504,23 @@ internal class PersistentAudioChunkStore internal constructor(
             val length = access.length()
             if (length < bytes.size) return@use null
             access.readFully(bytes)
-            parseChunkHeader(bytes, length, null)
+            parseChunkHeader(scratch, length, null)
         }
     }
 
     private fun parseChunkHeader(
-        bytes: ByteArray, length: Long, stamp: ChunkHeaderStamp?,
+        scratch: ChunkHeaderScratch, length: Long, stamp: ChunkHeaderStamp?,
     ): ChunkHeaderSnapshot? {
-        val slot = CaptureWriter.checkpoint(bytes)
-        if (slot < 0) throw IOException("Unable to access chunk checkpoint")
-        if (slot == 0) return null
+        val facts = scratch.facts
+        when (CaptureWriter.chunkFacts(scratch.bytes, length, facts)) {
+            0 -> return null
+            1 -> Unit
+            else -> throw IOException("Unable to access chunk checkpoint")
+        }
         return ChunkHeaderSnapshot(
-            length = length,
-            stamp = stamp,
-            id = readIntLE(bytes, 8).toUInt(),
-            state = ChunkState.fromCode(readIntLE(bytes, slot + 8)) ?: return null,
-            generation = readLongLE(bytes, slot),
-            createdAtMillis = readLongLE(bytes, 16),
-            payloadBytes = readLongLE(bytes, slot + 16),
-            sampleFrames = readLongLE(bytes, slot + 24),
-            sampleRate = readIntLE(bytes, 24),
-            channelCount = readIntLE(bytes, 28),
-            sampleFormat = sampleFormatFromCode(readIntLE(bytes, 32)) ?: return null,
-            payloadChecksum = readIntLE(bytes, slot + 12),
-            continuesPreviousChunk = readIntLE(bytes, 36) == CHUNK_CONTINUES_PREVIOUS,
+            length, stamp, facts[4].toUInt(), (facts[6] ushr 32).toInt(),
+            facts[0], facts[1], facts[2], facts[3], facts[5].toInt(), (facts[5] ushr 32).toInt(),
+            requireNotNull(PcmSampleFormat.fromStorageCode(facts[6].toInt())), (facts[4] ushr 32).toInt(),
         )
     }
 
@@ -3688,7 +3669,6 @@ internal class PersistentAudioChunkStore internal constructor(
             if (chunkHeaderCache.isNotEmpty()) chunkHeaderCache = emptyChunkHeaderCache()
         }
         private const val CHUNK_HEADER_BYTES = 128
-        private const val CHUNK_CONTINUES_PREVIOUS = 1
         private const val CHUNK_SLOT_BYTES = 40
         private const val CHUNK_PAYLOAD_BYTES = 1024 * 1024
         private const val MAX_CHANNEL_COUNT = 2
@@ -3699,8 +3679,6 @@ internal class PersistentAudioChunkStore internal constructor(
         private const val MAX_INDEX_BYTES = 64L * 1024L * 1024L
 
         private fun sampleFormatCode(format: PcmSampleFormat): Int = format.storageCode.toInt()
-
-        private fun sampleFormatFromCode(code: Int): PcmSampleFormat? = PcmSampleFormat.fromStorageCode(code)
 
         private fun safeAdd(a: Long, b: Long): Long {
             return if (b > 0L && a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b

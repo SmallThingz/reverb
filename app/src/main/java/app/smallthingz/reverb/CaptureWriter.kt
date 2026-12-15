@@ -88,6 +88,9 @@ internal object CaptureWriter {
     /** With next = -1, order the full ring or report a repeated row ID. */
     external fun orderRecovered(ids: IntArray, next: Long): Int
     external fun checkpoint(header: ByteArray): Int
+    external fun chunkFacts(header: ByteArray, length: Long, facts: LongArray): Int
+    enum class Reopen { PIN, SCRATCH, CHECKSUM, ACCESS, PRESERVE, LENGTH, CLOSE, SEAL }
+    external fun reopenActive(actual: Long, aligned: Long, durable: Long, checksum: Int, io: java.util.function.LongBinaryOperator): Int
     external fun encodeChunkHeader(
         bytes: ByteArray, id: Int, created: Long, rate: Int, channels: Int, format: Int,
         continues: Boolean, state: Int, checksum: Int, payload: Long, frames: Long,

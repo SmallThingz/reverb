@@ -788,3 +788,58 @@ unsafe extern "system" fn truncate_jni(
     let Some(io) = Effects::new(env, owner) else { return 0 };
     u8::from(truncate(payload, offset, keep, frame, rate, created, |step, arg| io.send(step as i64, arg)).is_some())
 }
+
+#[repr(i64)]
+enum Reopen {
+    Pin,
+    Scratch,
+    Checksum,
+    Access,
+    Preserve,
+    Length,
+    Close,
+    Seal,
+}
+
+fn reopen_active(
+    actual: i64, aligned: i64, durable: i64, checksum: i32,
+    call: impl Fn(Reopen, i64) -> Option<i64>,
+) -> Option<i32> {
+    use Reopen::*;
+    if aligned == 0 {
+        return Some(0); // too short/long or invalid base geometry: no mutation admitted
+    }
+    // Even a disproved ACTIVE checkpoint cannot escape a live durable pin.
+    call(Pin, 0)?;
+    if aligned < 0 {
+        return Some(0);
+    }
+    call(Scratch, aligned.min(65536))?;
+    if durable > 0 && call(Checksum, durable)? != i64::from(checksum) {
+        return Some(0); // never bless already durable, changed PCM with a new CRC
+    }
+    let end = 128 + aligned;
+    call(Access, 0)?;
+    if actual != aligned {
+        call(Preserve, end)?;
+    }
+    call(Length, end)?;
+    call(Close, 0)?;
+    // Fresh read after any physical repair; do not reuse the prefix digest.
+    let crc = call(Checksum, aligned)?;
+    call(Seal, crc)?;
+    Some(1)
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CaptureWriter_reopenActive"]
+unsafe extern "system" fn reopen_active_jni(
+    env: Env, _: Object, actual: i64, aligned: i64, durable: i64, checksum: i32, owner: Object,
+) -> i32 {
+    if !(0..=1024 * 1024).contains(&actual)
+        || aligned > actual || aligned < -1 || durable < 0 || (aligned > 0 && durable > aligned)
+    {
+        return -1;
+    }
+    let Some(io) = Effects::new(env, owner) else { return -1 };
+    reopen_active(actual, aligned, durable, checksum, |stage, arg| io.send(stage as i64, arg)).unwrap_or(-1)
+}

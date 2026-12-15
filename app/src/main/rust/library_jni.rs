@@ -8,6 +8,36 @@ macro_rules! route {
     };
 }
 
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_focusCandidates(
+    env: Env, _: Object, rectangles: Object, count: i32, mode: i32,
+) -> i32 {
+    use reverb_ui::focus::{Ranking, HEAD, STRIDE};
+    const CHUNK: usize = 64;
+    let table = &**env;
+    if rectangles.is_null() || count <= 0 || !(0..8).contains(&mode) { return -1; }
+    let Some(length) = count.checked_mul(STRIDE as i32).and_then(|n| n.checked_add(HEAD as i32)) else { return -1; };
+    if (table.get_array_length)(env, rectangles) < length { return -1; }
+
+    let mut header = [0.0; HEAD];
+    (table.get_float_region)(env, rectangles, 0, HEAD as i32, header.as_mut_ptr());
+    if (table.exception_check)(env) != 0 { return -1; }
+    let mut ranking = Ranking::new(mode, header);
+    let mut rows = [[0.0; STRIDE]; CHUNK];
+    let mut offset = 0;
+    while offset < count {
+        let batch = (count - offset).min(CHUNK as i32);
+        (table.get_float_region)(env, rectangles, HEAD as i32 + offset * STRIDE as i32,
+            batch * STRIDE as i32, rows.as_mut_ptr().cast());
+        if (table.exception_check)(env) != 0 { return -1; }
+        for (index, row) in rows[..batch as usize].iter().enumerate() {
+            ranking.consider(offset + index as i32, *row);
+        }
+        offset += batch;
+    }
+    ranking.selected()
+}
+
 route!(Java_app_smallthingz_reverb_LibraryRouter_route(gesture: i32, flags: i32) -> i32,
     reverb_library_route(gesture, flags));
 route!(Java_app_smallthingz_reverb_LibraryRouter_firstRunPages(previous: i32, current: i32) -> i32,

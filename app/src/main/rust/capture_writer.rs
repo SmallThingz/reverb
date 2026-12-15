@@ -806,3 +806,35 @@ fn sort_ids(ids: &mut [u32], origin: u32) {
         sift(&mut ids[..end], 0);
     }
 }
+
+// Keep the selected physical header intact for exact retirement proofs, but
+// attach the length-specific admission to the same read. FINALIZED readers
+// need neither a second JNI call nor a retained geometry object per row.
+pub(crate) fn project_chunk(bytes: &[u8; 128], length: i64) -> Option<[i64; 7]> {
+    let offset = reverb_writer_checkpoint(bytes) as usize;
+    if offset == 0 { return None; }
+    let slot = &bytes[offset..];
+    let format = word(bytes, 32);
+    let sample = match format {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => return None,
+    };
+    let channels = word(bytes, 28);
+    let rate = word(bytes, 24);
+    let state = word(slot, 8);
+    let payload = signed_long(slot, 16);
+    let frames = signed_long(slot, 24);
+    let actual = length.saturating_sub(128).max(0);
+    let aligned = if (rate as i32) > 0 && (1..=2).contains(&channels) {
+        reverb_writer_recover(actual, channels as i32 * sample, i32::from(state == 2), payload, frames)
+    } else { 0 };
+    let disposition = if aligned < 0 { 8 } else { (aligned as u32) << 4 };
+    let flags = state | (u32::from(word(bytes, 36) == 1) << 2) | disposition;
+    let pair = |low, high| i64::from(low) | (i64::from(high) << 32);
+    Some([
+        signed_long(slot, 0), signed_long(bytes, 16), payload, frames,
+        pair(word(bytes, 8), word(slot, 12)), pair(rate, channels), pair(format, flags),
+    ])
+}
