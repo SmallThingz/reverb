@@ -20,17 +20,33 @@ internal class LibraryListSnapshot private constructor(
         fun publish(previous: List<LibraryListItem>, pending: List<LibraryListItem>,
             finished: List<LibraryListItem>): LibraryListSnapshot {
             val old = (previous as? LibraryListSnapshot)?.takeIf { it.finished === finished }
-            if (old != null && old.pending == pending) return old
-            val sameStructure = old != null &&
-                old.pending.size == pending.size && pending.indices.all { index ->
-                    val before = old.pending[index]
+            val beforeRows = old?.pending
+            var samePayload = beforeRows != null && beforeRows.size == pending.size
+            var samePrefix = samePayload
+            if (beforeRows != null && samePayload && beforeRows !== pending) {
+                for (index in pending.indices) {
+                    val before = beforeRows[index]
                     val after = pending[index]
-                    if (before is LibraryListItem.Pending && after is LibraryListItem.Pending)
-                        before.save.id == after.save.id
-                    else before == after
+                    if (before === after) continue
+                    if (before is LibraryListItem.Pending && after is LibraryListItem.Pending) {
+                        if (before.save.id != after.save.id) {
+                            samePayload = false
+                            samePrefix = false
+                            break
+                        }
+                        if (samePayload && before != after) samePayload = false
+                    } else if (before != after) {
+                        samePayload = false
+                        samePrefix = false
+                        break
+                    }
                 }
+            }
+            val action = LibraryCatalogPlan.identities(old != null, samePayload, samePrefix)
+            if (action and 1 != 0) return checkNotNull(old)
             return LibraryListSnapshot(pending, finished,
-                if (sameStructure) checkNotNull(old).structure else Any(), old?.finishedIdentity ?: Any())
+                if (action and 4 != 0) checkNotNull(old).structure else Any(),
+                if (action and 2 != 0) checkNotNull(old).finishedIdentity else Any())
         }
     }
 }

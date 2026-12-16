@@ -8,11 +8,47 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class RecordingWaveformCacheUpgradeTest {
+    @Test
+    fun revisionMatchesLegacyRawTextAndSignedNumbers() {
+        val identity = "| raw\u0000\uD800 \uDFFF τέλος"
+        val source = recording("wav").copy(fileIdentity = identity, sizeBytes = Long.MIN_VALUE, durationMillis = Long.MAX_VALUE)
+        val revision = "2|${source.storageType.storageCode}|$identity|${Long.MIN_VALUE}|${Long.MAX_VALUE}"
+        assertEquals(revision, recordingWaveformRevision(source))
+        val waveform = encodeRecordingWaveform(FloatArray(RANGE_WAVEFORM_DETAIL_BUCKETS))
+        assertTrue(isValidRecordingWaveformCache(source, waveform, revision))
+        assertFalse(isValidRecordingWaveformCache(source, waveform, revision.replace('\uD800', '\uFFFD')))
+        assertFalse(isValidRecordingWaveformCache(source.copy(missingSinceMillis = 1L), waveform, revision))
+        assertEquals("", recordingWaveformRevision(source.copy(fileIdentity = "\u00A0\u2007\u202F")))
+        assertTrue(recordingWaveformRevision(source.copy(fileIdentity = "\u0085")).isNotEmpty())
+    }
+
+    @Test
+    fun refreshConsumesMixedProofTilesInOriginalOrderWithoutChangingPayloadTrust() {
+        val longId = "x".repeat(8200) + "\uD800"
+        val source = recording("wav")
+        val names = List(70) { i -> source.copy(id = "test:$i", fileIdentity = if (i == 25) longId else "|:$i\u0000") }
+        val cached = names.mapIndexed { i, row ->
+            val revision = recordingWaveformRevision(if (i == 33) row.copy(sizeBytes = row.sizeBytes + 1) else row)
+            // Refresh formerly checked the proof only; payload validation remains at use.
+            row.copy(waveformData = "synthetic", waveformRevision = revision)
+        }
+        val observed = names.filterIndexed { index, _ -> index != 3 }
+            .associate { it.id to RecordingWaveformObservation(it) }
+        val result = retainObservedRecordingWaveforms(cached, observed)
+        assertEquals(cached.map { it.id }, result.map { it.id })
+        for (index in result.indices) {
+            if (index == 3 || index == 33) assertEmptyCache(result[index])
+            else assertSame(cached[index], result[index])
+        }
+        assertSame(result, retainObservedRecordingWaveforms(result, observed))
+    }
+
     @Test
     fun byteValidationPreservesEveryQuantizedSampleValue() {
         val random = Random(1483L)

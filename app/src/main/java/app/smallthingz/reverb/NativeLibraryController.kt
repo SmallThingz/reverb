@@ -13,7 +13,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import app.smallthingz.reverb.nativeui.LibraryNativeListState
-import app.smallthingz.reverb.nativeui.RecordingIdSnapshot
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 import kotlinx.coroutines.CancellationException
@@ -89,7 +88,7 @@ internal class NativeLibraryController(
     private var closed = false
     private var deliveryPosted = false
     private val delivery = Runnable { deliveryPosted = false; if (!closed) deliver() }
-    private var visibleDirty = true
+    private val publication = LibraryCatalogPublication()
     private var recordings by observed(librarySnapshotWithoutWaveformTrust(initial.initialRecordings), ::visibleChanged)
     // Rust owns catalog publication and first-entry deferral. The real queue,
     // refresh generation, spinner retirement and storage proof stay ordered here.
@@ -97,8 +96,7 @@ internal class NativeLibraryController(
     private val hasLoaded get() = catalog and 1 != 0
     private val loadFailed get() = catalog and 4 != 0
     private val refreshGeneration = LibraryRefreshGeneration { stepCatalog(if (it) 8 else 9) }
-    private var selectionSnapshot: RecordingIdSnapshot? = null
-    private val selectedIds = ObservedRecordingMap { selectionSnapshot = null; invalidate() }
+    private val selectedIds = LibrarySelection(::invalidate)
     private val pendingDeletions = ObservedRecordingMap(::visibleChanged)
     private val localTrimBusyOwners = mutableMapOf<Any, String>()
     private var localTrimBusyIds = emptySet<String>()
@@ -139,14 +137,8 @@ internal class NativeLibraryController(
             if (playbackRoute.request != null) invalidate()
         }
     }
-    private var lastVisible: List<RecordingEntity>? = null
-    private var lastListItems: List<LibraryListItem> = emptyList()
-    private var finishedListItems: List<LibraryListItem> = emptyList()
-    private var dateHeadersDirty = true
-    private var visibleRecordingIdentities = emptyMap<String, String>()
     private var pendingSaves = DurableSaveJobs.state.value
     private var pendingOutputIdentities = pendingSaveOutputIdentities(pendingSaves)
-    private var pendingItemsDirty = true
     private var saveJobsReadiness = DurableSaveJobs.readiness.value
     private var visibleEffect: Job? = null
     private var lastSelectionActive: Boolean? = null
@@ -169,14 +161,14 @@ internal class NativeLibraryController(
         }
         scope.launch {
             DurableSaveJobs.state.collect { jobs ->
-                val completed = durableSaveCompletionNeedsCatalogRefresh(pendingSaves, jobs, visibleRecordingIdentities)
+                val completed = durableSaveCompletionNeedsCatalogRefresh(pendingSaves, jobs, publication.identities)
                 pendingSaves = jobs
                 val outputs = pendingSaveOutputIdentities(jobs)
                 if (outputs != pendingOutputIdentities) {
                     pendingOutputIdentities = outputs
-                    visibleDirty = true
+                    publication.markVisible()
                 }
-                pendingItemsDirty = true
+                publication.markPrefix()
                 invalidate()
                 if (completed && input.active) refresh()
             }
@@ -184,7 +176,7 @@ internal class NativeLibraryController(
         scope.launch {
             DurableSaveJobs.readiness.collect {
                 saveJobsReadiness = it
-                pendingItemsDirty = true
+                publication.markPrefix()
                 invalidate()
             }
         }
@@ -215,10 +207,10 @@ internal class NativeLibraryController(
             changed()
         }
     }
-    private fun visibleChanged() { visibleDirty = true; invalidate() }
+    private fun visibleChanged() { publication.markVisible(); invalidate() }
     fun dateFormattingChanged() {
         if (closed) return
-        dateHeadersDirty = true
+        publication.markDates()
         invalidate()
     }
     private fun invalidate() {
@@ -229,7 +221,7 @@ internal class NativeLibraryController(
 
     /** Publish retained rows or the actual loading state before the first attached draw. */
     fun publishInitialPresentation() {
-        if (closed || lastVisible != null || !deliveryPosted) return
+        if (closed || publication.visible != null || !deliveryPosted) return
         main.removeCallbacks(delivery)
         delivery.run()
     }
@@ -358,26 +350,11 @@ internal class NativeLibraryController(
     }
 
     private fun deliver() {
-        val visible = if (visibleDirty || lastVisible == null) {
-            visibleDirty = false
-            // One snapshot pass. Acknowledgement still sees rows hidden by active jobs.
-            val rows = ArrayList<RecordingEntity>(recordings.size)
-            visibleRecordingIdentities = buildMap(recordings.size) {
-                for (row in recordings) {
-                    if (row.id in pendingDeletions) continue
-                    put(row.id, row.fileIdentity)
-                    if (pendingOutputIdentities.isEmpty() || !recordingOwnedByPendingSave(row, pendingOutputIdentities))
-                        rows.add(row)
-                }
-            }
-            rows
-        } else checkNotNull(lastVisible)
-        if (visible != lastVisible) {
-            val previous = lastVisible
-            lastVisible = visible
-            dateHeadersDirty = true
+        val visible = publication.display(recordings, pendingDeletions.keys, pendingOutputIdentities)
+        val previous = publication.visible
+        if (publication.installVisible(visible)) {
             reconcileCatalog(previous, visible)
-            pendingItemsDirty = true
+            publication.markPrefix()
             visibleEffect?.cancel()
             val callback = input.callbacks.onVisibleRecordingsChanged
             visibleEffect = scope.launch { callback(visible) }
@@ -386,19 +363,14 @@ internal class NativeLibraryController(
         deliverPlaybackRequest()
         if (closed) return
         if (catalog and 32 != 0) restorePlayingRecordingOnOpen(visible)
-        if (dateHeadersDirty) {
-            dateHeadersDirty = false
-            finishedListItems = buildLibraryListItems(context, visible)
-            pendingItemsDirty = true
-        }
-        if (pendingItemsDirty) {
-            pendingItemsDirty = false
-            val pendingItems = libraryPrefix(pendingSaves, visibleRecordingIdentities, saveJobsReadiness,
+        publication.updateDates(context, visible)
+        if (publication.takePrefix()) {
+            val pendingItems = libraryPrefix(pendingSaves, publication.identities, saveJobsReadiness,
                 if (loadFailed) resources.getString(R.string.recordings_refresh_failed) else null, resources)
-            lastListItems = LibraryListSnapshot.publish(lastListItems, pendingItems, finishedListItems)
-            DurableSaveJobs.acknowledgePublished(visibleRecordingIdentities)
+            publication.publishPrefix(pendingItems)
+            DurableSaveJobs.acknowledgePublished(publication.identities)
         }
-        val selection = selectionSnapshot ?: RecordingIdSnapshot(selectedIds.keys).also { selectionSnapshot = it }
+        val selection = selectedIds.snapshot()
         val selected = selection.isNotEmpty()
         if (lastSelectionActive != selected) {
             lastSelectionActive = selected
@@ -420,7 +392,7 @@ internal class NativeLibraryController(
             deletionState.trashFacts(checkingDeletionConsent, awaitingDeletionPrompt) or
             (if (automaticPlaybackOwner != null && expandedRecordingOwner === automaticPlaybackOwner) 128 else 0))
         publish(NativeLibraryPresentation(
-            list = LibraryNativeListState(lastListItems, selection, selected,
+            list = LibraryNativeListState(publication.list, selection, selected,
                 activeMutationRecordingIds, localTrimBusyIds, expandedRecordingOwner,
                 trimRequestRecordingId, input.active, infoRecording?.id, renameRecording?.id, playingRecording,
                 waveformReadAllowed = plan and 8 != 0),
@@ -665,10 +637,10 @@ internal class NativeLibraryController(
             id ?: return null
             val old = previousRows.lastOrNull { it.id == id } ?: return null
             val next = current[id] ?: return null
-            return id.takeIf { sameRecordingActionTarget(old, next) }
+            return id.takeIf { LibraryCatalogPlan.repair(old, next) == 2 }
         }
         fun updated(old: RecordingEntity?): RecordingEntity? =
-            old?.let { current[it.id]?.takeIf { next -> sameRecordingActionTarget(old, next) } }
+            old?.let { current[it.id]?.takeIf { next -> LibraryCatalogPlan.repair(old, next) == 2 } }
 
         contextMenuRecordingId = retained(contextMenuRecordingId)
         renameRecording = updated(renameRecording)
@@ -681,7 +653,7 @@ internal class NativeLibraryController(
     private fun stepCatalog(event: Int): Boolean {
         val plan = LibraryRouter.route(0x4c530009, (event shl 9) or catalog)
         catalog = plan and 511
-        if (plan and 1024 != 0) pendingItemsDirty = true
+        if (plan and 1024 != 0) publication.markPrefix()
         if (plan and 512 != 0) invalidate()
         return plan and 2048 != 0
     }

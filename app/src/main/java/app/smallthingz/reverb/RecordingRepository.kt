@@ -131,11 +131,11 @@ object RecordingRepository {
         // change belongs to its next refresh, not a different failure classification mid-scan.
         val configuredTreeUri = getConfiguredExportTreeUri(context)
         val configuredDirectoryId = getOutputDirectoryId(context, configuredTreeUri)
-        val observedWaveformRevisions = if (includeWaveforms) mutableMapOf<String, String>() else null
-        val directoryReads = syncRecoverableDirectories(context, configuredTreeUri, observedWaveformRevisions)
+        val observedWaveformRows = if (includeWaveforms) mutableMapOf<String, RecordingWaveformObservation>() else null
+        val directoryReads = syncRecoverableDirectories(context, configuredTreeUri, observedWaveformRows)
         // A failed whole-directory read cannot grant individual missing probes authority to
         // forget that directory's known rows. Successful scopes already reconciled their rows.
-        updateMissingStatesLocked(context, directoryReads.keys, observedWaveformRevisions)
+        updateMissingStatesLocked(context, directoryReads.keys, observedWaveformRows)
         if (directoryReads[configuredDirectoryId] != true) {
             // Other successful imports are already durable. Surface the selected-folder failure
             // so Library keeps known rows and offers Retry instead of reporting a fresh empty scan.
@@ -148,16 +148,7 @@ object RecordingRepository {
             pending,
             pendingOutputCleanupIds(context),
         ))
-        if (observedWaveformRevisions == null) return visible
-        return visible.map { recording ->
-            if ((recording.waveformData.isNotEmpty() || recording.waveformRevision.isNotEmpty()) &&
-                observedWaveformRevisions[recording.id] != recording.waveformRevision
-            ) {
-                recording.copy(waveformData = "", waveformRevision = "")
-            } else {
-                recording
-            }
-        }
+        return if (observedWaveformRows == null) visible else retainObservedRecordingWaveforms(visible, observedWaveformRows)
     }
 
     /**
@@ -1070,7 +1061,7 @@ object RecordingRepository {
     private suspend fun syncRecoverableDirectories(
         context: Context,
         configuredTreeUri: Uri?,
-        observedWaveformRevisions: MutableMap<String, String>?,
+        observedWaveformRows: MutableMap<String, RecordingWaveformObservation>?,
     ): Map<String, Boolean> {
         runCatching { recoverPendingFileCopyPublications(context) }
             .onFailure { Log.w("RecordingRepository", "Unable to recover FILE copy publications", it) }
@@ -1099,7 +1090,7 @@ object RecordingRepository {
 
         for ((directoryId, treeUri) in directoryUris) {
             directoryReads[directoryId] = syncObservedDirectory(
-                context, directoryId, observedWaveformRevisions,
+                context, directoryId, observedWaveformRows,
             ) { known ->
                 listOutputDirectoryRecordings(context, treeUri, known)
             }
@@ -1110,7 +1101,7 @@ object RecordingRepository {
         val legacyDirectoryId = getSavedRecordingsDirectory(context).absolutePath
         if (legacyDirectoryId !in directoryUris.keys) {
             directoryReads[legacyDirectoryId] = syncObservedDirectory(
-                context, legacyDirectoryId, observedWaveformRevisions,
+                context, legacyDirectoryId, observedWaveformRows,
             ) { known ->
                 listLegacyAppStorageRecordings(context, known)
             }
@@ -1184,7 +1175,7 @@ object RecordingRepository {
     private suspend fun syncObservedDirectory(
         context: Context,
         directoryId: String,
-        observedWaveformRevisions: MutableMap<String, String>?,
+        observedWaveformRows: MutableMap<String, RecordingWaveformObservation>?,
         scan: (Map<String, RecordingEntity>) -> List<RecordingEntity>,
     ): Boolean = try {
         val dao = dao(context)
@@ -1201,10 +1192,10 @@ object RecordingRepository {
         val imported = if (hiddenSources.isEmpty()) scanned else scanned.filterNot { it.id in hiddenSources }
         val nowMillis = System.currentTimeMillis()
         // Publish proof only after this entire directory reconciliation succeeds.
-        val directoryWaveformRevisions = observedWaveformRevisions?.let { mutableMapOf<String, String>() }
+        val directoryWaveformRows = observedWaveformRows?.let { mutableMapOf<String, RecordingWaveformObservation>() }
         val updates = catalogDirectoryUpdates(existingById, existing, imported, hiddenSources, nowMillis,
-            onObserved = { recordObservedWaveformRevision(it, directoryWaveformRevisions) },
-            onGap = { reconcileRecordingAssetState(context, it, nowMillis, directoryWaveformRevisions) })
+            onObserved = { recordObservedWaveformRow(it, directoryWaveformRows) },
+            onGap = { reconcileRecordingAssetState(context, it, nowMillis, directoryWaveformRows) })
 
         if (publication != null) {
             FileCopyPublications.catalogCommit(context, publication, copies) {
@@ -1218,7 +1209,7 @@ object RecordingRepository {
                 }
             }
         } else dao.applyChanges(updates, emptyList())
-        if (directoryWaveformRevisions != null) observedWaveformRevisions.putAll(directoryWaveformRevisions)
+        if (directoryWaveformRows != null) observedWaveformRows.putAll(directoryWaveformRows)
         true
     } catch (error: Exception) {
         // A changed publication revision is an uncertain scan, never an empty directory.
@@ -1231,35 +1222,34 @@ object RecordingRepository {
         context: Context,
         recording: RecordingEntity,
         nowMillis: Long,
-        observedWaveformRevisions: MutableMap<String, String>?,
+        observedWaveformRows: MutableMap<String, RecordingWaveformObservation>?,
     ): RecordingEntity = observedCatalogState(recording, selectedRecordingAssetState(context, recording), nowMillis) {
-        recordObservedWaveformRevision(it, observedWaveformRevisions)
+        recordObservedWaveformRow(it, observedWaveformRows)
     }
 
     private suspend fun updateMissingStatesLocked(
         context: Context,
         skipDirectoryIds: Set<String>,
-        observedWaveformRevisions: MutableMap<String, String>?,
+        observedWaveformRows: MutableMap<String, RecordingWaveformObservation>?,
     ) {
         val dao = dao(context)
         val unreconciled = dao.listOutsideDirectories(skipDirectoryIds)
         val nowMillis = System.currentTimeMillis()
         val updates = mutableListOf<RecordingEntity>()
         unreconciled.forEach { recording ->
-            val updated = reconcileRecordingAssetState(context, recording, nowMillis, observedWaveformRevisions)
+            val updated = reconcileRecordingAssetState(context, recording, nowMillis, observedWaveformRows)
             if (updated != recording) updates += updated
         }
         dao.applyChanges(updates, emptyList())
     }
 
-    private fun recordObservedWaveformRevision(
+    private fun recordObservedWaveformRow(
         recording: RecordingEntity,
-        observedWaveformRevisions: MutableMap<String, String>?,
+        observedWaveformRows: MutableMap<String, RecordingWaveformObservation>?,
     ) {
-        if (observedWaveformRevisions == null) return
+        if (observedWaveformRows == null) return
         if (recording.waveformData.isEmpty() && recording.waveformRevision.isEmpty()) return
-        val revision = recordingWaveformRevision(recording)
-        if (revision.isNotEmpty()) observedWaveformRevisions[recording.id] = revision
+        if (recording.fileIdentity.isNotBlank()) observedWaveformRows[recording.id] = RecordingWaveformObservation(recording)
     }
 
     private fun finishCopiedFileSourceLocked(
@@ -1911,17 +1901,27 @@ internal fun recordingFileCatalogIdentityMatches(previous: String, current: Stri
         else -> false
     }
 
-private fun catalogRelationship(previous: RecordingEntity, current: RecordingEntity): Int {
+/** Read-only facts shared with Library reconciliation. No view or transaction authority is returned. */
+internal fun recordingActionFacts(previous: RecordingEntity, current: RecordingEntity): Int {
     if (previous.id != current.id || previous.storageType != current.storageType) return 0
     val file = current.storageType == RecordingStorageType.FILE
     val before = previous.fileIdentity.isNotBlank()
     val after = current.fileIdentity.isNotBlank()
     val proof = before && after && if (file) recordingFileCatalogIdentityMatches(previous.fileIdentity, current.fileIdentity)
         else providerRecordingIdentityMatches(previous.fileIdentity, current.fileIdentity)
-    return CatalogWire.project(file, before, after, proof,
-        previous.sizeBytes == current.sizeBytes && previous.durationMillis == current.durationMillis &&
-            previous.startedAtMillis == current.startedAtMillis, previous.missingSinceMillis != null,
-        previous === current, previous.waveformData.isNotEmpty(), previous.waveformRevision.isNotEmpty())
+    val metadata = previous.sizeBytes == current.sizeBytes && previous.durationMillis == current.durationMillis &&
+        previous.startedAtMillis == current.startedAtMillis
+    return 16 or (if (before) 1 else 0) or (if (after) 2 else 0) or
+        (if (proof) 4 else 0) or (if (metadata) 8 else 0)
+}
+
+private fun catalogRelationship(previous: RecordingEntity, current: RecordingEntity): Int {
+    val facts = recordingActionFacts(previous, current)
+    if (facts == 0) return 0
+    return CatalogWire.project(current.storageType == RecordingStorageType.FILE,
+        facts and 1 != 0, facts and 2 != 0, facts and 4 != 0, facts and 8 != 0,
+        previous.missingSinceMillis != null, previous === current, previous.waveformData.isNotEmpty(),
+        previous.waveformRevision.isNotEmpty())
 }
 
 internal fun sameRecordingActionTarget(previous: RecordingEntity, current: RecordingEntity): Boolean =

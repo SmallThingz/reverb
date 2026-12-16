@@ -46,6 +46,34 @@ class NativeLibraryControllerLifetimeTest {
         }
     }
 
+    @Test fun aReentrantExpansionReplacesTheCurrentOwnerWithoutReacquiringTheOldToken() {
+        val first = file.copy(id = "/synthetic/library-catalog-first.wav")
+        val second = file.copy(id = "/synthetic/library-catalog-second.wav")
+        Fixture(true).use { f ->
+            f.owner.activate(first)
+            f.owner.publishInitialPresentation()
+            val original = checkNotNull(f.latest?.list?.expandedOwner)
+            val refreshed = first.copy(displayName = "metadata updated.wav")
+            val incoming = LibraryTargets(listOf(refreshed, second), emptySet())
+            f.owner.reconcileTransientRecordings(listOf(first, second), incoming)
+            assertTrue(f.owner.isCurrentPlaybackOwner(original))
+
+            f.onExpanded = { active ->
+                if (active) {
+                    f.onExpanded = {}
+                    f.owner.activate(second)
+                }
+            }
+            f.owner.reconcileTransientRecordings(listOf(first, second), incoming)
+            assertFalse(f.owner.isCurrentPlaybackOwner(original))
+            (f.field("delivery") as Runnable).run()
+            val replacement = checkNotNull(f.latest?.list?.expandedOwner)
+            assertNotSame(original, replacement)
+            assertEquals(second.id, replacement.recordingId)
+            assertTrue(f.owner.isCurrentPlaybackOwner(replacement))
+        }
+    }
+
     private fun partition(batch: List<RecordingEntity>): RecordingDeletionPlan {
         val (prompt, undo) = batch.partition { it == foreign }
         return RecordingDeletionPlan(undo, prompt.map {
@@ -401,11 +429,13 @@ class NativeLibraryControllerLifetimeTest {
             override fun dispatch(context: CoroutineContext, block: Runnable) { scheduled++; onDispatch(block) }
         })
         var onUi: (String) -> Unit = {}
+        var onExpanded: (Boolean) -> Unit = {}
         var publications = 0
         var latest: NativeLibraryPresentation? = null
         val receipt = CompletableDeferred<RecordingDeletionBatchResult>() // Independent process lifetime.
         val handoffs = mutableListOf<List<RecordingEntity>>()
         val callbacks = NativeLibraryCallbacks(
+            onExpandedRecordingActiveChange = { onExpanded(it) },
             onVisibleRecordingsChanged = { onUi("visible") },
             onUndoVisibleChange = { onUi("undo") },
             onParentRefreshRequested = { onUi("refresh") },
@@ -420,6 +450,7 @@ class NativeLibraryControllerLifetimeTest {
             .apply { isAccessible = true }.get(owner)
         override fun close() {
             onUi = {}
+            onExpanded = {}
             try { owner.close() } finally { parent.cancel(); receipt.cancel() }
         }
     }

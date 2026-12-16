@@ -47,6 +47,8 @@ fn inner_failure_releases_outer_and_readers_never_commit() {
 
 #[path = "../../main/rust/utf16.rs"]
 mod utf16;
+#[path = "../../main/rust/waveform.rs"]
+mod waveform;
 #[path = "../../main/rust/journal_wire.rs"]
 mod journal_wire;
 
@@ -102,6 +104,8 @@ fn cleanup_size_has_no_platform_fallback_or_signed_narrowing() {
     }
 }
 
+#[path = "../../main/rust/pcm_reference.rs"]
+mod pcm_reference;
 #[path = "../../main/rust/save_manifest.rs"]
 mod save_manifest;
 

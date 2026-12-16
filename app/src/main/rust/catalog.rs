@@ -26,16 +26,20 @@ extern "system" fn project(
     waveform: u8,
     revision: u8,
 ) -> i32 {
+    let action = reverb_ui::library_catalog::same_action(old != 0, new != 0, proof != 0, metadata != 0);
     let mut policy = match (old != 0, new != 0) {
-        (true, true) if proof != 0 => SAME_ASSET | SAME_ACTION | KEEP_METADATA,
+        (true, true) if action => SAME_ASSET | KEEP_METADATA,
         (true, true) => 0,
-        (false, false) if metadata != 0 => SAME_ASSET | SAME_ACTION | KEEP_METADATA,
+        (false, false) if action => SAME_ASSET | KEEP_METADATA,
         (false, _) => SAME_ASSET | KEEP_METADATA, // bootstrap
         (true, false) if file != 0 => SAME_ASSET | KEEP_METADATA, // transient stat failure
         (true, false) => KEEP_METADATA,           // provider cannot prove the previous revision
     };
-    if policy & SAME_ACTION != 0 && waveform != 0 && revision != 0 {
-        policy |= CHECK_WAVEFORM;
+    if action {
+        policy |= SAME_ACTION;
+        if waveform != 0 && revision != 0 {
+            policy |= CHECK_WAVEFORM;
+        }
     }
     if missing == 0 && policy & KEEP_METADATA != 0 {
         policy |= KEEP_SEEN;
@@ -524,4 +528,32 @@ unsafe extern "system" fn preserve(
         let completed = (j.call_int_a)(env, callback, method, args.as_ptr());
         (j.exception_check)(env) == 0 && completed == 1
     }) as u8
+}
+
+#[test]
+fn shared_action_projection_preserves_all_previous_catalog_bits() {
+    for facts in 0..512u32 {
+        let bit = |i: u32| ((facts >> i) & 1) as u8;
+        let (file, old, new, proof, metadata, missing, same_row, waveform, revision) =
+            (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6), bit(7), bit(8));
+        let mut reference = match (old != 0, new != 0) {
+            (true, true) if proof != 0 => SAME_ASSET | SAME_ACTION | KEEP_METADATA,
+            (true, true) => 0,
+            (false, false) if metadata != 0 => SAME_ASSET | SAME_ACTION | KEEP_METADATA,
+            (false, _) => SAME_ASSET | KEEP_METADATA,
+            (true, false) if file != 0 => SAME_ASSET | KEEP_METADATA,
+            (true, false) => KEEP_METADATA,
+        };
+        if reference & SAME_ACTION != 0 && waveform != 0 && revision != 0 {
+            reference |= CHECK_WAVEFORM;
+        }
+        if missing == 0 && reference & KEEP_METADATA != 0 {
+            reference |= KEEP_SEEN;
+            if same_row != 0 && ((waveform == 0 && revision == 0) || reference & CHECK_WAVEFORM != 0) {
+                reference |= REUSE_ROW;
+            }
+        }
+        assert_eq!(reference, project(core::ptr::null_mut(), core::ptr::null_mut(),
+            file, old, new, proof, metadata, missing, same_row, waveform, revision));
+    }
 }

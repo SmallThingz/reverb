@@ -224,3 +224,16 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_infoPathText
         }).flatten()
     }).flatten().unwrap_or(core::ptr::null_mut())
 }
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_catalogPlans(
+    env: Env, _: Object,
+) -> Object {
+    let data = &reverb_ui::library_catalog::PLANS;
+    let table = &**env;
+    let result = (table.new_byte_array)(env, data.len() as i32);
+    if !result.is_null() {
+        (table.set_byte_region)(env, result, 0, data.len() as i32, data.as_ptr().cast());
+    }
+    result
+}

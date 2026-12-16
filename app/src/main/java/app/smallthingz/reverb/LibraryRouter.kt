@@ -22,6 +22,7 @@ internal object LibraryRouter {
     external fun calibrationSpectrum(peaks: FloatArray, rate: Int, facts: Int): Int
     external fun focusCandidates(rectangles: FloatArray, count: Int, mode: Int): Int
     external fun route(gesture: Int, flags: Int): Int
+    external fun catalogPlans(): ByteArray
     external fun infoPathPlan(file: Boolean, input: String, root: String): Long
     external fun infoPathText(kind: Int, start: Int, input: String, label: String): String?
     external fun firstRunPages(previous: Int, current: Int): Int
@@ -45,6 +46,15 @@ internal object LibraryRouter {
     external fun reveal(begin: Boolean, matches: Boolean, current: Boolean, suppressed: Boolean): Int
 
     external fun waveformValid(data: String): Boolean
+    external fun waveformRevision(storage: Int, identity: String, size: Long, duration: Long): String?
+    external fun waveformProof(
+        storage: Int, identity: String, size: Long, duration: Long, revision: String, data: String?,
+    ): Boolean
+    external fun waveformRebind(
+        storage: Int, identity: String, size: Long, duration: Long, revision: String, data: String,
+        targetStorage: Int, targetIdentity: String, targetSize: Long, targetDuration: Long,
+    ): String?
+    external fun waveformProofs(geometry: LongArray, rows: Int, text: String): Long
     external fun waveformEncode(values: FloatArray): String?
     external fun waveformDecode(data: String, overview: FloatArray?): FloatArray?
     external fun waveformCoarse(values: FloatArray): FloatArray

@@ -15,48 +15,99 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 
-// Version 2 replaces FLAC envelopes produced by the former single-probe sampler.
-private const val RECORDING_WAVEFORM_CACHE_VERSION = 2
-
-internal fun recordingWaveformRevision(recording: RecordingEntity): String {
-    val identity = recording.fileIdentity.takeIf { it.isNotBlank() } ?: return ""
-    return buildString {
-        append(RECORDING_WAVEFORM_CACHE_VERSION)
-        append('|')
-        append(recording.storageType.storageCode.toInt())
-        append('|')
-        append(identity)
-        append('|')
-        append(recording.sizeBytes)
-        append('|')
-        append(recording.durationMillis)
-    }
-}
+internal fun recordingWaveformRevision(recording: RecordingEntity): String =
+    if (recording.fileIdentity.isEmpty()) "" else LibraryRouter.waveformRevision(
+        recording.storageType.storageCode.toInt(), recording.fileIdentity, recording.sizeBytes, recording.durationMillis,
+    ).orEmpty()
 
 internal fun isValidRecordingWaveformCache(
     recording: RecordingEntity,
     waveformData: String,
     waveformRevision: String,
-): Boolean {
-    val expectedRevision = recordingWaveformRevision(recording)
-    return recording.missingSinceMillis == null &&
-        expectedRevision.isNotBlank() &&
-        waveformRevision == expectedRevision &&
-        isValidRecordingWaveformData(waveformData)
-}
+): Boolean = recording.missingSinceMillis == null && waveformRevision.isNotEmpty() && waveformData.isNotEmpty() &&
+    LibraryRouter.waveformProof(recording.storageType.storageCode.toInt(), recording.fileIdentity, recording.sizeBytes,
+        recording.durationMillis, waveformRevision, waveformData)
 
 internal fun rebindRecordingWaveformCache(
     source: RecordingEntity,
     target: RecordingEntity,
 ): RecordingEntity {
-    val revision = recordingWaveformRevision(target)
-    val data = source.waveformData
-    val keep = revision.isNotBlank() &&
-        isValidRecordingWaveformCache(source, data, source.waveformRevision)
-    return target.copy(
-        waveformData = if (keep) data else "",
-        waveformRevision = if (keep) revision else "",
-    )
+    val revision = if (source.missingSinceMillis == null && source.waveformRevision.isNotEmpty() &&
+        source.waveformData.isNotEmpty() && target.fileIdentity.isNotEmpty()) {
+        LibraryRouter.waveformRebind(source.storageType.storageCode.toInt(), source.fileIdentity, source.sizeBytes,
+            source.durationMillis, source.waveformRevision, source.waveformData, target.storageType.storageCode.toInt(),
+            target.fileIdentity, target.sizeBytes, target.durationMillis)
+    } else null
+    return target.copy(waveformData = if (revision != null) source.waveformData else "", waveformRevision = revision.orEmpty())
+}
+
+/** Immutable facts from the exact completed observation, not a retained waveform or row. */
+internal class RecordingWaveformObservation(recording: RecordingEntity) {
+    val storage = recording.storageType.storageCode.toInt()
+    val identity = recording.fileIdentity
+    val size = recording.sizeBytes
+    val duration = recording.durationMillis
+}
+
+/** Reconcile detached catalog observations, never decoded audio or provider effects. */
+internal fun retainObservedRecordingWaveforms(
+    visible: List<RecordingEntity>,
+    observed: Map<String, RecordingWaveformObservation>,
+): List<RecordingEntity> {
+    var output: MutableList<RecordingEntity>? = null
+    fun clear(index: Int) {
+        val result = output ?: visible.toMutableList().also { output = it }
+        result[index] = visible[index].copy(waveformData = "", waveformRevision = "")
+    }
+
+    val rows = 32
+    val units = 8192
+    var tile: LongArray? = null
+    var text: StringBuilder? = null
+    var positions: IntArray? = null
+    var count = 0
+    fun flush() {
+        if (count == 0) return
+        val frame = checkNotNull(tile)
+        val names = checkNotNull(text)
+        val keep = LibraryRouter.waveformProofs(frame, count, names.toString())
+        check(keep >= 0L) { "Invalid recording waveform observation tile" }
+        val indices = checkNotNull(positions)
+        for (row in 0 until count) if (keep and (1L shl row) == 0L) clear(indices[row])
+        count = 0
+        names.setLength(0)
+    }
+
+    visible.forEachIndexed { index, recording ->
+        if (recording.waveformData.isEmpty() && recording.waveformRevision.isEmpty()) return@forEachIndexed
+        val proof = observed[recording.id]
+        if (proof == null || recording.waveformRevision.isEmpty()) {
+            clear(index)
+            return@forEachIndexed
+        }
+        val id = proof.identity
+        val revision = recording.waveformRevision
+        val storage = proof.storage
+        if (id.length > units - revision.length) {
+            // Never clip a legacy opaque identity or grow the common scratch for it.
+            if (!LibraryRouter.waveformProof(storage, id, proof.size, proof.duration, revision, null)) clear(index)
+            return@forEachIndexed
+        }
+        val frame = tile ?: LongArray(rows * 5).also { tile = it }
+        val names = text ?: StringBuilder().also { text = it }
+        if (count == rows || names.length > units - id.length - revision.length) flush()
+        val indices = positions ?: IntArray(rows).also { positions = it }
+        indices[count] = index
+        val at = 5 * count++
+        frame[at] = storage.toLong()
+        frame[at + 1] = proof.size
+        frame[at + 2] = proof.duration
+        frame[at + 3] = id.length.toLong()
+        frame[at + 4] = revision.length.toLong()
+        names.append(id).append(revision)
+    }
+    flush()
+    return output ?: visible
 }
 
 internal fun encodeRecordingWaveform(values: FloatArray): String = LibraryRouter.waveformEncode(values).orEmpty()
