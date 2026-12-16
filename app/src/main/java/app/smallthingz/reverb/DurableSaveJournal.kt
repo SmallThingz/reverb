@@ -1,5 +1,7 @@
 package app.smallthingz.reverb
 
+import app.smallthingz.reverb.DurablePinProgram.Effect as Pin
+import app.smallthingz.reverb.DurablePinProgram.Operation as Publication
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -113,40 +115,55 @@ internal class DurableSaveJournal(
     data class DirectoryReservation(val directory: File, val directoryIdentity: String, val rootIdentity: String)
 
     fun createDirectory(id: String, onReserved: (DirectoryReservation) -> Unit = {}): File {
-        if (storagePathState(root) == StoragePathState.MISSING) {
-            if (!root.mkdir()) throw IOException("Cannot create save journal")
-            directorySync(root.parentFile ?: throw IOException("Missing journal parent"))
+        lateinit var rootIdentity: String
+        lateinit var directory: File
+        DurablePinProgram.run(Publication.RESERVE) { op, _ ->
+            when (op) {
+                Pin.ROOT_MISSING -> return@run if (storagePathState(root) == StoragePathState.MISSING) 1 else 0
+                Pin.CREATE_ROOT -> if (!root.mkdir()) throw IOException("Cannot create save journal")
+                Pin.ROOT_IDENTITY -> { rootIdentity = requireDirectory(root) }
+                Pin.FORCE_PARENT -> directorySync(root.parentFile ?: throw IOException("Missing journal parent"))
+                Pin.CHECK_CAPACITY -> if (rootEntries().size >= MAX_JOBS) throw IOException("Too many pending saves")
+                Pin.RESOLVE_DIRECTORY -> { directory = this.directory(id) }
+                Pin.EXCLUSIVE_MKDIR -> if (!directory.mkdir()) throw IOException("Cannot reserve save identity")
+                Pin.RETURN_RESERVATION -> onReserved(DirectoryReservation(directory, requireDirectory(directory), rootIdentity))
+                Pin.FORCE_ROOT -> directorySync(root)
+                else -> error("Invalid save-directory reservation effect")
+            }
+            1
         }
-        val rootIdentity = requireDirectory(root)
-        directorySync(root.parentFile ?: throw IOException("Missing journal parent"))
-        val children = rootEntries()
-        if (children.size >= MAX_JOBS) throw IOException("Too many pending saves")
-        val directory = directory(id)
-        if (!directory.mkdir()) throw IOException("Cannot reserve save identity")
-        onReserved(DirectoryReservation(directory, requireDirectory(directory), rootIdentity))
-        directorySync(root)
         return directory
     }
 
     /** Only the current admission's observed exclusive mkdir authorizes this caught-failure cleanup. */
     fun abandonEmptyReservation(reservation: DirectoryReservation) {
         val directory = reservation.directory
-        if (directory(directory.name) != directory ||
-            !fileIdentityMatches(reservation.rootIdentity, requireDirectory(root))) {
-            throw IOException("Save reservation parent changed")
+        DurablePinProgram.run(Publication.ABANDON) { op, _ ->
+            when (op) {
+                Pin.CHECK_RESERVATION_PATH -> if (this.directory(directory.name) != directory) {
+                    throw IOException("Save reservation parent changed")
+                }
+                Pin.CHECK_RESERVATION_ROOT -> if (!fileIdentityMatches(reservation.rootIdentity, requireDirectory(root))) {
+                    throw IOException("Save reservation parent changed")
+                }
+                Pin.CHECK_RESERVATION_DIRECTORY -> if (!fileIdentityMatches(reservation.directoryIdentity, requireDirectory(directory))) {
+                    throw IOException("Save reservation directory changed")
+                }
+                Pin.CHECK_EMPTY -> if (Files.newDirectoryStream(directory.toPath()).use { it.iterator().hasNext() }) {
+                    throw IOException("Save reservation contains recovery evidence")
+                }
+                Pin.REPEAT_DIRECTORY_IDENTITY -> if (!fileIdentityMatches(reservation.directoryIdentity, requireDirectory(directory))) {
+                    throw IOException("Save reservation changed before retirement")
+                }
+                Pin.REPEAT_ROOT_IDENTITY -> if (!fileIdentityMatches(reservation.rootIdentity, requireDirectory(root))) {
+                    throw IOException("Save reservation changed before retirement")
+                }
+                Pin.REMOVE_DIRECTORY -> Files.delete(directory.toPath())
+                Pin.FORCE_ROOT -> directorySync(root)
+                else -> error("Invalid save-directory abandonment effect")
+            }
+            1
         }
-        if (!fileIdentityMatches(reservation.directoryIdentity, requireDirectory(directory))) {
-            throw IOException("Save reservation directory changed")
-        }
-        if (Files.newDirectoryStream(directory.toPath()).use { it.iterator().hasNext() }) {
-            throw IOException("Save reservation contains recovery evidence")
-        }
-        if (!fileIdentityMatches(reservation.directoryIdentity, requireDirectory(directory)) ||
-            !fileIdentityMatches(reservation.rootIdentity, requireDirectory(root))) {
-            throw IOException("Save reservation changed before retirement")
-        }
-        Files.delete(directory.toPath())
-        directorySync(root)
     }
 
     fun write(record: DurableSaveRecord) {

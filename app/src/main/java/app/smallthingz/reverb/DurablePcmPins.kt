@@ -4,6 +4,8 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import app.smallthingz.reverb.DurablePinProgram.Effect as Pin
+import app.smallthingz.reverb.DurablePinProgram.Operation as Publication
 import smallthingz.ui.util.closePreservingPrimaryFailure
 
 import java.io.File
@@ -79,76 +81,129 @@ internal object DurablePcmPins {
         val snapshot = Snapshot(source, proofs)
         beforeLinks(snapshot)
         for ((refsRoot, batch) in proofs.groupBy { referenceRoot(checkedSourcePath(it.sourcePath)) }) {
-            val marker = DurablePcmBatchReferences.file(refsRoot, directory.name)
-            val temporary = File(refsRoot, marker.name + ".pending")
-            val payload = DurablePcmBatchReferences.encode(directory.name, batch)
-            for (proof in batch) synchronized(mutationLock) {
-                if (!sameFileObjectAcrossRename(proof.identity, identityResolver(checkedSourcePath(proof.sourcePath)))) {
-                    throw IOException("Save source changed before referencing")
-                }
-            }
-            val publication = synchronized(mutationLock) {
-                validateBatchSourceAuthority(directory, batch)
-                // Directory ctime can collide across creates. Retire any old permissive
-                // membership before setup, including failures before live registration.
-                referenceRootChecks.remove(refsRoot.absolutePath)
-                ensureDirectory(refsRoot)
-                if (storagePathState(marker) != StoragePathState.MISSING) throw IOException("PCM reference already exists")
-                if (temporary.absolutePath in livePublications) throw IOException("PCM reference publication already active")
-                Files.createFile(temporary.toPath())
-                val created = resolveFileIdentity(temporary)
-                val output = RandomAccessFile(temporary, "rw")
-                try {
-                    if (!descriptorMatches(created, output.fd) || output.length() != 0L) {
-                        throw IOException("PCM reference candidate changed")
-                    }
-                    LivePublication(created, resolveDirectoryIdentity(refsRoot), directory, batch.first(),
-                        batch.mapTo(HashSet()) { it.sourcePath }, output).also {
-                        livePublications[temporary.absolutePath] = it
-                    }
-                } catch (failure: Throwable) {
-                    closePreservingPrimaryFailure(failure, output::close)
-                    throw failure
-                }
-            }
-            // The descriptor-bound live writer owns immutable membership. Until it retires,
-            // unrelated capture chunks need not be blocked by this partial marker.
-            try {
-                publication.output.use { output ->
-                    output.write(payload)
-                    syncFile(output.fd)
-                    val writtenIdentity = resolveFileIdentity(temporary)
-                    if (!sameFileObjectAcrossRename(publication.identity, writtenIdentity) ||
-                        !descriptorMatches(writtenIdentity, output.fd)) throw IOException("PCM reference changed")
-                    synchronized(mutationLock) {
-                        if (storagePathState(marker) != StoragePathState.MISSING) throw IOException("PCM reference already exists")
-                        Files.move(temporary.toPath(), marker.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                        if (!sameFileObjectAcrossRename(writtenIdentity, resolveFileIdentity(marker)) ||
-                            DurablePcmBatchReferences.read(marker, descriptorMatches, useCache = false) != batch.associateBy { it.sourcePath }) {
-                            throw IOException("PCM reference publication changed")
-                        }
-                        validateBatchSourceAuthority(directory, batch)
-                    }
-                }
-            } finally {
-                synchronized(mutationLock) {
-                    if (livePublications[temporary.absolutePath] === publication) livePublications.remove(temporary.absolutePath)
-                }
-            }
-            // The live range lease remains held; do not monopolize the capture mutation
-            // lock while checking a large history's individual object identities.
-            for (proof in batch) synchronized(mutationLock) {
-                if (!sameFileObjectAcrossRename(proof.identity, identityResolver(checkedSourcePath(proof.sourcePath)))) {
-                    throw IOException("Save source changed while being referenced")
-                }
-            }
-            synchronized(mutationLock) { validateSourceAuthority(directory, batch.first()) }
-            syncDirectory(refsRoot)
-            syncDirectory(requireNotNull(refsRoot.parentFile))
-            // Batch authority already proves one shared chunks directory.
-            syncDirectory(requireNotNull(checkedSourcePath(batch.first().sourcePath).parentFile))
+            BatchPublisher(directory, refsRoot, batch, identityResolver, descriptorMatches, syncFile, syncDirectory).publish()
         }
         return snapshot
+    }
+
+    /** File, descriptor, and lock effects for one store cohort. */
+    private class BatchPublisher(
+        private val directory: File,
+        private val refsRoot: File,
+        private val batch: List<ObjectProof>,
+        private val identityResolver: (File) -> String,
+        private val descriptorMatches: (String, FileDescriptor) -> Boolean,
+        private val syncFile: (FileDescriptor) -> Unit,
+        private val syncDirectory: (File) -> Unit,
+    ) {
+        private val marker = DurablePcmBatchReferences.file(refsRoot, directory.name)
+        private val temporary = File(refsRoot, marker.name + ".pending")
+        private val key = temporary.absolutePath
+        private val prepared = DurablePcmBatchReferences.Prepared.create(directory.name, batch)
+        private lateinit var createdIdentity: String
+        private lateinit var writtenIdentity: String
+        private lateinit var opened: RandomAccessFile
+        private lateinit var live: LivePublication
+
+        fun publish() = DurablePinProgram.run(Publication.BATCH) { op, _ ->
+            when (op) {
+                Pin.CHECK_OLD_OBJECTS -> checkObjects("Save source changed before referencing")
+                Pin.CLAIM -> claim()
+                Pin.WRITE_OWNED -> writeOwned()
+                Pin.UNREGISTER -> synchronized(mutationLock) {
+                    if (livePublications[key] === live) livePublications.remove(key)
+                    Unit
+                }
+                Pin.CHECK_NEW_OBJECTS -> checkObjects("Save source changed while being referenced")
+                Pin.LAST_AUTHORITY -> synchronized(mutationLock) { validateSourceAuthority(directory, batch.first()) }
+                Pin.FORCE_REFS -> syncDirectory(refsRoot)
+                Pin.FORCE_STORE -> syncDirectory(requireNotNull(refsRoot.parentFile))
+                Pin.FORCE_CHUNKS -> syncDirectory(requireNotNull(checkedSourcePath(batch.first().sourcePath).parentFile))
+                else -> error("Invalid PCM batch effect")
+            }
+            1
+        }
+
+        // The owner still holds the range, but capture must be able to proceed
+        // between individual observations, as well as during the file sync.
+        private fun checkObjects(message: String) {
+            for (proof in batch) synchronized(mutationLock) {
+                if (!sameFileObjectAcrossRename(proof.identity, identityResolver(checkedSourcePath(proof.sourcePath)))) {
+                    throw IOException(message)
+                }
+            }
+        }
+
+        private fun requireAbsentMarker() {
+            if (storagePathState(marker) != StoragePathState.MISSING) throw IOException("PCM reference already exists")
+        }
+
+        private fun checkCandidate(ok: Boolean) {
+            if (!ok) throw IOException("PCM reference candidate changed")
+        }
+
+        private fun claim() = synchronized(mutationLock) {
+            DurablePinProgram.run(Publication.CLAIM) { op, failure ->
+                when (op) {
+                    Pin.BATCH_AUTHORITY -> validateBatchSourceAuthority(directory, batch)
+                    Pin.INVALIDATE_MEMBERSHIP -> {
+                        // Ctime can collide across creates, including setup failures.
+                        referenceRootChecks.remove(refsRoot.absolutePath)
+                    }
+                    Pin.ENSURE_REFS -> ensureDirectory(refsRoot)
+                    Pin.MARKER_ABSENT -> requireAbsentMarker()
+                    Pin.PENDING_UNOWNED -> if (key in livePublications) throw IOException("PCM reference publication already active")
+                    Pin.CREATE_PENDING -> Files.createFile(temporary.toPath())
+                    Pin.IDENTIFY_PENDING -> { createdIdentity = resolveFileIdentity(temporary) }
+                    Pin.OPEN_PENDING -> { opened = RandomAccessFile(temporary, "rw") }
+                    Pin.BIND_PENDING_FD -> checkCandidate(descriptorMatches(createdIdentity, opened.fd))
+                    Pin.EMPTY_PENDING -> checkCandidate(opened.length() == 0L)
+                    Pin.INSTALL_OWNER -> {
+                        live = LivePublication(createdIdentity, resolveDirectoryIdentity(refsRoot), directory, batch.first(),
+                            prepared.proofs.keys, opened)
+                        livePublications[key] = live
+                    }
+                    Pin.CLOSE_FAILED_CLAIM -> closePreservingPrimaryFailure(requireNotNull(failure), opened::close)
+                    else -> error("Invalid PCM claim effect")
+                }
+                1
+            }
+        }
+
+        private fun writeOwned() = live.output.use { output ->
+            DurablePinProgram.run(Publication.WRITE) { op, _ ->
+                when (op) {
+                    Pin.WRITE_BYTES -> prepared.writeTo(output)
+                    Pin.FORCE_FILE -> syncFile(output.fd)
+                    Pin.PROVE_WRITTEN -> {
+                        writtenIdentity = resolveFileIdentity(temporary)
+                        if (!sameFileObjectAcrossRename(live.identity, writtenIdentity) ||
+                            !descriptorMatches(writtenIdentity, output.fd)) throw IOException("PCM reference changed")
+                    }
+                    Pin.COMMIT -> commit()
+                    else -> error("Invalid PCM writer effect")
+                }
+                1
+            }
+        }
+
+        private fun commit() = synchronized(mutationLock) {
+            DurablePinProgram.run(Publication.COMMIT) { op, _ ->
+                when (op) {
+                    Pin.MARKER_ABSENT -> requireAbsentMarker()
+                    Pin.RENAME -> Files.move(temporary.toPath(), marker.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    Pin.PROVE_PUBLISHED -> {
+                        if (!sameFileObjectAcrossRename(writtenIdentity, resolveFileIdentity(marker)) ||
+                            DurablePcmBatchReferences.readPublished(marker, descriptorMatches, prepared) != prepared.proofs) {
+                            throw IOException("PCM reference publication changed")
+                        }
+                    }
+                    Pin.BATCH_AUTHORITY -> validateBatchSourceAuthority(directory, batch)
+                    else -> error("Invalid PCM commit effect")
+                }
+                1
+            }
+        }
     }
 
     /** Never persisted or cached as reference-root membership. All access uses mutationLock. */

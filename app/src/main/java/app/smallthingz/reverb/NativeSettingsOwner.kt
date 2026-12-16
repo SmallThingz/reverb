@@ -209,7 +209,8 @@ internal class NativeSettingsOwner(
         val current = state
         val values = current.displayed
         return !settingsTileCapacityDraftChanged(current.baseline, values.snapshot,
-            values.oneShotTimeText, values.loopingTimeText, values.oneShotSizeText, values.loopingSizeText)
+            values.oneShotTimeText, values.loopingTimeText, values.oneShotSizeText, values.loopingSizeText,
+            draft.retentionFields)
     }
 
     fun tileActionRevision(): Long? {
@@ -284,7 +285,7 @@ internal class NativeSettingsOwner(
                 return false
             }
             val current = state
-            val validated = validateNativeSettingsSave(current.baseline, current.displayed)
+            val validated = validateNativeSettingsSave(current.baseline, current.displayed, draft.retentionFields)
             errors = validated.errors
             validated.feedback?.let(::feedback)
             val submittedDraft = validated.draft ?: run { notifyChanged(); return false }
@@ -399,23 +400,28 @@ internal class NativeSettingsOwner(
         if (!acceptsInput(owner)) return
         val fields = state.displayed
         val old = fields.snapshot
-        val next = if (mode == RetentionMode.TIME) {
-            val time = parseRetentionTimeSeconds(raw)
-            if (first) {
+        val size = mode == RetentionMode.SIZE
+        val amount = draft.retentionFields.amount(size, first, raw)
+        val next = when {
+            !size && first -> {
                 errors = errors.copy(oneShotTime = null)
-                fields.copy(oneShotTimeText = raw, snapshot = time?.let { old.copy(oneShotRetentionTime = it) } ?: old)
-            } else {
-                errors = errors.copy(loopingTime = null)
-                fields.copy(loopingTimeText = raw, snapshot = time?.let { old.copy(loopingRetentionTime = it) } ?: old)
+                fields.copy(oneShotTimeText = raw, snapshot =
+                    if (amount < 0) old else old.copy(oneShotRetentionTime = amount.toInt()))
             }
-        } else {
-            val bytes = parseRetentionSizeMib(raw)?.takeIf { it >= 0.0 }?.let(::rawMegabytesToBytes)
-            if (first) {
+            !size -> {
+                errors = errors.copy(loopingTime = null)
+                fields.copy(loopingTimeText = raw, snapshot =
+                    if (amount < 0) old else old.copy(loopingRetentionTime = amount.toInt()))
+            }
+            first -> {
                 errors = errors.copy(oneShotSize = null)
-                fields.copy(oneShotSizeText = raw, snapshot = bytes?.let { old.copy(oneShotRetentionSizeBytes = it) } ?: old)
-            } else {
+                fields.copy(oneShotSizeText = raw, snapshot =
+                    if (amount < 0) old else old.copy(oneShotRetentionSizeBytes = amount))
+            }
+            else -> {
                 errors = errors.copy(loopingSize = null)
-                fields.copy(loopingSizeText = raw, snapshot = bytes?.let { old.copy(loopingRetentionSizeBytes = it) } ?: old)
+                fields.copy(loopingSizeText = raw, snapshot =
+                    if (amount < 0) old else old.copy(loopingRetentionSizeBytes = amount))
             }
         }
         draft.edited(next)

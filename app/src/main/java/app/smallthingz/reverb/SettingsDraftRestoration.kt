@@ -8,14 +8,11 @@ internal data class SettingsUiDraft(
     val loopingTimeText: String,
     val loopingSizeText: String,
 ) {
-    fun hasUnsavedChanges(baseline: SettingsSnapshot): Boolean {
+    fun hasUnsavedChanges(baseline: SettingsSnapshot, retention: SettingsRetentionFields? = null): Boolean {
         if (snapshot != baseline) return true
-        return when (snapshot.retentionMode) {
-            RetentionMode.TIME -> parseRetentionTimeSeconds(oneShotTimeText) == null ||
-                parseRetentionTimeSeconds(loopingTimeText) == null
-            RetentionMode.SIZE -> parseRetentionSizeMib(oneShotSizeText)?.takeIf { it >= 0.0 } == null ||
-                parseRetentionSizeMib(loopingSizeText)?.takeIf { it >= 0.0 } == null
-        }
+        val size = snapshot.retentionMode == RetentionMode.SIZE
+        return retention.read(size, true, if (size) oneShotSizeText else oneShotTimeText) < 0 ||
+            retention.read(size, false, if (size) loopingSizeText else loopingTimeText) < 0
     }
 
     // Primitive saveable values keep byte counts exact and enum identity independent of labels.

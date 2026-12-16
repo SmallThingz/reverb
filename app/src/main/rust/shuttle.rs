@@ -148,6 +148,7 @@ mod retirement;
 mod store_boundary;
 mod save_manifest;
 mod pcm_reference;
+mod pin_publication;
 mod recording_name;
 mod recording_path;
 mod incident_marker;

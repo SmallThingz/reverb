@@ -16,19 +16,20 @@ internal data class NativeSettingsSaveValidation(
 internal fun validateNativeSettingsSave(
     previous: SettingsSnapshot,
     draft: SettingsUiDraft,
+    retention: SettingsRetentionFields? = null,
     codecSupported: (ExportFormat, ExportCodec, Int, ChannelMode) -> Boolean = ::isCodecSupported,
 ): NativeSettingsSaveValidation {
     val value = draft.snapshot
     val format = requireNotNull(value.format)
     val channel = requireNotNull(value.channelMode)
     val size = value.retentionMode == RetentionMode.SIZE
-    val first = if (size) value.oneShotRetentionTime else parseRetentionTimeSeconds(draft.oneShotTimeText) ?: -1
-    val loop = if (size) value.loopingRetentionTime else parseRetentionTimeSeconds(draft.loopingTimeText) ?: -1
-    fun invalid(raw: String) = size && (parseRetentionSizeMib(raw) ?: -1.0) < 0
+    val first = if (size) value.oneShotRetentionTime else retention.read(false, true, draft.oneShotTimeText).toInt()
+    val loop = if (size) value.loopingRetentionTime else retention.read(false, false, draft.loopingTimeText).toInt()
     val flags = (if (size) 1 else 0) or
         (if (format == ExportFormat.FLAC && previous.format != format) 2 else 0) or
         (if (value.sampleFormat == PcmSampleFormat.PCM_16) 4 else 0) or
-        (if (invalid(draft.oneShotSizeText)) 8 else 0) or (if (invalid(draft.loopingSizeText)) 16 else 0)
+        (if (size && retention.read(true, true, draft.oneShotSizeText) < 0) 8 else 0) or
+        (if (size && retention.read(true, false, draft.loopingSizeText) < 0) 16 else 0)
     val result = LibraryRouter.retentionForm(flags, value.sampleRate,
         channel.channelCount * value.sampleFormat.bytesPerSample, first, loop,
         value.oneShotRetentionSizeBytes, value.loopingRetentionSizeBytes)

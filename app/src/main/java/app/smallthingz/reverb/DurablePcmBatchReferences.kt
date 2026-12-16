@@ -32,7 +32,32 @@ internal object DurablePcmBatchReferences {
 
     fun isBatchName(name: String): Boolean = SaveSegmentWire.validName(name, SaveSegmentWire.BATCH)
 
+    /** Immutable local witness; exact bytes may skip parsing, never FD/path/root checks. */
+    class Prepared private constructor(
+        val owner: String,
+        val proofs: Map<String, DurablePcmPins.ObjectProof>,
+        private val encoded: ByteArray,
+    ) {
+        fun writeTo(output: RandomAccessFile) = output.write(encoded)
+        fun exactlyMatches(owner: String, bytes: ByteArray): Boolean =
+            this.owner == owner && encoded.contentEquals(bytes)
+
+        companion object {
+            fun create(jobId: String, batch: List<DurablePcmPins.ObjectProof>): Prepared {
+                val proofs = LinkedHashMap<String, DurablePcmPins.ObjectProof>()
+                val encoded = DurablePcmBatchReferences.encode(jobId, batch) { proof -> proofs.putIfAbsent(proof.sourcePath, proof) == null }
+                return Prepared(jobId, java.util.Collections.unmodifiableMap(proofs), encoded)
+            }
+        }
+    }
+
     fun encode(jobId: String, proofs: List<DurablePcmPins.ObjectProof>): ByteArray {
+        val paths = HashSet<String>()
+        return encode(jobId, proofs) { paths.add(it.sourcePath) }
+    }
+
+    private inline fun encode(jobId: String, proofs: List<DurablePcmPins.ObjectProof>,
+        firstPath: (DurablePcmPins.ObjectProof) -> Boolean): ByteArray {
         SaveSegmentWire.requireOwner(jobId)
         if (proofs.isEmpty() || proofs.size > DurablePcmPins.MAX_OBJECTS) throw IOException("Invalid PCM reference count")
         val bytes = DurableSaveManifestBuffer(MAX_BYTES, "PCM reference batch exceeds limit")
@@ -41,11 +66,10 @@ internal object DurablePcmBatchReferences {
             output.writeInt(VERSION)
             output.writeUTF(jobId)
             output.writeInt(proofs.size)
-            val paths = HashSet<String>()
             val names = HashSet<String>()
             proofs.forEach { proof ->
                 validate(proof)
-                if (!paths.add(proof.sourcePath) || !names.add(proof.name)) throw IOException("Duplicate PCM reference")
+                if (!firstPath(proof) || !names.add(proof.name)) throw IOException("Duplicate PCM reference")
                 output.writeUTF(proof.name)
                 output.writeUTF(proof.identity)
                 output.writeLong(proof.payloadOffset)
@@ -85,7 +109,15 @@ internal object DurablePcmBatchReferences {
     }
 
     fun read(file: File, descriptorMatches: (String, FileDescriptor) -> Boolean,
-        useCache: Boolean = true): Map<String, DurablePcmPins.ObjectProof> {
+        useCache: Boolean = true): Map<String, DurablePcmPins.ObjectProof> =
+        read(file, descriptorMatches, useCache, null)
+
+    fun readPublished(file: File, descriptorMatches: (String, FileDescriptor) -> Boolean,
+        prepared: Prepared): Map<String, DurablePcmPins.ObjectProof> =
+        read(file, descriptorMatches, false, prepared)
+
+    private fun read(file: File, descriptorMatches: (String, FileDescriptor) -> Boolean,
+        useCache: Boolean, prepared: Prepared?): Map<String, DurablePcmPins.ObjectProof> {
         val name = file.name.removeSuffix(".pending")
         if (!isBatchName(name)) throw IOException("Invalid PCM batch name")
         val identity = resolveFileIdentity(file).takeIf(String::isNotBlank)
@@ -100,7 +132,11 @@ internal object DurablePcmBatchReferences {
             }
             val proofs = cached?.proofs ?: ByteArray(size.toInt()).let { bytes ->
                 input.readFully(bytes)
-                decode(bytes, name.removePrefix("batch-"))
+                val owner = name.removePrefix("batch-")
+                // Reuse facts if and only if these are the locally admitted,
+                // checksummed bytes for this owner. Other legal encodings
+                // still undergo the exact historical semantic parser.
+                if (prepared?.exactlyMatches(owner, bytes) == true) prepared.proofs else decode(bytes, owner)
             }
             if (!fileIdentityMatches(identity, resolveFileIdentity(file)) || !descriptorMatches(identity, input.fd)) {
                 throw IOException("PCM reference batch changed during read")

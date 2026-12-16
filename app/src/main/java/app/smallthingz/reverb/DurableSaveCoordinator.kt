@@ -3,6 +3,8 @@ package app.smallthingz.reverb
 import app.smallthingz.reverb.CapturePolicy.SaveProgress as Progress
 import app.smallthingz.reverb.CapturePolicy.SaveStep as Step
 import app.smallthingz.reverb.CapturePolicy.WritingEffect as Replay
+import app.smallthingz.reverb.DurablePinProgram.Effect as Pin
+import app.smallthingz.reverb.DurablePinProgram.Operation as Publication
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -48,42 +50,78 @@ internal class DurableSaveCoordinator private constructor(private val context: C
                 !lease.hasExactPcm16Format(request.sampleRate, request.channelCount))) {
             throw IOException(context.getString(R.string.flac_history_format_mismatch))
         }
-        val id = UUID.randomUUID().toString()
-        var owned: DurableSaveRecord? = null
-        var reservation: DurableSaveJournal.DirectoryReservation? = null
-        try {
-            lease.withSealedRange { range ->
-                val base = request.name.trim().ifBlank { range.endedAtMillis.toString() }
-                val resolved = request.copy(name = normalizeFileRecordingDisplayName("$base.${request.format.extension}"))
-                val directory = synchronized(journalLock) {
-                    journal.createDirectory(id) { reservation = it }
+        return PinAdmission(UUID.randomUUID().toString(), lease, request).run()
+    }
+
+    /** The lease, journal and admission locks are not interchangeable. */
+    private inner class PinAdmission(
+        private val id: String,
+        private val lease: PersistentAudioChunkStore.RangeLease,
+        private val request: DurableSaveRequest,
+    ) {
+        private var owned: DurableSaveRecord? = null
+        private var reservation: DurableSaveJournal.DirectoryReservation? = null
+        private lateinit var handle: DurableSaveHandle
+
+        fun run(): DurableSaveHandle {
+            // An Error originally bypassed coordinator failed-save handling.
+            DurablePinProgram.run(Publication.ADMIT, catchErrors = false) storage@ { op, failure ->
+                when (op) {
+                    Pin.IN_SEALED_LEASE -> lease.withSealedRange(::admitSealed)
+                    Pin.QUEUED_DURABLE -> DurableSaveFaultHooks.reached(id, "QUEUED_DURABLE")
+                    Pin.PUBLISH_JOB -> {
+                        val queued = requireNotNull(owned)
+                        synchronized(journalLock) { pendingIds += id }
+                        val publication = DurableSaveJobs.publish(queued.pending(SavePhase.QUEUED))
+                        handle = DurableSaveHandle(id, publication)
+                    }
+                    Pin.ADMISSION_OWNERSHIP -> return@storage when {
+                        owned != null -> 2
+                        reservation != null -> 1
+                        else -> 0
+                    }
+                    Pin.ABANDON_RESERVED -> synchronized(journalLock) {
+                        journal.abandonEmptyReservation(requireNotNull(reservation))
+                    }
+                    Pin.REPORT_OWNED -> reportFailure(requireNotNull(owned), requireNotNull(failure) as Exception)
+                    else -> error("Invalid PCM job effect")
                 }
-                val pinned = DurablePcmPins.link(directory, range) { planned ->
-                    val record = DurableSaveRecord(id, DurableSaveStage.PINNING, resolved, planned)
-                    persist(record)
-                    owned = record
-                    DurableSaveFaultHooks.reached(id, "PIN_PLAN_DURABLE")
-                }
-                DurableSaveFaultHooks.reached(id, "PINS_DURABLE")
-                val queued = requireNotNull(owned).copy(stage = DurableSaveStage.QUEUED, source = pinned)
-                persist(queued)
-                owned = queued
+                1
             }
-            DurableSaveFaultHooks.reached(id, "QUEUED_DURABLE")
-            val queued = requireNotNull(owned)
-            synchronized(journalLock) { pendingIds += id }
-            val publication = DurableSaveJobs.publish(queued.pending(SavePhase.QUEUED))
-            return DurableSaveHandle(id, publication)
-        } catch (failure: Exception) {
-            if (owned == null) reservation?.let { reserved ->
-                try {
-                    synchronized(journalLock) { journal.abandonEmptyReservation(reserved) }
-                } catch (cleanup: Exception) {
-                    if (cleanup !== failure) failure.addSuppressed(cleanup)
+            return handle
+        }
+
+        private fun admitSealed(range: FrozenPcmRange) {
+            lateinit var resolved: DurableSaveRequest
+            lateinit var directory: File
+            lateinit var pinned: DurablePcmPins.Snapshot
+            DurablePinProgram.run(Publication.SEALED) { op, _ ->
+                when (op) {
+                    Pin.RESOLVE_REQUEST -> {
+                        val base = request.name.trim().ifBlank { range.endedAtMillis.toString() }
+                        resolved = request.copy(name = normalizeFileRecordingDisplayName("$base.${request.format.extension}"))
+                    }
+                    Pin.RESERVE -> {
+                        directory = synchronized(journalLock) { journal.createDirectory(id) { reservation = it } }
+                    }
+                    Pin.LINK -> {
+                        pinned = DurablePcmPins.link(directory, range) { planned ->
+                            val record = DurableSaveRecord(id, DurableSaveStage.PINNING, resolved, planned)
+                            persist(record)
+                            owned = record
+                            DurableSaveFaultHooks.reached(id, "PIN_PLAN_DURABLE")
+                        }
+                    }
+                    Pin.PINS_DURABLE -> DurableSaveFaultHooks.reached(id, "PINS_DURABLE")
+                    Pin.WRITE_QUEUE -> {
+                        val queued = requireNotNull(owned).copy(stage = DurableSaveStage.QUEUED, source = pinned)
+                        persist(queued)
+                        owned = queued
+                    }
+                    else -> error("Invalid sealed PCM admission effect")
                 }
+                1
             }
-            owned?.let { record -> reportFailure(record, failure) }
-            throw failure
         }
     }
 

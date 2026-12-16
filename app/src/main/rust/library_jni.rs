@@ -105,6 +105,16 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_navigate(state: i64, event: i32
     reverb_main_navigate(state, event, target, a, b));
 route!(Java_app_smallthingz_reverb_LibraryRouter_duration(event: i32, value: i32, maximum: i32, flags: i32) -> i32,
     reverb_settings_duration(event, value, maximum, flags));
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_retentionInput(
+    env: Env, _: Object, size: u8, raw: Object,
+) -> i64 {
+    use crate::utf16::{blank, number, utf16};
+    use crate::capture_policy::duration_from_units;
+    utf16(env, raw, |text| {
+        reverb_ui::retention::input(size != 0, text, blank, number, duration_from_units)
+    }).unwrap_or(-1)
+}
 route!(Java_app_smallthingz_reverb_LibraryRouter_retentionAmount(size: u8, value: f64) -> i64,
     reverb_ui::retention::amount(size != 0, value));
 route!(Java_app_smallthingz_reverb_LibraryRouter_retentionForm(facts: i32, rate: i32, frame: i32,

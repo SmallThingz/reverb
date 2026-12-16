@@ -4,6 +4,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.FileAlreadyExistsException
 import java.util.UUID
 import java.util.zip.CRC32
 import org.junit.Assert.*
@@ -35,7 +36,9 @@ class DurablePcmBatchReferencesTest {
             planSeen = true
         }
         assertEquals(1, fileBarriers)
-        assertEquals(3, directoryBarriers.size)
+        val store = File(root, "store")
+        assertEquals(listOf(File(store, "durable-pcm-refs"), store, File(store, BUFFER_CHUNKS_FOLDER_NAME)),
+            directoryBarriers)
         val markers = requireNotNull(File(root, "store/durable-pcm-refs").listFiles())
         assertEquals(1, markers.size)
         assertEquals(snapshot.objects.associateBy { it.sourcePath },
@@ -194,6 +197,66 @@ class DurablePcmBatchReferencesTest {
         val snapshot = requireNotNull(plan)
         assertTrue(snapshot.objects.all { DurablePcmPins.isProtected(File(it.sourcePath), ::descriptorProof) })
         DurablePcmPins.release(directory, snapshot.objects, ::descriptorProof)
+    }
+
+    @Test
+    fun preparedReceiptUsesFreshDescriptorChecksAndAcceptsOtherLegalEncodings() = fixture(2) { root, range ->
+        val directory = job(root)
+        val snapshot = pin(directory, range)
+        val marker = DurablePcmPins.referenceFile(directory, snapshot.objects.first())
+        val original = marker.readBytes()
+        val receipt = DurablePcmBatchReferences.Prepared.create(directory.name, snapshot.objects)
+        var observations = 0
+        assertSame(receipt.proofs, DurablePcmBatchReferences.readPublished(marker, { identity, fd ->
+            observations++
+            descriptorProof(identity, fd)
+        }, receipt))
+        assertEquals(2, observations)
+        observations = 0
+        val stale = assertThrows(IOException::class.java) {
+            DurablePcmBatchReferences.readPublished(marker, { identity, fd ->
+                ++observations < 2 && descriptorProof(identity, fd)
+            }, receipt)
+        }
+        assertEquals("PCM reference batch changed during read", stale.message)
+        try {
+            marker.writeBytes(DurablePcmBatchReferences.encode(directory.name, snapshot.objects.reversed()))
+            val decoded = DurablePcmBatchReferences.readPublished(marker, ::descriptorProof, receipt)
+            assertEquals(receipt.proofs, decoded)
+            assertNotSame(receipt.proofs, decoded)
+
+            marker.writeBytes(original.clone().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() })
+            val corrupt = assertThrows(IOException::class.java) {
+                DurablePcmBatchReferences.readPublished(marker, ::descriptorProof, receipt)
+            }
+            assertEquals("PCM reference checksum mismatch", corrupt.message)
+        } finally {
+            marker.writeBytes(original)
+            DurablePcmPins.release(directory, snapshot.objects, ::descriptorProof)
+        }
+    }
+
+    @Test
+    fun aSecondAdmissionNeverClaimsExistingFinalOrPendingEvidence() = fixture(2) { root, range ->
+        val current = job(root)
+        val snapshot = pin(current, range)
+        val marker = DurablePcmPins.referenceFile(current, snapshot.objects.first())
+        val bytes = marker.readBytes()
+        assertEquals("PCM reference already exists", assertThrows(IOException::class.java) {
+            pin(current, range)
+        }.message)
+        assertArrayEquals(bytes, marker.readBytes())
+        assertFalse(File(marker.parentFile, marker.name + ".pending").exists())
+
+        val other = job(root)
+        val blocked = DurablePcmBatchReferences.file(marker.parentFile, other.name)
+        val pending = File(blocked.parentFile, blocked.name + ".pending").apply { writeBytes(byteArrayOf(1, 7)) }
+        assertThrows(FileAlreadyExistsException::class.java) { pin(other, range) }
+        assertArrayEquals(byteArrayOf(1, 7), pending.readBytes())
+        assertFalse(blocked.exists())
+        assertArrayEquals(bytes, marker.readBytes())
+        pending.delete()
+        DurablePcmPins.release(current, snapshot.objects, ::descriptorProof)
     }
 
     @Test

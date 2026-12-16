@@ -15,6 +15,7 @@ internal class SettingsDraftController(
     private val onChildEditorReadiness: (active: Boolean, parentReady: Boolean) -> Unit,
 ) {
     private val restoration = SettingsDraftRestoration.restore(savedDraft)
+    val retentionFields = SettingsRetentionFields()
     val directoryPicker = savedDirectoryPicker?.let(SettingsDirectoryPickerState::restore)
         ?: SettingsDirectoryPickerState(initiallyActive)
 
@@ -91,7 +92,7 @@ internal class SettingsDraftController(
     }
 
     private fun install(next: SettingsUiDraft, event: Int, output: Boolean = false): Boolean {
-        if (restoration.send(event, next.hasUnsavedChanges(baseline), output) == IGNORE) return false
+        if (restoration.send(event, next.hasUnsavedChanges(baseline, retentionFields), output) == IGNORE) return false
         if (event != INSTALL || displayed !== next || presentation?.baseline !== baseline ||
             presentation?.originalSilenceRaw !== silenceRaw) presentation = null
         displayed = next

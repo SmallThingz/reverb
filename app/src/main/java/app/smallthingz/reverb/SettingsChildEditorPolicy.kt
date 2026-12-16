@@ -36,17 +36,18 @@ internal fun settingsTileCapacityDraftChanged(
     loopingTime: String,
     oneShotSize: String,
     loopingSize: String,
+    retention: SettingsRetentionFields? = null,
 ): Boolean {
     if (draft.format != baseline.format || draft.codec != baseline.codec ||
         draft.sampleRate != baseline.sampleRate || draft.sampleFormat != baseline.sampleFormat ||
         draft.channelMode != baseline.channelMode || draft.retentionMode != baseline.retentionMode) return true
     return when (draft.retentionMode) {
-        RetentionMode.TIME -> parseRetentionTimeSeconds(oneShotTime) == null ||
-            parseRetentionTimeSeconds(loopingTime) == null ||
+        RetentionMode.TIME -> retention.read(false, true, oneShotTime) < 0 ||
+            retention.read(false, false, loopingTime) < 0 ||
             draft.oneShotRetentionTime != baseline.oneShotRetentionTime ||
             draft.loopingRetentionTime != baseline.loopingRetentionTime
-        RetentionMode.SIZE -> parseRetentionSizeMib(oneShotSize)?.takeIf { it >= 0.0 } == null ||
-            parseRetentionSizeMib(loopingSize)?.takeIf { it >= 0.0 } == null ||
+        RetentionMode.SIZE -> retention.read(true, true, oneShotSize) < 0 ||
+            retention.read(true, false, loopingSize) < 0 ||
             draft.oneShotRetentionSizeBytes != baseline.oneShotRetentionSizeBytes ||
             draft.loopingRetentionSizeBytes != baseline.loopingRetentionSizeBytes
     }

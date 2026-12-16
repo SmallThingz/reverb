@@ -67,6 +67,7 @@ internal object LibraryRouter {
     external fun quickTileCapacity(matches: Boolean, revision: Long, live: Long, maximum: Int): Int
     external fun quickTileFresh(seconds: Int, maximum: Int, retained: Double, priorMaximum: Int,
         priorRetained: Double, facts: Int): Long
+    external fun retentionInput(size: Boolean, raw: String): Long
     external fun retentionAmount(size: Boolean, value: Double): Long
     external fun retentionForm(facts: Int, rate: Int, frame: Int, first: Int, looping: Int,
         firstBytes: Long, loopBytes: Long): Int

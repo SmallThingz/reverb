@@ -225,6 +225,10 @@ pub extern "system" fn duration_boundary(
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durationSeconds"]
 pub extern "system" fn duration(_: Env, _: Object, count: i32, a: i32, b: i32, c: i32) -> i32 {
+    duration_from_units(count, a, b, c)
+}
+
+pub(crate) fn duration_from_units(count: i32, a: i32, b: i32, c: i32) -> i32 {
     if a < 0 { return -1; }
     let first = i64::from(a);
     let seconds = match count {
