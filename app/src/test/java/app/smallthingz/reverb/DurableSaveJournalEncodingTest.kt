@@ -2,6 +2,8 @@ package app.smallthingz.reverb
 
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -152,6 +154,68 @@ class DurableSaveJournalEncodingTest {
         val decoded = assertThrows(InvalidDurableSaveManifest::class.java) { journal.decode(bytes, directory) }
         assertEquals("Save directory unavailable", validated.message)
         assertEquals(decoded.message, validated.message)
+    }
+
+    @Test
+    fun unchangedV1AndV2FilesAcceptOverlongSegmentPinNamesAndPreserveTheManifestCause() = withJournal { journal, directory ->
+        for (fixture in listOf("legacy-pinning-v1.bin", "queued-v2.bin")) {
+            val valid = golden(fixture)
+            val body = valid.copyOf(valid.size - 8)
+            val reader = DataInputStream(ByteArrayInputStream(body))
+            reader.readInt(); reader.readInt(); reader.readUTF(); reader.readByte()
+            reader.readUTF(); reader.readUTF(); reader.readByte(); reader.readByte()
+            reader.readInt(); reader.readInt(); reader.readByte(); reader.readInt()
+            reader.readUTF(); reader.readUTF(); reader.readLong()
+            reader.readLong(); reader.readLong(); reader.readDouble(); reader.readInt()
+            val row = body.size - reader.available()
+            reader.readLong()
+            val atName = body.size - reader.available()
+            val originalName = reader.readUTF()
+            val afterName = body.size - reader.available()
+            val overlong = originalName.flatMap {
+                listOf(0xe0.toByte(), (0x80 or (it.code ushr 6)).toByte(), (0x80 or (it.code and 63)).toByte())
+            }.toByteArray()
+
+            fun checksummed(content: ByteArray): ByteArray = content + ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN)
+                .putLong(CRC32().apply { update(content) }.value).array()
+            fun replaceName(bytes: ByteArray): ByteArray = body.copyOfRange(0, atName) +
+                byteArrayOf((bytes.size ushr 8).toByte(), bytes.size.toByte()) +
+                bytes + body.copyOfRange(afterName, body.size)
+
+            val canonical = journal.decode(valid, directory)
+            val admitted = checksummed(replaceName(overlong))
+            assertEquals(canonical, journal.decode(admitted, directory))
+            journal.validateEncoded(admitted, directory)
+            assertArrayEquals(journal.encode(canonical), journal.encode(journal.decode(admitted, directory)))
+
+            for (broken in listOf(byteArrayOf(0x80.toByte()), byteArrayOf(0xe0.toByte(), 0x80.toByte()))) {
+                val badBody = replaceName(broken).also { it[row] = -1 } // bad id must not outrank malformed UTF
+                val prior = assertThrows(java.io.UTFDataFormatException::class.java) {
+                    DataInputStream(ByteArrayInputStream(badBody, atName, badBody.size - atName)).readUTF()
+                }
+                val invalid = assertThrows(InvalidDurableSaveManifest::class.java) {
+                    journal.decode(checksummed(badBody), directory)
+                }
+                assertEquals(prior.javaClass, invalid.cause?.javaClass)
+                assertEquals(prior.message, invalid.cause?.message)
+                assertEquals(prior.message ?: "Invalid save manifest", invalid.message)
+            }
+        }
+    }
+
+    @Test
+    fun allThreeSegmentGroupsCanSpanSlabsWithoutChangingProofOrOutputBoundaries() = withJournal { journal, directory ->
+        val source = journal.decode(golden("queued-v2.bin"), directory)
+        val original = source.source.range
+        val enlarged = source.copy(source = source.source.copy(range = original.copy(
+            segments = List(33) { original.segments.single() },
+            leadingContext = List(18) { original.leadingContext.single() },
+            trailingContext = List(32) { original.trailingContext.single() },
+        )))
+        val encoded = journal.encode(enlarged)
+        assertEquals(enlarged, journal.decode(encoded, directory))
+        journal.validateEncoded(encoded, directory)
+        assertArrayEquals(encoded, journal.encode(journal.decode(encoded, directory)))
     }
 
     private fun golden(name: String): ByteArray {

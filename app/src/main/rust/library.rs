@@ -44,6 +44,9 @@ fn settings_subscriptions(word: i32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
+    if gesture & !255 == 0x4c49_0000 {
+        return reverb_ui::library_info::lease(gesture & 255, flags);
+    }
     if gesture == 0x4143_0000 {
         return reverb_ui::layers::activity(flags);
     }

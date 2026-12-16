@@ -431,99 +431,65 @@ private fun resolveRecordingCodecInfo(
     }
 }
 
-private fun describeFileRecordingLocation(
-    context: Context,
-    file: File,
-): String {
-    val normalizedPath = file.absolutePath.replace('\\', '/')
-    val appStoragePath = getSavedRecordingsDirectory(context).absolutePath.replace('\\', '/').trimEnd('/')
-    if (normalizedPath == appStoragePath || normalizedPath.startsWith("$appStoragePath/")) {
-        val relativePath = normalizedPath.removePrefix(appStoragePath).trimStart('/')
-        return appendRelativePath(
-            "${context.getString(R.string.app_storage_label)}/${APP_STORAGE_FOLDER_NAME}",
-            relativePath.replace('\\', '/').trim('/'),
-        )
+// Display-location wire only. File/Uri/DocumentsContract and translated
+// labels remain from the hosting Android platform, not a second parser.
+private const val INFO_MISSING = 0
+private const val INFO_RAW_DOCUMENT = 1
+private const val INFO_RAW_FILE = 2
+private const val INFO_APP_FOLDER = 3
+private const val INFO_PRIMARY = 4
+private const val INFO_HOME = 5
+private const val INFO_VOLUME = 6
+private const val INFO_TREE = 7
+private const val INFO_MEDIA_STORE = 8
+
+private fun infoPath(kind: Int, start: Int, path: String, label: String): String =
+    checkNotNull(LibraryRouter.infoPathText(kind, start, path, label))
+
+private fun appFolderLabel(context: Context) =
+    "${context.getString(R.string.app_storage_label)}/${APP_STORAGE_FOLDER_NAME}"
+
+private fun describeFileRecordingLocation(context: Context, file: File): String {
+    val input = file.absolutePath
+    val plan = LibraryRouter.infoPathPlan(true, input, getSavedRecordingsDirectory(context).absolutePath)
+    val kind = (plan ushr 32).toInt()
+    val label = when (kind) {
+        INFO_APP_FOLDER -> appFolderLabel(context)
+        INFO_RAW_FILE -> ""
+        else -> error("Unknown recording file location plan")
     }
-    return normalizedPath
+    return infoPath(kind, plan.toInt(), input, label)
 }
 
-private fun describeDocumentRecordingLocation(
-    context: Context,
-    recording: RecordingEntity,
-): String {
+private fun describeDocumentRecordingLocation(context: Context, recording: RecordingEntity): String {
     val documentUri = recording.id.toUri()
     val directoryUri = recording.directoryId.takeIf { it.isNotBlank() }?.let(Uri::parse)
-
     describeDocumentIdPath(context, runCatching {
         DocumentsContract.getDocumentId(documentUri)
-    }.onFailure { Log.w(TAG, "getDocumentId failed for $documentUri", it) }.getOrNull())?.let {
-        return it
-    }
+    }.onFailure { Log.w(TAG, "getDocumentId failed for $documentUri", it) }.getOrNull())?.let { return it }
     describeDocumentIdPath(context, directoryUri?.let { treeUri ->
         runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
             .onFailure { error -> Log.w(TAG, "getTreeDocumentId failed for $treeUri", error) }.getOrNull()
-    })?.let {
-        val normalizedBasePath = it.trimEnd('/')
-        return if (normalizedBasePath == recording.displayName ||
-            normalizedBasePath.endsWith("/${recording.displayName}")
-        ) {
-            normalizedBasePath
-        } else {
-            "$normalizedBasePath/${recording.displayName}"
-        }
-    }
+    })?.let { return infoPath(INFO_TREE, 0, it, recording.displayName) }
     return Uri.decode(documentUri.toString())
 }
 
-private fun describeDocumentIdPath(
-    context: Context,
-    documentId: String?,
-): String? {
-    val decodedDocumentId = documentId?.let(Uri::decode)?.takeIf { it.isNotBlank() } ?: return null
-    val separatorIndex = decodedDocumentId.indexOf(':')
-    if (separatorIndex <= 0) {
-        return decodedDocumentId
+private fun describeDocumentIdPath(context: Context, documentId: String?): String? {
+    val decoded = documentId?.let(Uri::decode) ?: return null
+    val root = "Android/data/${context.packageName}/files/${Environment.DIRECTORY_MUSIC}/${APP_STORAGE_FOLDER_NAME}"
+    val plan = LibraryRouter.infoPathPlan(false, decoded, root)
+    val start = plan.toInt()
+    val kind = (plan ushr 32).toInt()
+    val label = when (kind) {
+        INFO_MISSING -> return null
+        INFO_RAW_DOCUMENT -> return decoded
+        INFO_APP_FOLDER -> appFolderLabel(context)
+        INFO_PRIMARY -> context.getString(R.string.volume_internal_shared_storage)
+        INFO_HOME -> context.getString(R.string.volume_documents)
+        INFO_VOLUME -> context.getString(R.string.volume_storage_template, decoded.substring(0, start - 1))
+        else -> error("Unknown recording document location plan")
     }
-
-    val volumeId = decodedDocumentId.substring(0, separatorIndex)
-    val relativePath = decodedDocumentId.substring(separatorIndex + 1).trim('/')
-    describeAppStorageRelativePath(context, relativePath)?.let { return it }
-
-    val rootLabel = when {
-        volumeId.equals("primary", ignoreCase = true) -> context.getString(R.string.volume_internal_shared_storage)
-        volumeId.equals("home", ignoreCase = true) -> context.getString(R.string.volume_documents)
-        else -> context.getString(R.string.volume_storage_template, volumeId)
-    }
-    return appendRelativePath(rootLabel, relativePath)
-}
-
-private fun describeAppStorageRelativePath(
-    context: Context,
-    relativePath: String,
-): String? {
-    val normalizedPath = relativePath.replace('\\', '/').trim('/')
-    val appStorageRelativeRoot = "Android/data/${context.packageName}/files/" +
-        "${Environment.DIRECTORY_MUSIC}/${APP_STORAGE_FOLDER_NAME}"
-    if (normalizedPath == appStorageRelativeRoot || normalizedPath.startsWith("$appStorageRelativeRoot/")) {
-        val tail = normalizedPath.removePrefix(appStorageRelativeRoot).trimStart('/')
-        return appendRelativePath(
-            "${context.getString(R.string.app_storage_label)}/${APP_STORAGE_FOLDER_NAME}",
-            tail.replace('\\', '/').trim('/'),
-        )
-    }
-    return null
-}
-
-private fun appendRelativePath(
-    basePath: String,
-    relativePath: String,
-): String {
-    val normalizedRelativePath = relativePath.trim('/')
-    return if (normalizedRelativePath.isEmpty()) {
-        basePath
-    } else {
-        "$basePath/$normalizedRelativePath"
-    }
+    return infoPath(kind, start, decoded, label)
 }
 
 fun buildCodecSummary(
@@ -561,7 +527,8 @@ fun describeRecordingLocation(
     return when (recording.storageType) {
         RecordingStorageType.FILE -> describeFileRecordingLocation(context, File(recording.id))
         RecordingStorageType.DOCUMENT -> describeDocumentRecordingLocation(context, recording)
-        RecordingStorageType.MEDIASTORE -> "${Environment.DIRECTORY_MUSIC}/${APP_STORAGE_FOLDER_NAME}/${recording.displayName}"
+        RecordingStorageType.MEDIASTORE -> infoPath(INFO_MEDIA_STORE, 0, recording.displayName,
+            "${Environment.DIRECTORY_MUSIC}/${APP_STORAGE_FOLDER_NAME}")
     }
 }
 

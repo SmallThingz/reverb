@@ -1,6 +1,6 @@
 package app.smallthingz.reverb
 
-/** Wire values match app/src/main/rust/library.rs. No persisted identifiers cross JNI. */
+/** Rust UI wire values. Explicit text adapters only, never Android platform handles. */
 internal object LibraryRouter {
     const val TAP = 0
     const val LEADING_HOLD = 1
@@ -22,6 +22,8 @@ internal object LibraryRouter {
     external fun calibrationSpectrum(peaks: FloatArray, rate: Int, facts: Int): Int
     external fun focusCandidates(rectangles: FloatArray, count: Int, mode: Int): Int
     external fun route(gesture: Int, flags: Int): Int
+    external fun infoPathPlan(file: Boolean, input: String, root: String): Long
+    external fun infoPathText(kind: Int, start: Int, input: String, label: String): String?
     external fun firstRunPages(previous: Int, current: Int): Int
     external fun firstRun(state: Int, event: Int, arg: Int): Long
     external fun firstRunDraft(event: Int, a: Int = 0, b: Int = 0, c: Int = 0, facts: Int = 0): Long

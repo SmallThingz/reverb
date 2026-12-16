@@ -169,3 +169,58 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_quickTileFresh(seconds: i32, ma
 
 route!(Java_app_smallthingz_reverb_LibraryRouter_firstRunDraft(event: i32, a: i32, b: i32, c: i32, facts: i32) -> i64,
     reverb_ui::onboarding::draft::plan(event, a, b, c, facts));
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_infoPathPlan(
+    env: Env, _: Object, file: u8, input: Object, root: Object,
+) -> i64 {
+    use crate::utf16::{blank, utf16};
+    use reverb_ui::library_info::path_plan;
+    utf16(env, input, |value| {
+        utf16(env, root, |parent| {
+            path_plan(file != 0, value, parent, file == 0 && value.iter().all(|&unit| blank(unit)))
+        })
+    }).flatten().unwrap_or(-1)
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_LibraryRouter_infoPathText(
+    env: Env, _: Object, kind: i32, start: i32, input: Object, label: Object,
+) -> Object {
+    use crate::utf16::utf16;
+    use reverb_ui::library_info::{format_path, RAW_FILE};
+    if start < 0 { return core::ptr::null_mut(); }
+    utf16(env, input, |value| {
+        if kind == RAW_FILE && !value.contains(&(b'\\' as u16)) { return Some(input); }
+        utf16(env, label, |label| {
+            let output = format_path(kind, start as usize, value, label)?;
+            let size = output.unit_count()?;
+            let count = i32::try_from(size).ok()?;
+            let table = &**env;
+            const STACK: usize = 256;
+            if size <= STACK {
+                let mut scratch = [0; STACK];
+                for (slot, unit) in scratch.iter_mut().zip(output.units()) { *slot = unit; }
+                return Some((table.new_string)(env, scratch.as_ptr(), count));
+            }
+            extern "C" { fn malloc(n: usize) -> Object; fn free(ptr: Object); }
+            // Only unusually long labels/paths need heap scratch. Do not
+            // truncate Unicode or change the display path at this boundary.
+            let bytes = size.checked_mul(2)?;
+            if bytes > isize::MAX as usize { return None; }
+            let scratch = malloc(bytes).cast::<u16>();
+            if scratch.is_null() {
+                let cls = (table.find_class)(env, c"java/lang/OutOfMemoryError".as_ptr());
+                if !cls.is_null() {
+                    (table.throw_new)(env, cls, c"Recording location text".as_ptr());
+                    (table.delete_local_ref)(env, cls);
+                }
+                return Some(core::ptr::null_mut());
+            }
+            for (index, unit) in output.units().enumerate() { scratch.add(index).write(unit); }
+            let result = (table.new_string)(env, scratch, count);
+            free(scratch.cast());
+            Some(result)
+        }).flatten()
+    }).flatten().unwrap_or(core::ptr::null_mut())
+}

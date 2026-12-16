@@ -10,6 +10,7 @@ pub mod home;
 pub mod incidents;
 pub mod layers;
 pub mod library_controller;
+pub mod library_info;
 pub mod library_rows;
 pub mod layout;
 pub mod onboarding;

@@ -10,7 +10,7 @@ fn owner(chars: &[u16]) -> bool {
         })
 }
 
-fn pin(chars: &[u16]) -> bool {
+pub(crate) fn pin(chars: &[u16]) -> bool {
     (5..=9).contains(&chars.len())
         && equal_ascii(&chars[..4], b"pcm-")
         && chars[4..].iter().all(|c| (48..=57).contains(c))
