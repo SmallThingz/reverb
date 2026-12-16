@@ -15,6 +15,30 @@ pub(crate) fn equal_ascii(chars: &[u16], ascii: &[u8]) -> bool {
         .eq(ascii.iter().map(|&b| u16::from(b)))
 }
 
+// Canonical signed ASCII digits, stored as UTF-16 units for exact revision
+// comparison. Byte records may narrow these known ASCII units without loss.
+pub(crate) struct Decimal([u16; 20], usize);
+impl Decimal {
+    #[inline(never)]
+    pub(crate) fn of(value: i64) -> Self {
+        let mut digits = [0; 20];
+        let mut cursor = digits.len();
+        let mut n = value.unsigned_abs();
+        loop {
+            cursor -= 1;
+            digits[cursor] = u16::from(b'0' + (n % 10) as u8);
+            n /= 10;
+            if n == 0 { break; }
+        }
+        if value < 0 {
+            cursor -= 1;
+            digits[cursor] = u16::from(b'-');
+        }
+        Self(digits, cursor)
+    }
+    pub(crate) fn units(&self) -> &[u16] { &self.0[self.1..] }
+}
+
 // Kotlin's numeric parser uses Character.digit(char, 10). Retain the BMP
 // decimal digits, including on legacy provider records containing them.
 fn digit(c: u16) -> Option<i64> {

@@ -259,28 +259,40 @@ fn marker_fields(text: &[u16]) -> Option<([i64; 10], usize)> {
 
 struct MarkerBytes([u8; MARKER_MAX], usize);
 
-impl core::fmt::Write for MarkerBytes {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.1.checked_add(s.len()).ok_or(core::fmt::Error)?;
-        self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+impl MarkerBytes {
+    fn push(&mut self, byte: u8) -> Option<()> {
+        *self.0.get_mut(self.1)? = byte;
+        self.1 += 1;
+        Some(())
+    }
+
+    fn decimal(&mut self, value: i64) -> Option<()> {
+        let digits = crate::utf16::Decimal::of(value);
+        let text = digits.units();
+        let end = self.1 + text.len();
+        for (byte, &unit) in self.0.get_mut(self.1..end)?.iter_mut().zip(text) {
+            *byte = unit as u8;
+        }
         self.1 = end;
-        Ok(())
+        Some(())
     }
 }
 
 fn encode_marker(fields: [i64; 9], identity: &[u16]) -> Option<MarkerBytes> {
-    use core::fmt::Write;
-    let [id, created, rate, channels, format, bytes, frames, crc, generation] = fields;
-    let mut out = MarkerBytes([0; MARKER_MAX], 0);
-    write!(&mut out, "v3|{id}|{created}|{rate}|{channels}|{format}|{bytes}|{frames}|{crc}|{generation}|").ok()?;
+    let mut out = MarkerBytes([0; MARKER_MAX], 3);
+    out.0[..3].copy_from_slice(b"v3|");
+    for value in fields {
+        out.decimal(value)?;
+        out.push(b'|')?;
+    }
     for &c in identity {
         let c = u8::try_from(c).ok()?; // Platform URL Base64 output is ASCII.
         if !c.is_ascii() { return None; }
-        *out.0.get_mut(out.1)? = c;
-        out.1 += 1;
+        out.push(c)?;
     }
     let checksum = chunk_crc(&out.0[..out.1]);
-    write!(&mut out, "|{checksum}").ok()?;
+    out.push(b'|')?;
+    out.decimal(i64::from(checksum))?;
     Some(out)
 }
 

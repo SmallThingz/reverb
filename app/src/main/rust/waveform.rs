@@ -1,6 +1,7 @@
 //! Version-2 revision proof and payload codec. Android retains record, file,
 //! and publication ownership. The Base64 wire represents 512 quantized peaks.
 use crate::jni::{Env, Object};
+use crate::utf16::Decimal;
 use core::ptr;
 
 const DETAIL: usize = 512;
@@ -98,27 +99,6 @@ unsafe fn read_wire(env: Env, data: Object, peaks: Option<&mut [f32; DETAIL]>) -
 
 // Version two is a durable concatenation, not a split grammar: opaque
 // identity may contain delimiters, NULs or unpaired UTF-16 surrogates.
-struct Decimal([u16; 20], usize);
-impl Decimal {
-    fn of(value: i64) -> Self {
-        let mut digits = [0; 20];
-        let mut cursor = digits.len();
-        let mut n = value.unsigned_abs();
-        loop {
-            cursor -= 1;
-            digits[cursor] = u16::from(b'0' + (n % 10) as u8);
-            n /= 10;
-            if n == 0 { break; }
-        }
-        if value < 0 {
-            cursor -= 1;
-            digits[cursor] = u16::from(b'-');
-        }
-        Self(digits, cursor)
-    }
-    fn units(&self) -> &[u16] { &self.0[self.1..] }
-}
-
 const SEP: u16 = b'|' as u16;
 struct Revision<'a> {
     storage: Decimal,
