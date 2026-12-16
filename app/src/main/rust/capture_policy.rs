@@ -32,6 +32,36 @@ pub extern "system" fn input_supported(
     (pcm16 != 0 && rate > 0 && (1..=2).contains(&channels) && (flac == 0 || rate <= 655350)) as u8
 }
 
+// Legacy values are exact lower-case wire tokens, not names of Android
+// classes or translated labels. A missing match uses the field's normal
+// typed fallback. Long or non-ASCII strings cannot alias a valid choice.
+fn legacy_choice(field: i32, text: &[u16]) -> i32 {
+    use crate::utf16::equal_ascii as is;
+    match field {
+        0 if is(text, b"wav") => 1,
+        0 if is(text, b"flac") => 2,
+        1 if is(text, b"pcm_16") => 1,
+        2 if is(text, b"pcm_8") => 1,
+        2 if is(text, b"pcm_16") => 2,
+        2 if is(text, b"pcm_float") => 3,
+        3 if is(text, b"auto") => 0,
+        3 if is(text, b"builtin_mic") => 1,
+        4 if is(text, b"mono") => 1,
+        4 if is(text, b"stereo") => 2,
+        5 if is(text, b"system") => 0,
+        5 if is(text, b"light") => 1,
+        5 if is(text, b"dark") => 2,
+        _ => -1,
+    }
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_legacyChoice"]
+pub unsafe extern "system" fn read_legacy_choice(
+    env: Env, _: Object, field: i32, value: Object,
+) -> i32 {
+    crate::utf16::utf16_bounded(env, value, 11, |text| legacy_choice(field, text)).unwrap_or(-1)
+}
+
 const RATES: [i32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
@@ -1014,4 +1044,26 @@ const fn save_states() -> [u8; SAVE_BYTES] {
 pub unsafe extern "system" fn save_policy(env: Env, _: Object) -> Object {
     static STATES: [u8; SAVE_BYTES] = save_states();
     copy_policy(env, &STATES)
+}
+
+#[test]
+fn legacy_preferences_are_keyed_and_exact() {
+    let cases = [
+        (0, "wav", 1), (0, "flac", 2), (1, "pcm_16", 1),
+        (2, "pcm_8", 1), (2, "pcm_16", 2), (2, "pcm_float", 3),
+        (3, "auto", 0), (3, "builtin_mic", 1), (4, "mono", 1),
+        (4, "stereo", 2), (5, "system", 0), (5, "light", 1), (5, "dark", 2),
+    ];
+    for field in -1..=6 {
+        for (_, text, _) in cases {
+            let expected = cases.iter().find(|&&(f, s, _)| f == field && s == text)
+                .map_or(-1, |&(_, _, code)| code);
+            let mut units: Vec<_> = text.encode_utf16().collect();
+            assert_eq!(legacy_choice(field, &units), expected);
+            units.push(0);
+            assert_eq!(legacy_choice(field, &units), -1);
+        }
+        assert_eq!(legacy_choice(field, &[0xd800]), -1);
+        assert_eq!(legacy_choice(field, &[]), -1);
+    }
 }

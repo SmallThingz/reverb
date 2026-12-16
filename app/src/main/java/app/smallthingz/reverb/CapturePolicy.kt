@@ -10,6 +10,7 @@ internal object CapturePolicy {
     external fun readBytes(rate: Int, frame: Int, capacity: Int, visual: Boolean, foreground: Boolean): Int
     external fun bufferBytes(minimum: Int): Int
     external fun supports(flac: Boolean, pcm16: Boolean, rate: Int, channels: Int): Boolean
+    external fun legacyChoice(field: Int, value: String): Int
     external fun standardRates(): IntArray
     external fun settingsRates(requested: Int, fallback: Int): IntArray
     external fun resolveRate(requested: Int, flac: Boolean, pcm16: Boolean, channels: Int,
@@ -182,6 +183,7 @@ internal object CapturePolicy {
     external fun quickTileComponents(occupied: Int, defaultState: Int, enabled: Int, disabled: Int,
         effect: java.util.function.IntBinaryOperator)
     external fun quickTileRows(raw: String, history: Boolean): IntArray?
+    external fun quickTileWire(fields: String, history: Boolean): String?
     external fun quickTileSeconds(amount: Int, unit: Int): Int
     // 0 invalid, 1 admitted, 2 shortened. Unknown final duration is -1.
     external fun quickSaveStatus(seconds: Int, actualMillis: Long): Int

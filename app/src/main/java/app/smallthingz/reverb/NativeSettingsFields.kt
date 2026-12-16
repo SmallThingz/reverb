@@ -10,18 +10,36 @@ internal class NativeSettingsAudioOptions(
         sources: List<AudioSourceMode> = AudioSourceMode.availableModes()) :
         this(routes, sources, CapturePolicy.settingsRates(rate, fallback).toList())
 
-    /** Restore raw retention text verbatim. A saved route survives a temporarily missing device. */
-    fun resolve(draft: SettingsUiDraft): SettingsUiDraft {
-        val values = draft.snapshot
-        return draft.copy(snapshot = values.copy(
-            format = values.format ?: ExportFormat.WAV,
-            codec = ExportCodec.PCM_16,
-            route = values.route ?: InputRouteMode.AUTO,
-            source = values.source?.takeIf { it in sources } ?: sources.first(),
-            channelMode = values.channelMode ?: ChannelMode.entries.first(),
+    // A Settings rate revision is fully determined by its first positive choice.
+    // Reuse its boxed options on edits that leave the device list and rate alone.
+    fun forRate(requested: Int, observed: List<InputRouteMode>, fallback: Int = 48_000) =
+        if (observed === routes && requested == rates.first()) this
+        else NativeSettingsAudioOptions(requested, observed, fallback, sources)
+
+    /** Keep raw retention text verbatim, including temporarily invalid edits. */
+    fun resolve(draft: SettingsUiDraft) = draft.copy(snapshot = resolveAudio(draft.snapshot, false))
+
+    internal fun resolveAudio(value: SettingsSnapshot, durable: Boolean): SettingsSnapshot {
+        // Only stable choice codes cross JNI. The active device list remains an Android observation.
+        val source = value.source
+        val route = value.route
+        val facts = (if (source != null && source in sources) source.sourceValue + 1 else 0) or
+            (sources.first().sourceValue shl 4) or (((route?.storageCode?.toInt() ?: -1) + 1) shl 8) or
+            (if (durable) 0x1000 or (routes.first().storageCode.toInt() shl 14) else 0) or
+            (if (durable && route != null && route in routes) 0x2000 else 0) or
+            ((value.format?.storageCode?.toInt() ?: 0) shl 16) or
+            ((value.channelMode?.storageCode?.toInt() ?: 0) shl 20)
+        val selected = LibraryRouter.route(0x53540011, facts)
+        return value.copy(
+            source = AudioSourceMode.fromStorageCode(selected and 15),
+            route = checkNotNull(InputRouteMode.fromStorageCode(selected ushr 4 and 15)),
+            format = checkNotNull(ExportFormat.fromStorageCode(selected ushr 8 and 15)),
+            channelMode = checkNotNull(ChannelMode.fromStorageCode(selected ushr 12 and 15)),
+            codec = checkNotNull(ExportCodec.fromStorageCode(selected ushr 16)),
             sampleRate = rates.first(),
-            silenceGate = encodeSilenceGate(decodeSilenceGate(values.silenceGate)),
-        ))
+            // Durable values have already been validated and encoded once below.
+            silenceGate = if (durable) value.silenceGate else encodeSilenceGate(decodeSilenceGate(value.silenceGate)),
+        )
     }
 }
 
@@ -38,7 +56,7 @@ internal fun NativeSettingsAudioOptions.baseline(stored: NativeSettingsStoredCon
         sampleFormat = stored.sampleFormat,
         source = stored.source,
         channelMode = stored.channelMode,
-        route = stored.route.takeIf { it in routes } ?: routes.first(),
+        route = stored.route,
         sampleRate = stored.sampleRate,
         exportDirectoryUri = stored.exportTreeUri?.toString(),
         flacCompression = stored.flacCompression,
@@ -48,8 +66,7 @@ internal fun NativeSettingsAudioOptions.baseline(stored: NativeSettingsStoredCon
         silenceGate = encodeSilenceGate(stored.silence.config),
         silenceHistogram = stored.silenceHistogram,
     )
-    // Resolution changes audio choices, not the four normalized retention strings.
-    return SettingsDraftBaseline(resolve(SettingsUiDraft.normalized(values)), stored.silence.raw)
+    return SettingsDraftBaseline(SettingsUiDraft.normalized(resolveAudio(values, true)), stored.silence.raw)
 }
 
 /** Use the mode mounted before the editor callbacks and the values observed after them. */

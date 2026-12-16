@@ -44,8 +44,11 @@ command -v "$CC_BIN" >/dev/null 2>&1 || { echo "C compiler not found: $CC_BIN" >
 command -v "$GCOV_BIN" >/dev/null 2>&1 || { echo "gcov not found: $GCOV_BIN" >&2; exit 2; }
 
 RUST="$REPO_ROOT/app/src/main/rust"
-sha256sum "$JNI_LAYOUT" "$RUST"/*.rs "$REPO_ROOT/ui/reverb-ui/src/lib.rs" "$REPO_ROOT/ui/reverb-ui/Cargo.toml" \
-    "$RUST/Cargo.toml" "$RUST/Cargo.lock" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_shuttle_host.sh" > "$OUTPUT_DIR/source-bindings.sha256"
+SOURCE_BINDINGS="$OUTPUT_DIR/source-bindings.sha256"
+sha256sum "$JNI_LAYOUT" "$RUST"/*.rs "$REPO_ROOT/ui/reverb-ui/Cargo.toml" \
+    "$RUST/Cargo.toml" "$RUST/Cargo.lock" "$HARNESS_SOURCE" "$SCRIPT_DIR/test_native_shuttle_host.sh" > "$SOURCE_BINDINGS"
+# Hash nested UI modules as well as lib.rs; Rust's mod declarations are not their contents.
+find "$REPO_ROOT/ui/reverb-ui/src" -type f -name '*.rs' -exec sha256sum {} + >> "$SOURCE_BINDINGS"
 "$CC_BIN" --version > "$OUTPUT_DIR/compiler-version.txt" 2>&1
 "$GCOV_BIN" --version > "$OUTPUT_DIR/gcov-version.txt" 2>&1
 RUSTFLAGS="-Zsanitizer=address" RUSTUP_AUTO_INSTALL=0 rustup run nightly-2025-09-18 cargo build --frozen --release \

@@ -86,3 +86,49 @@ fn float_invalidity_survives_a_quiet_sibling_but_not_a_new_window() {
     verify(&pcm, 4, 2);
     verify(&pcm[24..], 4, 2);
 }
+
+// Independent full, scalar radix-2 transform. The two output buffers may
+// contain arbitrary previous-window results; neither starts zeroed.
+#[test]
+fn split_fft_preserves_every_consumed_complex_bin() {
+    use std::f64::consts::TAU;
+    for n in [512, 1024, 2048, 4096, 8192] {
+        let ny = n / 2;
+        let mut twiddle = vec![0.; n];
+        for (i, pair) in twiddle.chunks_exact_mut(2).enumerate() {
+            let angle = -TAU * i as f64 / n as f64;
+            pair.copy_from_slice(&[angle.cos(), angle.sin()]);
+        }
+        let mut real: Vec<_> = (0..n)
+            .map(|i| ((i * 733 % 2017) as f64 - 1008.) / 1024.)
+            .collect();
+        let mut expected = real.clone();
+        let mut imaginary = vec![0.; n];
+        let mut len = 2;
+        while len <= n {
+            for base in (0..n).step_by(len) {
+                for j in 0..len / 2 {
+                    let a = base + j;
+                    let b = a + len / 2;
+                    let k = 2 * j * (n / len);
+                    let (c, s) = (twiddle[k], twiddle[k + 1]);
+                    let x = c * expected[b] - s * imaginary[b];
+                    let y = c * imaginary[b] + s * expected[b];
+                    expected[b] = expected[a] - x;
+                    imaginary[b] = imaginary[a] - y;
+                    expected[a] += x;
+                    imaginary[a] += y;
+                }
+            }
+            len *= 2;
+        }
+        let mut low = vec![f64::NAN; ny];
+        let mut high = vec![f64::INFINITY; ny];
+        silence::fft(&mut real, &mut low, &mut high, &twiddle);
+        for bin in 0..=ny {
+            let im = if bin == ny { high[0] } else { low[bin] };
+            assert_eq!(real[bin].to_bits(), expected[bin].to_bits());
+            assert_eq!(im.to_bits(), imaginary[bin].to_bits());
+        }
+    }
+}

@@ -113,7 +113,7 @@ pub extern "C" fn reverb_library_route(gesture: i32, flags: i32) -> i32 {
     if gesture == 0x4f42_0000 {
         return reverb_ui::onboarding::audio_merge(flags);
     }
-    if (0x5354_0006..=0x5354_000e).contains(&gesture) {
+    if (0x5354_0006..=0x5354_0011).contains(&gesture) {
         return reverb_ui::settings::preferences(gesture & 255, flags);
     }
     if gesture & !255 == 0x5355_0000 {

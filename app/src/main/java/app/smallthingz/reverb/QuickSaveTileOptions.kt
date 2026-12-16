@@ -65,12 +65,17 @@ internal fun decodeQuickSaveTileOptions(raw: String?): List<QuickSaveTileOption>
     }
 }
 
-internal fun encodeQuickSaveTileOptions(options: List<QuickSaveTileOption>): String = buildString {
-    append('1')
-    for (o in options.sortedBy { it.slot }) {
-        append("\n${o.slot}|${o.revision}|${o.buffer.storageCode}|${o.amount}|${o.unit.name}")
+// JNI fields only: slot, unit, 32 exact ID units, buffer, amount. No preference grammar here.
+internal fun encodeQuickSaveTileOptions(options: List<QuickSaveTileOption>): String {
+    require(options.size <= QUICK_SAVE_TILE_COUNT)
+    val fields = buildString(options.size * 36) {
+        for (o in options) {
+            append(o.slot.toChar()).append(o.unit.ordinal.toChar()).append(o.revision)
+            append(o.buffer.storageCode.toInt().toChar()).append(o.amount.toChar())
+        }
     }
-}.also { requireNotNull(CapturePolicy.quickTileRows(it, false)) }
+    return requireNotNull(CapturePolicy.quickTileWire(fields, false))
+}
 
 internal fun quickSaveTileClass(slot: Int): Class<out QuickSaveTileService> = when (slot) {
     0 -> LoopingQuickSaveTileService::class.java

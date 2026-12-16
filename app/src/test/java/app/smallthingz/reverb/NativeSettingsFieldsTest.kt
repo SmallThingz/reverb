@@ -134,4 +134,61 @@ class NativeSettingsFieldsTest {
         assertEquals(InputRouteMode.BUILTIN_MIC, actual.snapshot.route)
         assertEquals(AudioSourceMode.MIC, actual.snapshot.source)
     }
+
+    @Test fun offeredModesUsePublicStableCodesAndPreserveDefaultZero() {
+        for (sdk in listOf(28, 29, 37)) {
+            val expected = listOf(AudioSourceMode.VOICE_RECOGNITION, AudioSourceMode.VOICE_COMMUNICATION,
+                AudioSourceMode.VOICE_PERFORMANCE, AudioSourceMode.CAMCORDER, AudioSourceMode.DEFAULT,
+                AudioSourceMode.MIC, AudioSourceMode.UNPROCESSED)
+                .filter { sdk >= 29 || it != AudioSourceMode.VOICE_PERFORMANCE }
+            var word = LibraryRouter.route(0x5354000f, sdk)
+            for (entry in expected) {
+                assertEquals(entry.sourceValue, (word and 15) - 1)
+                word = word ushr 4
+            }
+            assertEquals(0, word)
+        }
+        assertEquals(0x01, LibraryRouter.route(0x53540010, 0))
+        assertEquals(0x21, LibraryRouter.route(0x53540010, 1))
+    }
+
+    @Test fun durableAndDraftInputsKeepReleasedRouteAndSourceRulesOnDeviceChanges() {
+        for (available in listOf(routes, InputRouteMode.entries, listOf(InputRouteMode.BUILTIN_MIC))) {
+            for (offered in listOf(sources, listOf(AudioSourceMode.DEFAULT, AudioSourceMode.MIC))) {
+                val options = NativeSettingsAudioOptions(44100, available, sources = offered)
+                for (source in AudioSourceMode.entries + listOf(null)) for (route in InputRouteMode.entries + listOf(null)) {
+                    val input = base.copy(source = source, route = route, channelMode = null, format = null, codec = null)
+                    val restored = options.resolveAudio(input, false)
+                    val expected = input.copy(source = source?.takeIf { it in offered } ?: offered.first(),
+                        route = route ?: InputRouteMode.AUTO, channelMode = ChannelMode.MONO, format = ExportFormat.WAV,
+                        sampleRate = 44100, codec = ExportCodec.PCM_16)
+                    assertEquals(expected, restored)
+                    if (route != null) {
+                        assertEquals(expected.copy(route = route.takeIf { it in available } ?: available.first()),
+                            options.resolveAudio(input, true))
+                    }
+                }
+            }
+        }
+        val raw = base.copy(format = ExportFormat.FLAC, channelMode = ChannelMode.STEREO,
+            silenceGate = "1;0;20:-40,20000:-60")
+        val draft = NativeSettingsAudioOptions(48000, routes, sources = sources)
+            .resolve(SettingsUiDraft.normalized(raw))
+        assertEquals(raw.copy(silenceGate = "2;0;20:-40,20000:-60;6.0"), draft.snapshot)
+    }
+
+    @Test fun optionsAreReusedOnlyWhileCurrentDeviceChoicesAndOrderingMatch() {
+        val a = NativeSettingsAudioOptions(44100, routes, sources = sources)
+        assertSame(a, a.forRate(44100, routes, 96000))
+        val b = a.forRate(48000, routes)
+        assertNotSame(a, b)
+        assertEquals(48000, b.rates.first())
+        assertSame(sources, b.sources)
+        val c = b.forRate(48000, InputRouteMode.entries)
+        assertNotSame(b, c)
+        assertSame(InputRouteMode.entries, c.routes)
+        assertEquals(12345, c.forRate(0, c.routes, 12345).rates.first())
+        assertEquals(standardSampleRates(), c.forRate(-1, c.routes, 0).rates)
+    }
+
 }

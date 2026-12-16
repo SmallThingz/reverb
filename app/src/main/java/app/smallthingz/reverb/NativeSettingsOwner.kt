@@ -366,7 +366,7 @@ internal class NativeSettingsOwner(
         val current = state
         if (!current.hasUnsavedChanges) return
         errors = NativeSettingsRetentionErrors()
-        audioOptions = NativeSettingsAudioOptions(current.baseline.sampleRate, routes)
+        audioOptions = audioOptions.forRate(current.baseline.sampleRate, routes)
         draft.undo()
         refreshBattery()
         refreshMoveAvailability()
@@ -443,7 +443,7 @@ internal class NativeSettingsOwner(
 
     private fun applyChange(command: Int, next: SettingsSnapshot) {
         val current = state.displayed
-        if (command == 2) audioOptions = NativeSettingsAudioOptions(next.sampleRate, routes)
+        if (command == 2) audioOptions = audioOptions.forRate(next.sampleRate, routes)
         val edited = current.copy(snapshot = next)
         draft.edited(if (command == 3) resolveAudio(edited, current.snapshot.sampleRate) else edited,
             explicitOutputChoice = command == 5)
@@ -497,7 +497,7 @@ internal class NativeSettingsOwner(
     }
 
     private fun resolveAudio(value: SettingsUiDraft, fallback: Int): SettingsUiDraft {
-        val options = NativeSettingsAudioOptions(value.snapshot.sampleRate, routes, fallback)
+        val options = audioOptions.forRate(value.snapshot.sampleRate, routes, fallback)
         return options.resolve(value).also { audioOptions = options }
     }
 
@@ -739,7 +739,7 @@ internal class NativeSettingsOwner(
                             val stored = persistence.readStoredConfiguration()
                             readMalformedSilence = stored.malformedSilence
                             routes = supportedInputRouteModes(context)
-                            val options = NativeSettingsAudioOptions(stored.sampleRate, routes,
+                            val options = audioOptions.forRate(stored.sampleRate, routes,
                                 snapshot.sampleRate.takeIf { it > 0 } ?: 48_000)
                             options.baseline(stored).also { audioOptions = options }
                         },

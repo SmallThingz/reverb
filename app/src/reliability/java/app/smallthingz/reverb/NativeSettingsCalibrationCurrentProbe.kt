@@ -240,6 +240,7 @@ internal fun verifyNativeSettingsCalibrationCurrent(
             lateinit var startBounds: Rect
             var startHeight = 0
             main {
+                check(decodeSilenceCalibrationHistogram(settings.owner.snapshot.silenceHistogram) == null)
                 startBounds = bounds(button); startHeight = silence.height; down = SystemClock.uptimeMillis()
                 motion(MotionEvent.ACTION_DOWN, down, startBounds.exactCenterX(), startBounds.exactCenterY(), down)
                 check(settings.owner.calibration.running && settings.owner.calibration.holding)
@@ -254,10 +255,11 @@ internal fun verifyNativeSettingsCalibrationCurrent(
             settle()
             main {
                 check(silence.height == startHeight)
-                val controller = settings.owner.calibration
+                val owner = settings.owner
+                val measured = decodeSilenceCalibrationHistogram(owner.snapshot.silenceHistogram) != null
                 cases.put(JSONObject().put("case", "live_controller_calibration")
-                    .put("measured", controller.measured != null).put("error", controller.error ?: JSONObject.NULL))
-                check(controller.measured != null) { "Live calibration failed: ${controller.error}" }
+                    .put("measured", measured).put("error", owner.calibration.error ?: JSONObject.NULL))
+                check(measured) { "Live calibration failed: ${owner.calibration.error}" }
             }
         }
         // Rebind only this real attached section's callback seam: native hit routing remains unchanged.

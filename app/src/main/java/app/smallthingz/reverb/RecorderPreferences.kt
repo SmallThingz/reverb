@@ -43,8 +43,18 @@ private inline fun <T> List<T>.entryByStorageCode(value: Int, code: (T) -> Byte)
     return null
 }
 
-private fun <T : Enum<T>> Iterable<T>.entryByLegacyValue(value: String?, default: T): T =
-    firstOrNull { it.legacyPrefValue == value } ?: default
+/** One read path for typed settings. No editor, no migration write-back and no JNI
+ * for a canonical value, absent key or a wrong-typed non-string. */
+abstract class RecorderChoice<T : Any> internal constructor(private val key: PrefKey, private val field: Int) {
+    protected abstract val fallback: T
+    abstract fun fromStorageCode(value: Int): T?
+
+    fun fromLegacyPrefValue(value: String?): T =
+        if (value == null) fallback else fromStorageCode(CapturePolicy.legacyChoice(field, value)) ?: fallback
+
+    internal fun read(prefs: SharedPreferences): T =
+        readByteBackedPreference(prefs, key, fallback, ::fromStorageCode, ::fromLegacyPrefValue)
+}
 
 enum class RetentionMode(val storageCode: Byte) {
     SIZE(0),
@@ -68,11 +78,10 @@ enum class ExportFormat(
     val extension: String get() = when (this) { WAV -> "wav"; FLAC -> "flac" }
     val outputMimeType: String get() = when (this) { WAV -> "audio/wav"; FLAC -> "audio/flac" }
 
-    companion object {
-        fun fromStorageCode(value: Int): ExportFormat? =
+    companion object : RecorderChoice<ExportFormat>(PrefKey.OUTPUT_FORMAT, 0) {
+        override val fallback get() = WAV
+        override fun fromStorageCode(value: Int): ExportFormat? =
             entries.entryByStorageCode(value, ExportFormat::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): ExportFormat = entries.entryByLegacyValue(value, WAV)
     }
 }
 
@@ -80,11 +89,10 @@ enum class ExportCodec(val storageCode: Byte) {
     PCM_16(1),
     ;
 
-    companion object {
-        fun fromStorageCode(value: Int): ExportCodec? =
+    companion object : RecorderChoice<ExportCodec>(PrefKey.OUTPUT_CODEC, 1) {
+        override val fallback get() = PCM_16
+        override fun fromStorageCode(value: Int): ExportCodec? =
             entries.entryByStorageCode(value, ExportCodec::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): ExportCodec = entries.entryByLegacyValue(value, PCM_16)
     }
 }
 
@@ -100,11 +108,10 @@ enum class PcmSampleFormat(
     PCM_FLOAT(R.string.sample_format_float_32, 32, 4, AudioFormat.ENCODING_PCM_FLOAT, 3),
     ;
 
-    companion object {
-        fun fromStorageCode(value: Int): PcmSampleFormat? =
+    companion object : RecorderChoice<PcmSampleFormat>(PrefKey.PCM_SAMPLE_FORMAT, 2) {
+        override val fallback get() = PCM_16
+        override fun fromStorageCode(value: Int): PcmSampleFormat? =
             entries.entryByStorageCode(value, PcmSampleFormat::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): PcmSampleFormat = entries.entryByLegacyValue(value, PCM_16)
     }
 }
 
@@ -129,34 +136,17 @@ enum class AudioSourceMode(
     val sourceValue: Int get() = storageCode.toInt()
 
     companion object {
-        private val preferredOrder = listOf(
-            VOICE_RECOGNITION,
-            VOICE_COMMUNICATION,
-            VOICE_PERFORMANCE,
-            CAMCORDER,
-            DEFAULT,
-            MIC,
-            UNPROCESSED,
-            VOICE_CALL,
-            VOICE_UPLINK,
-            VOICE_DOWNLINK,
-            REMOTE_SUBMIX,
-        )
-        fun defaultMode(): AudioSourceMode = preferredOrder.first()
+        private val eligibleModes = audioRows(0x5354000f, Build.VERSION.SDK_INT) { code ->
+            entries.entryByStorageCode(code, AudioSourceMode::storageCode)
+        }
+
+        fun defaultMode(): AudioSourceMode = eligibleModes.first()
 
         fun fromStorageCode(value: Int): AudioSourceMode =
             entries.entryByStorageCode(value, AudioSourceMode::storageCode) ?: defaultMode()
 
-        private val eligibleModes = Collections.unmodifiableList(preferredOrder.filter { mode ->
-            !mode.requiresPrivilegedCapturePermission &&
-                (mode != VOICE_PERFORMANCE || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-        })
-
         fun availableModes(): List<AudioSourceMode> = eligibleModes
     }
-
-    private val requiresPrivilegedCapturePermission: Boolean
-        get() = this == VOICE_CALL || this == VOICE_UPLINK || this == VOICE_DOWNLINK || this == REMOTE_SUBMIX
 }
 
 enum class InputRouteMode(
@@ -167,11 +157,10 @@ enum class InputRouteMode(
     BUILTIN_MIC(R.string.input_route_builtin_mic, 1),
     ;
 
-    companion object {
-        fun fromStorageCode(value: Int): InputRouteMode? =
+    companion object : RecorderChoice<InputRouteMode>(PrefKey.INPUT_ROUTE, 3) {
+        override val fallback get() = AUTO
+        override fun fromStorageCode(value: Int): InputRouteMode? =
             entries.entryByStorageCode(value, InputRouteMode::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): InputRouteMode = entries.entryByLegacyValue(value, AUTO)
     }
 }
 
@@ -185,11 +174,10 @@ enum class ChannelMode(
     STEREO(R.string.channel_mode_stereo, 2, AudioFormat.CHANNEL_IN_STEREO, 2),
     ;
 
-    companion object {
-        fun fromStorageCode(value: Int): ChannelMode? =
+    companion object : RecorderChoice<ChannelMode>(PrefKey.CHANNEL_MODE, 4) {
+        override val fallback get() = DEFAULT_CHANNEL_MODE
+        override fun fromStorageCode(value: Int): ChannelMode? =
             entries.entryByStorageCode(value, ChannelMode::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): ChannelMode = entries.entryByLegacyValue(value, MONO)
     }
 }
 
@@ -201,11 +189,10 @@ enum class AppThemeMode(
     DARK(2),
     ;
 
-    companion object {
-        fun fromStorageCode(value: Int): AppThemeMode? =
+    companion object : RecorderChoice<AppThemeMode>(PrefKey.THEME_MODE, 5) {
+        override val fallback get() = SYSTEM
+        override fun fromStorageCode(value: Int): AppThemeMode? =
             entries.entryByStorageCode(value, AppThemeMode::storageCode)
-
-        fun fromLegacyPrefValue(value: String?): AppThemeMode = entries.entryByLegacyValue(value, SYSTEM)
     }
 }
 
@@ -334,13 +321,7 @@ fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     return powerManager.isIgnoringBatteryOptimizations(context.packageName)
 }
 
-fun getConfiguredThemeMode(context: Context): AppThemeMode = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.THEME_MODE,
-    default = AppThemeMode.SYSTEM,
-    fromStorageCode = AppThemeMode::fromStorageCode,
-    fromLegacyPrefValue = AppThemeMode::fromLegacyPrefValue,
-)
+fun getConfiguredThemeMode(context: Context): AppThemeMode = AppThemeMode.read(getRecorderPreferences(context))
 
 internal data class ConfiguredBufferAvailability(
     val oneShotEnabled: Boolean,
@@ -479,50 +460,20 @@ internal fun finishOnboarding(
     }
 }
 
-fun getConfiguredOutputFormat(context: Context): ExportFormat = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.OUTPUT_FORMAT,
-    default = ExportFormat.WAV,
-    fromStorageCode = ExportFormat::fromStorageCode,
-    fromLegacyPrefValue = ExportFormat::fromLegacyPrefValue,
-)
+fun getConfiguredOutputFormat(context: Context): ExportFormat = ExportFormat.read(getRecorderPreferences(context))
 
-fun getConfiguredOutputCodec(context: Context): ExportCodec = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.OUTPUT_CODEC,
-    default = ExportCodec.PCM_16,
-    fromStorageCode = ExportCodec::fromStorageCode,
-    fromLegacyPrefValue = ExportCodec::fromLegacyPrefValue,
-)
+fun getConfiguredOutputCodec(context: Context): ExportCodec = ExportCodec.read(getRecorderPreferences(context))
 
-fun getConfiguredPcmSampleFormat(context: Context): PcmSampleFormat = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.PCM_SAMPLE_FORMAT,
-    default = PcmSampleFormat.PCM_16,
-    fromStorageCode = PcmSampleFormat::fromStorageCode,
-    fromLegacyPrefValue = PcmSampleFormat::fromLegacyPrefValue,
-)
+fun getConfiguredPcmSampleFormat(context: Context): PcmSampleFormat = PcmSampleFormat.read(getRecorderPreferences(context))
 
 fun getConfiguredAudioSourceMode(context: Context): AudioSourceMode =
     AudioSourceMode.fromStorageCode(
         getRecorderPreferences(context).safeInt(PrefKey.AUDIO_SOURCE, AudioSourceMode.defaultMode().storageCode.toInt()),
     )
 
-fun getConfiguredInputRouteMode(context: Context): InputRouteMode = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.INPUT_ROUTE,
-    default = InputRouteMode.AUTO,
-    fromStorageCode = InputRouteMode::fromStorageCode,
-    fromLegacyPrefValue = InputRouteMode::fromLegacyPrefValue,
-)
+fun getConfiguredInputRouteMode(context: Context): InputRouteMode = InputRouteMode.read(getRecorderPreferences(context))
 
-fun getConfiguredChannelMode(context: Context): ChannelMode = readByteBackedPreference(
-    prefs = getRecorderPreferences(context),
-    key = PrefKey.CHANNEL_MODE,
-    default = DEFAULT_CHANNEL_MODE,
-    fromStorageCode = ChannelMode::fromStorageCode,
-    fromLegacyPrefValue = ChannelMode::fromLegacyPrefValue,
-)
+fun getConfiguredChannelMode(context: Context): ChannelMode = ChannelMode.read(getRecorderPreferences(context))
 
 fun getConfiguredSampleRate(context: Context): Int {
     val prefs = getRecorderPreferences(context)
@@ -614,10 +565,24 @@ fun resolveOperationalSampleRate(
     isInputConfigSupported(context, rate, sourceMode, routeMode, channelMode, sampleFormat)
 }
 
-fun supportedInputRouteModes(context: Context): List<InputRouteMode> = buildList {
-    add(InputRouteMode.AUTO)
-    if (findBuiltInMicrophone(context) != null) add(InputRouteMode.BUILTIN_MIC)
+// Low nibble first; encode code+1 so DEFAULT and AUTO are not terminators.
+private inline fun <T : Any> audioRows(op: Int, facts: Int, bind: (Int) -> T?): List<T> {
+    var rows = LibraryRouter.route(op, facts)
+    val result = ArrayList<T>(8 - Integer.numberOfLeadingZeros(rows) / 4)
+    while (rows != 0) {
+        result.add(checkNotNull(bind((rows and 15) - 1)))
+        rows = rows ushr 4
+    }
+    return Collections.unmodifiableList(result)
 }
+
+private object InputRouteChoices {
+    val lists = Array(2) { audioRows(0x53540010, it, InputRouteMode::fromStorageCode) }
+}
+
+// Cache immutable choices, never the result of a device query.
+fun supportedInputRouteModes(context: Context): List<InputRouteMode> =
+    InputRouteChoices.lists[if (findBuiltInMicrophone(context) != null) 1 else 0]
 
 fun standardSampleRates(): List<Int> = SupportedRates.rates
 

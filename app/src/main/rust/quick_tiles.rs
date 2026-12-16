@@ -140,6 +140,83 @@ pub unsafe extern "system" fn rows(env: Env, _: Object, raw: Object, history: u8
     result
 }
 
+// Compact UTF-16 JNI records, not a storage format. Each includes a slot and
+// tag, then zero or two IDs for history, one ID and two scalars for a tile.
+// Sorting is a fixed slot walk. Tombstones occupy a slot but own no identity.
+const TOMBSTONE: u16 = 3;
+const FIELD_LIMIT: usize = SLOTS * 66;
+const WIRE_LIMIT: usize = 1 + SLOTS * 78; // newline + slot + 3 bars + two IDs + NOT_ADDED
+
+fn encode(mut fields: &[u16], history: bool, wire: &mut [u16; WIRE_LIMIT]) -> Option<usize> {
+    let mut slots = [None; SLOTS];
+    while !fields.is_empty() {
+        let (&slot, body) = fields.split_first()?;
+        let width = if !history { 35 } else if *body.first()? == TOMBSTONE { 1 } else { 65 };
+        let (row, tail) = body.split_at_checked(width)?;
+        if slots.get_mut(slot as usize)?.replace(row).is_some() {
+            return None;
+        }
+        fields = tail;
+    }
+    let mut out = wire.iter_mut();
+    let mut emit = |ch| {
+        *out.next()? = ch;
+        Some(())
+    };
+    emit(49)?; // version 1
+    for slot in 0..SLOTS {
+        let Some(row) = slots[slot] else { continue };
+        emit(10)?;
+        emit(48 + slot as u16)?;
+        emit(124)?;
+        if row.len() == 1 {
+            for &c in b"USED" { emit(c as u16)?; }
+            continue;
+        }
+        let revision = &row[1..33];
+        if !id(revision) || history && !id(&row[33..]) {
+            return None;
+        }
+        // Revision and lifetime are separate namespaces, as on legacy reads.
+        for prior in slots[..slot].iter().flatten() {
+            if prior.len() != 1 && (revision == &prior[1..33] || history && row[33..] == prior[33..]) {
+                return None;
+            }
+        }
+        for &c in revision { emit(c)?; }
+        emit(124)?;
+        let tag = row[0] as usize;
+        let label = if history {
+            for &c in &row[33..] { emit(c)?; }
+            STATES.get(tag)?
+        } else {
+            let (buffer, amount) = (row[33], row[34]);
+            if buffer > 1 { return None; }
+            duration(amount.into(), row[0].into())?;
+            emit(48 + buffer)?;
+            emit(124)?;
+            if amount >= 100 { emit(48 + amount / 100)?; }
+            if amount >= 10 { emit(48 + amount / 10 % 10)?; }
+            emit(48 + amount % 10)?;
+            UNITS.get(tag)?
+        };
+        emit(124)?;
+        for &c in *label { emit(c as u16)?; }
+    }
+    Some(WIRE_LIMIT - out.len())
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_quickTileWire"]
+unsafe extern "system" fn wire(env: Env, _: Object, fields: Object, history: u8) -> Object {
+    let mut output = [0; WIRE_LIMIT];
+    let Some(n) = crate::utf16::utf16_bounded(env, fields, FIELD_LIMIT, |s| {
+        encode(s, history != 0, &mut output)
+    }).flatten() else {
+        return null_mut();
+    };
+    ((**env).new_string)(env, output.as_ptr(), n as i32)
+}
+
 // Inputs carry exact equality observations, never a lossy fingerprint.
 // Matching history wins; continuity may retain only installation identity.
 const fn history_choice(editing: bool, facts: u8) -> i32 {
@@ -307,5 +384,74 @@ mod tests {
         assert_eq!(parse(&definitions, false, &mut rows), Some(2));
         assert_eq!(&rows[0][2..], &[1, 12, 0]);
         assert_eq!(&rows[1][2..], &[0, 2, 1]);
+    }
+
+    #[test]
+    fn wire_normalizes_order_and_checks_every_capacity_boundary() {
+        let mut wire = [0; WIRE_LIMIT];
+        let mut fields = Vec::new();
+        let mut expected = String::from("1");
+        for slot in 0..8 {
+            expected.push_str(&format!("\n{slot}|{slot:032x}|{:032x}|NOT_ADDED", slot + 1));
+        }
+        for slot in (0u16..8).rev() {
+            fields.extend([slot, 1]);
+            fields.extend(format!("{slot:032x}{:032x}", slot + 1).encode_utf16());
+        }
+        assert_eq!(fields.len(), FIELD_LIMIT);
+        assert_eq!(encode(&fields, true, &mut wire), Some(WIRE_LIMIT));
+        assert_eq!(String::from_utf16(&wire).unwrap(), expected);
+        // A prefix ending at a row boundary is a different valid transaction.
+        for end in 0..fields.len() {
+            assert_eq!(encode(&fields[..end], true, &mut wire).is_some(), end % 66 == 0);
+        }
+        for bad in [vec![8, 3], vec![0, 3, 0, 3], vec![1, 4]] {
+            assert_eq!(encode(&bad, true, &mut wire), None);
+        }
+        for index in [0, 1, 2, 34] {
+            let mut bad = fields.clone();
+            bad[index] = match index {
+                0 => 6, // duplicate slot
+                1 => 4, // invalid state
+                2 => 0xd800, // non-ID
+                _ => b'X' as u16,
+            };
+            assert_eq!(encode(&bad, true, &mut wire), None);
+        }
+        for off in [2, 34] {
+            let mut duplicate = fields.clone();
+            duplicate.copy_within(off..off + 32, off + 66);
+            assert_eq!(encode(&duplicate, true, &mut wire), None);
+        }
+    }
+
+    #[test]
+    fn writer_matches_legacy_decimal_and_rejects_partial_or_invalid_definitions() {
+        let mut wire = [0; WIRE_LIMIT];
+        let mut row = vec![7, 0];
+        row.extend([97; 32]);
+        row.extend([1, 1]);
+        for end in 1..row.len() {
+            assert_eq!(encode(&row[..end], false, &mut wire), None);
+        }
+        for (tag, unit) in ["SECONDS", "MINUTES", "HOURS"].iter().enumerate() {
+            row[1] = tag as u16;
+            for amount in 0u16..=1000 {
+                row[35] = amount;
+                let n = encode(&row, false, &mut wire);
+                if amount == 0 || amount > (if tag == 2 { 24 } else { 999 }) {
+                    assert_eq!(n, None);
+                } else {
+                    let text = String::from_utf16(&wire[..n.unwrap()]).unwrap();
+                    assert_eq!(text, format!("1\n7|{}|1|{amount}|{unit}", "a".repeat(32)));
+                }
+            }
+        }
+        row[35] = 1;
+        row[34] = 2;
+        assert_eq!(encode(&row, false, &mut wire), None);
+        row[34] = 0;
+        row[1] = 3;
+        assert_eq!(encode(&row, false, &mut wire), None);
     }
 }

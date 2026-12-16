@@ -214,8 +214,9 @@ impl Window<'_> {
         &self,
         hz: f64,
         f: Fit,
-        fitted: (&mut [f64], &mut [f64]),
+        fitted: &mut [f64],
         bins: core::ops::RangeInclusive<usize>,
+        edge: &[(f64, f64)],
         out: &mut Spectrum,
     ) {
         let angle = 2. * PI * hz / self.rate;
@@ -224,33 +225,26 @@ impl Window<'_> {
         let phase = (self.frames - 1) as f64 * angle / 2.;
         let mean = unsafe { sum * (f.c * cos(phase) + f.s * sin(phase)) / self.frames as f64 };
         let (mut c, mut s) = (1., 0.);
-        let mid = fitted.0.len().min(self.frames);
-        let mut blocks = [&mut fitted.0[..mid], &mut fitted.1[..self.frames - mid]];
-        let mut weights = self.weights.iter();
-        for part in &mut blocks {
-            for (y, &w) in part.iter_mut().zip(&mut weights) {
-                *y = (f.c * c + f.s * s - mean) * w;
-                (c, s) = (c * dc - s * ds, s * dc + c * ds);
-            }
+        let fitted = &mut fitted[..self.frames];
+        for (y, &w) in fitted.iter_mut().zip(self.weights) {
+            *y = (f.c * c + f.s * s - mean) * w;
+            (c, s) = (c * dc - s * ds, s * dc + c * ds);
         }
         let scale = 4. / (self.gain * self.gain);
         let hz_per_bin = self.rate / self.n as f64;
-        for bin in bins {
+        for (bin, &(re, im)) in bins.zip(edge) {
             let angle = -2. * PI * bin as f64 / self.n as f64;
             let (dc, ds) = unsafe { (cos(angle), sin(angle)) };
             let phase = angle * self.pad as f64;
             (c, s) = unsafe { (cos(phase), sin(phase)) };
             let (mut x, mut y) = (0., 0.);
-            for part in &blocks {
-                for &v in part.iter() {
-                    x += v * c;
-                    y += v * s;
-                    (c, s) = (c * dc - s * ds, s * dc + c * ds);
-                }
+            for &v in fitted.iter() {
+                x += v * c;
+                y += v * s;
+                (c, s) = (c * dc - s * ds, s * dc + c * ds);
             }
-            out.re[bin] -= x;
-            out.im[bin] -= y;
-            out.p[bin] = out.abs2(bin)
+            let (re, im) = (re - x, im - y);
+            out.p[bin] = (re * re + im * im)
                 * if bin == self.n / 2 {
                     scale * 0.25
                 } else {
@@ -260,7 +254,7 @@ impl Window<'_> {
         }
     }
 
-    fn calibrate(&mut self, raw: &mut [f64], spill: &mut [f64], out: &mut Spectrum) {
+    fn calibrate(&mut self, raw: &mut [f64], edges: &Edges, out: &mut Spectrum) {
         // Edge eligibility is the final consumer of the raw FFT powers.
         // Each residual overwrites its entire fitted prefix before reading it.
         let ny = self.n / 2;
@@ -308,7 +302,7 @@ impl Window<'_> {
                 } else {
                     ny - self.edges..=ny
                 };
-                self.residual(hz, f, (raw, spill), bins, out);
+                self.residual(hz, f, raw, bins, &edges[index], out);
             }
             out.fp[index] = f.power;
             out.fh[index] = if (hz - 20.).abs() < 0.0001 { 20. } else { hz };
@@ -318,26 +312,36 @@ impl Window<'_> {
         }
     }
 
-    fn analyze(&mut self, twiddle: &[f64], out: Spectrum) {
+    fn analyze(&mut self, twiddle: &[f64], re: &mut [f64], mut out: Spectrum) {
         let n = self.n;
         let ny = n / 2;
         if self.frames < n {
-            out.re[..n].fill(0.)
+            re.fill(0.)
         }
         for (i, (&v, &w)) in self.samples.iter().zip(self.weights).enumerate() {
             let index = (i + self.pad).reverse_bits() >> (usize::BITS - n.trailing_zeros());
-            out.re[index] = (v - self.mean) * w;
+            re[index] = (v - self.mean) * w;
         }
-        fft(&mut out.re[..n], out.im, twiddle);
+        // The two uncommitted result lanes are exactly one imaginary FFT
+        // lane when their spare final bins are excluded. Only the last
+        // butterfly spans the split; its sole upper result is Nyquist.
+        fft(re, &mut out.p[..ny], &mut out.hz[..ny], twiddle);
+        out.p[ny] = out.hz[0];
 
-        // Only DC through Nyquist can feed calibration. Lend the discarded
-        // FFT tails to raw powers (ny + 1), then fitted samples (n in total).
-        let (re, raw) = out.re.split_at_mut(ny + 1);
-        let (im, spill) = out.im.split_at_mut(ny + 1);
-        let mut out = Spectrum { re, im, ..out };
+        // Interpolation overwrites the complex inputs. Only the residuals
+        // need original bins, at most four at DC and five at Nyquist.
+        let mut edges: Edges = [[(0., 0.); 5]; 2];
+        if self.frames >= ny {
+            for (dst, bins) in edges.iter_mut().zip([1..=self.edges, ny - self.edges..=ny]) {
+                for (item, bin) in dst.iter_mut().zip(bins) {
+                    *item = (re[bin], out.p[bin]);
+                }
+            }
+        }
         let scale = 4. / (self.gain * self.gain);
-        for (i, x) in raw.iter_mut().enumerate() {
-            *x = out.abs2(i)
+        let raw = &mut re[..=ny];
+        for (i, (x, &y)) in raw.iter_mut().zip(out.p.iter()).enumerate() {
+            *x = (*x * *x + y * y)
                 * if i == 0 || i == ny {
                     scale * 0.25
                 } else {
@@ -399,23 +403,19 @@ impl Window<'_> {
             out.hz[i] = hz;
         }
         if self.frames >= ny {
-            self.calibrate(raw, spill, &mut out)
+            self.calibrate(re, &edges, &mut out)
         }
     }
 }
 
+// ceil(2n / frames) <= 4 for every calibrated window (frames >= n/2).
+type Edges = [[(f64, f64); 5]; 2];
+
 struct Spectrum<'a> {
-    re: &'a mut [f64],
-    im: &'a mut [f64],
     p: &'a mut [f64],
     hz: &'a mut [f64],
     fp: &'a mut [f64],
     fh: &'a mut [f64],
-}
-impl Spectrum<'_> {
-    fn abs2(&self, i: usize) -> f64 {
-        self.re[i] * self.re[i] + self.im[i] * self.im[i]
-    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -471,10 +471,10 @@ fn butterfly_pairs<const BOTH: bool>(
     }
 }
 
-fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
+fn fft_half(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
     // The input is real. Start adjacent butterflies together and initialize
     // imaginary lanes as their first complex values instead of clearing them.
-    let k = re.len() / 2;
+    let k = re.len();
     let c0 = twiddle[0];
     let s0 = twiddle[1];
     let c1 = twiddle[k];
@@ -495,8 +495,8 @@ fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
         *i = [0. + y0, 0. + y1, 0. - y0, 0. - y1];
     }
     let mut len = 8;
-    while len < re.len() {
-        let step = re.len() / len;
+    while len <= re.len() {
+        let step = twiddle.len() / len;
         for (r, i) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
             let (ra, rb) = r.split_at_mut(len / 2);
             let (ia, ib) = i.split_at_mut(len / 2);
@@ -516,10 +516,17 @@ fn fft(re: &mut [f64], im: &mut [f64], twiddle: &[f64]) {
         }
         len *= 2;
     }
+}
+
+pub(super) fn fft(re: &mut [f64], ia: &mut [f64], ib: &mut [f64], twiddle: &[f64]) {
+    let len = re.len();
+    debug_assert_eq!(twiddle.len(), len);
+    debug_assert_eq!((ia.len(), ib.len()), (len / 2, len / 2));
+    let (ra, rb) = re.split_at_mut(len / 2);
+    fft_half(ra, ia, twiddle);
+    fft_half(rb, ib, twiddle);
     // The last butterfly's upper outputs are discarded except for Nyquist.
     // Keep the exact twiddle arithmetic even for the DC/Nyquist pair.
-    let (ra, rb) = re.split_at_mut(len / 2);
-    let (ia, ib) = im.split_at_mut(len / 2);
     let (dc_re, dc_im) = (ra[0], ia[0]);
     let (c, s) = (twiddle[0], twiddle[1]);
     let x = c * rb[0] - s * ib[0];
@@ -612,7 +619,7 @@ fn reverb_silence_words(n: i32, channels: i32) -> i32 {
         return 0;
     }
     let bins = n / 2 + 1;
-    2 * channels * bins + 4 * channels + 7 + 5 * n + 2 + bins + 2 + GATE_WORDS as i32
+    2 * channels * bins + 4 * channels + 7 + 4 * n + bins + 2 + GATE_WORDS as i32
 }
 
 /// Safety: JNI adapter establishes the geometry, alignment, capacity and disjointness.
@@ -690,8 +697,7 @@ unsafe fn reverb_silence_analyze(
     let (window, tail) = tail.split_at_mut(n);
     let (twiddle, tail) = tail.split_at_mut(n);
     let (samples, tail) = tail.split_at_mut(n);
-    let (im, tail) = tail.split_at_mut(n);
-    let (re, cache) = tail.split_at_mut(n + 2);
+    let (re, cache) = tail.split_at_mut(n);
     let pad = (n - m) / 2;
     let partial = m >= n / 2 && m < n;
     let span = if partial { m } else { n };
@@ -784,14 +790,12 @@ unsafe fn reverb_silence_analyze(
             edges: (2 * n).div_ceil(m.max(n / 2)),
         };
         let out = Spectrum {
-            re,
-            im,
             p: &mut powers[c * bins..(c + 1) * bins],
             hz: &mut freq[c * bins..(c + 1) * bins],
             fp: &mut fp[2 * c..2 * c + 2],
             fh: &mut fh[2 * c..2 * c + 2],
         };
-        input.analyze(twiddle, out);
+        input.analyze(twiddle, re, out);
     }
     if count == 0 {
         return invalid;

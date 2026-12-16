@@ -51,14 +51,19 @@ internal fun decodeQuickSaveTileAddedStates(raw: String): QuickSaveTileAddedHist
     return QuickSaveTileAddedHistory(result, usedSlots)
 }
 
-internal fun encodeQuickSaveTileAddedStates(history: QuickSaveTileAddedHistory): String = buildString {
-    append('1')
-    for (slot in history.usedSlots.sorted()) {
-        append("\n$slot|")
-        val value = history.observations[slot]
-        if (value == null) append("USED") else append("${value.revision}|${value.lifetimeId}|${value.state.name}")
+// JNI fields only: slot, state (3 = tombstone), then both exact IDs if present.
+internal fun encodeQuickSaveTileAddedStates(history: QuickSaveTileAddedHistory): String {
+    require(history.usedSlots.size <= QUICK_SAVE_TILE_COUNT)
+    val fields = buildString(history.usedSlots.size * 66) {
+        for (slot in history.usedSlots) {
+            require(slot in 0 until QUICK_SAVE_TILE_COUNT)
+            val value = history.observations[slot]
+            append(slot.toChar()).append((value?.state?.ordinal ?: 3).toChar())
+            if (value != null) append(value.revision).append(value.lifetimeId)
+        }
     }
-}.also { requireNotNull(CapturePolicy.quickTileRows(it, true)) }
+    return requireNotNull(CapturePolicy.quickTileWire(fields, true))
+}
 
 private enum class TileHistoryChoice { OBSERVED, CONTINUITY, PRIOR, NEW_UNKNOWN, NEW_ABSENT }
 private fun Boolean.evidence(bit: Int) = if (this) bit else 0

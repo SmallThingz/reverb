@@ -451,6 +451,7 @@ pub mod duration {
 /// and durable transaction. Actions project gates once, never on frame reads.
 pub mod settings {
     pub mod draft;
+    pub mod audio;
     /// Android keeps Activity/launcher identity and supplies facts at each
     /// real boundary. No read before leaving a panel authorizes a later grant.
     pub fn preferences(op: i32, facts: i32) -> i32 {
@@ -491,6 +492,9 @@ pub mod settings {
                 let commands = [2, 3, 1, 3, 3, 5, 4, 4];
                 commands.iter().enumerate().fold(0, |word, (i, c)| word | (*c << (i * 3)))
             }
+            15 => audio::sources(facts),
+            16 => audio::routes(facts != 0),
+            17 => audio::resolve(facts),
             _ => 0,
         }
     }
