@@ -99,24 +99,111 @@ pub unsafe extern "system" fn order(env: Env, _: Object, array: Object, count: i
     critical(env, array, true, |data| {
         let words = core::slice::from_raw_parts_mut(data.cast::<i64>(), 2 * n);
         let (times, indices) = words.split_at_mut(n);
-        for (i, slot) in indices.iter_mut().enumerate() {
-            *slot = i as i64;
-        }
-        if n < 2 {
-            return;
-        }
-        if times[..n - 1].windows(2).all(|pair| pair[0] >= pair[1]) {
-            let pos = times[..n - 1].partition_point(|t| *t >= times[n - 1]);
-            indices[pos..].rotate_right(1);
-        } else {
-            indices.sort_unstable_by(|&a, &b| {
-                times[b as usize]
-                    .cmp(&times[a as usize])
-                    .then_with(|| a.cmp(&b))
-            });
-        }
+        order_indices(times, indices);
     })
     .is_some() as u8
+}
+
+fn order_indices(times: &[i64], indices: &mut [i64]) {
+    for (i, slot) in indices.iter_mut().enumerate() {
+        *slot = i as i64;
+    }
+    let n = times.len();
+    if n < 2 {
+        return;
+    }
+    if times[..n - 1].windows(2).all(|pair| pair[0] >= pair[1]) {
+        let pos = times[..n - 1].partition_point(|t| *t >= times[n - 1]);
+        indices[pos..].rotate_right(1);
+    } else {
+        order_batch(times, indices);
+    }
+}
+
+#[inline(never)] // Batch scratch must not enter the ordinary progress path.
+fn order_batch(times: &[i64], indices: &mut [i64]) {
+    let n = times.len();
+    if times.windows(2).all(|pair| pair[0] <= pair[1]) {
+        // Keep reverse-ordered recovery linear as well. Reverse the equal
+        // time groups, not their original order within each group.
+        let (mut end, mut dst) = (n, 0);
+        while end > 0 {
+            let mut first = end - 1;
+            while first > 0 && times[first - 1] == times[end - 1] {
+                first -= 1;
+            }
+            for i in first..end {
+                indices[dst] = i as i64;
+                dst += 1;
+            }
+            end = first;
+        }
+        return;
+    }
+    if n <= 256 {
+        // Up to 128 journal jobs plus 128 completed presentation rows.
+        // Merge only unsettled pairs of runs. Left wins ties: its input
+        // ordinals all came before the right run's, even after earlier merges.
+        let mut left = [0u8; 128];
+        let at = |i: i64| times[i as usize];
+        let mut width = 1;
+        while width < n {
+            for run in indices.chunks_mut(2 * width) {
+                if run.len() <= width || at(run[width - 1]) >= at(run[width]) {
+                    continue;
+                }
+                for (dst, &src) in left[..width].iter_mut().zip(&run[..width]) {
+                    *dst = src as u8;
+                }
+                let (mut a, mut b) = (0, width);
+                for dst in 0..run.len() {
+                    if a == width {
+                        break; // The rest of the right run is already in place.
+                    }
+                    let index = i64::from(left[a]);
+                    if b == run.len() || at(index) >= at(run[b]) {
+                        run[dst] = index;
+                        a += 1;
+                    } else {
+                        run[dst] = run[b];
+                        b += 1;
+                    }
+                }
+            }
+            width *= 2;
+        }
+        return;
+    }
+
+    // Preserve the full pre-existing JNI length contract, not just the common
+    // bounded presentation case. Use the same constant-space heap shape as
+    // capture_writer::sort_ids; rank indices by signed time then input ordinal.
+    let later = |a: i64, b: i64| {
+        times[b as usize]
+            .cmp(&times[a as usize])
+            .then_with(|| a.cmp(&b))
+            .is_gt()
+    };
+    let sift = |heap: &mut [i64], mut root: usize| {
+        while root < heap.len() / 2 {
+            let mut child = root * 2 + 1;
+            if child + 1 < heap.len() && later(heap[child + 1], heap[child]) {
+                child += 1;
+            }
+            if !later(heap[child], heap[root]) {
+                break;
+            }
+            heap.swap(root, child);
+            root = child;
+        }
+    };
+    for root in (0..n / 2).rev() {
+        sift(indices, root);
+    }
+    for end in (1..n).rev() {
+        indices.swap(0, end);
+        sift(&mut indices[..end], 0);
+    }
 }
 
 // Materialization is resumable only from a persisted stage. An interrupted
@@ -338,6 +425,54 @@ pub extern "system" fn percent(_: Env, _: Object, value: f32) -> i32 {
 #[cfg(test)]
 mod materialization_tests {
     use super::*;
+
+    #[test]
+    fn order_save_indices_preserves_signed_time_and_equal_input_ordinals() {
+        let compare = |times: &[i64]| {
+            let mut actual = vec![-1; times.len()];
+            let mut expected: Vec<i64> = (0..times.len() as i64).collect();
+            expected.sort_unstable_by(|&a, &b| {
+                times[b as usize]
+                    .cmp(&times[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            order_indices(times, &mut actual);
+            assert_eq!(actual, expected);
+        };
+
+        // Exhaust all short sequences crossing the signed range and ties.
+        let hostile = [i64::MIN, -1, 0, 1, i64::MAX];
+        for n in 0..=6 {
+            for mut ord in 0..5usize.pow(n as u32) {
+                let mut times = [0; 6];
+                for t in &mut times[..n] {
+                    *t = hostile[ord % 5];
+                    ord /= 5;
+                }
+                compare(&times[..n]);
+            }
+        }
+
+        // Exercise real recovery counts and both sides of the scratch bound.
+        let mut seed = 71u64;
+        for n in [7, 31, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4096] {
+            let mut times: Vec<_> = (0..n as i64).rev().collect();
+            compare(&times);
+            times[n - 1] = i64::MAX;
+            compare(&times);
+            times.reverse();
+            compare(&times);
+            for buckets in [1, 2, 9, u64::MAX] {
+                for _ in 0..16 {
+                    for t in &mut times {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        *t = (seed.rotate_right(24) % buckets) as i64;
+                    }
+                    compare(&times);
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_persisted_entry_and_effect_failure_barrier() {

@@ -68,7 +68,9 @@ pub(crate) struct Table {
     pub release_string_chars: unsafe extern "system" fn(Env, Object, *const u16),
     _slots_167_to_170: [*const c_void; 4],
     pub get_array_length: unsafe extern "system" fn(Env, Object) -> i32,
-    _slots_172_to_175: [*const c_void; 4],
+    _slot_172: *const c_void,
+    pub get_object_array_element: unsafe extern "system" fn(Env, Object, i32) -> Object,
+    _slots_174_to_175: [*const c_void; 2],
     pub new_byte_array: unsafe extern "system" fn(Env, i32) -> Object,
     _slots_177_to_178: [*const c_void; 2],
     pub new_int_array: unsafe extern "system" fn(Env, i32) -> Object,
@@ -142,6 +144,7 @@ const _: () = {
     assert!(offset_of!(Table, release_string_chars) == 166 * pointer);
     assert!(offset_of!(Table, get_string_region) == 220 * pointer);
     assert!(offset_of!(Table, get_array_length) == 171 * pointer);
+    assert!(offset_of!(Table, get_object_array_element) == 173 * pointer);
     assert!(offset_of!(Table, new_byte_array) == 176 * pointer);
     assert!(offset_of!(Table, new_int_array) == 179 * pointer);
     assert!(offset_of!(Table, new_long_array) == 180 * pointer);

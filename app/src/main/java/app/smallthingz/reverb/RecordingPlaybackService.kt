@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -40,6 +41,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -56,7 +58,12 @@ class RecordingPlaybackService : Service() {
     private var source: InlinePlayerMediaSource? = null
     private var opening: Job? = null
     private var providerOpenDeadline: Runnable? = null
-    private var quietStart: Job? = null
+    private class QuietStart(val media: MediaPlayer, val generation: Long, val revision: Long, val receipt: Long) {
+        lateinit var job: Job
+    }
+    private var quietStart: QuietStart? = null
+    // Same-generation, same-player controls can nest without advancing a scrub's revision.
+    private var controlReceipt = 0L
     private val prepared get() = ownership.prepared
     private val playing get() = ownership.playing
     private val position get() = ownership.position
@@ -75,6 +82,7 @@ class RecordingPlaybackService : Service() {
         }
     }
     private var focus: AudioFocusRequest? = null
+    private var focusConfirmed = false
     private lateinit var audio: AudioManager
     private var session: MediaSession? = null
     private var publishedMetadataTitle: String? = null
@@ -173,8 +181,12 @@ class RecordingPlaybackService : Service() {
                     media.setAudioAttributes(attributes)
                     media.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
                     media.setOnPreparedListener { current ->
-                        if (currentPlayer(token, current)) guarded {
-                            when (ownership.prepared(current.duration)) {
+                        if (currentPlayer(token, current)) guardedControl(controlReceipt) {
+                            val measuredDuration = current.duration
+                            // Preparation is a one-shot physical acknowledgement.
+                            // A newer command for the same installed player still needs it.
+                            if (!currentPlayer(token, current)) return@guardedControl
+                            when (ownership.prepared(measuredDuration)) {
                                 PlaybackEffect.RESTORE -> {
                                     // Preserve a retained position without changing a newer command's intent.
                                     ownership.seeks.request(position, false)?.let { current.seekTo(it) }
@@ -187,15 +199,23 @@ class RecordingPlaybackService : Service() {
                         }
                     }
                     media.setOnSeekCompleteListener { current ->
-                        if (currentPlayer(token, current) && ownership.seeks.pending) guarded {
-                            val queued = ownership.seeks.completed()
-                            if (queued != null) current.seekTo(queued)
-                            else if (ownership.settled(current.currentPosition) == PlaybackEffect.RESUME) resume()
-                            else publish()
+                        if (currentPlayer(token, current) && ownership.seeks.pending) {
+                            val receipt = controlReceipt
+                            guardedControl(receipt) {
+                                val queued = ownership.seeks.completed()
+                                if (queued != null) {
+                                    current.seekTo(queued)
+                                } else {
+                                    val sampledPosition = current.currentPosition
+                                    if (!currentReceipt(receipt) || !currentPlayer(token, current)) return@guardedControl
+                                    if (ownership.settled(sampledPosition) == PlaybackEffect.RESUME) resume()
+                                    else publish()
+                                }
+                            }
                         }
                     }
                     media.setOnCompletionListener { current ->
-                        if (currentPlayer(token, current) && playing) guarded {
+                        if (currentPlayer(token, current) && playing) guardedControl(controlReceipt) {
                             when (ownership.completed(hasCurrentScrub())) {
                                 PlaybackEffect.PUBLISH -> { main.removeCallbacks(progress); publish() }
                                 PlaybackEffect.HOLD -> pauseTransport(releaseFocus = false)
@@ -328,71 +348,162 @@ class RecordingPlaybackService : Service() {
 
     private fun queueExternalTransport(
         target: Long = Long.MAX_VALUE, restart: Boolean = true, sessionSeek: Boolean = false,
-    ) = guarded {
-        ownership.discontinuity()
-        quietStart?.cancel()
-        quietStart = null
-        ownership.clearQuiet()
-        main.removeCallbacks(idleRelease)
+    ) {
+        if (destroyed) return
         val generation = ownership.generation
-        val command = ownership.beginExternalCommand(target, restart, sessionSeek)
-        val revision = ownership.transportIntentRevision
-        // Publishing synchronously revokes the exact scrub lease; UI collector scheduling is
-        // not part of audible authority. No UI callback is retained by the service.
-        publish()
-        check(main.post {
-            if (!destroyed && ownership.currentGesture(generation, revision)) {
-                ownership.delivered()
-                guarded {
+        val previousRevision = ownership.transportIntentRevision
+        val receipt = ++controlReceipt
+        guardedControl(receipt) {
+            ownership.discontinuity()
+            cancelQuietStart()
+            if (!currentControl(generation, previousRevision, receipt)) return
+            main.removeCallbacks(idleRelease)
+            val command = ownership.beginExternalCommand(target, restart, sessionSeek)
+            val revision = ownership.transportIntentRevision
+            fun ownsCommand() = currentReceipt(receipt) && ownership.currentGesture(generation, revision)
+            // Publishing synchronously revokes the exact scrub lease; a nested
+            // same-player seek may replace it without changing that revision again.
+            publish()
+            if (!ownsCommand()) return
+            val posted = main.post {
+                if (!ownsCommand()) return@post
+                guardedControl(receipt) {
+                    ownership.delivered()
                     // Resolve the row only after delivery: a verified rename may have rebound it.
                     if (command == 1L shl 32) resume()
                     else recording?.let { seekMatching(it, command.toInt(), command ushr 32 == 3L) }
                 }
             }
-        }) { "Playback command dispatch was rejected" }
+            if (ownsCommand()) check(posted) { "Playback command dispatch was rejected" }
+        }
+    }
+
+    private fun currentReceipt(receipt: Long) = !destroyed && controlReceipt == receipt
+
+    private fun currentControl(generation: Long, revision: Long, receipt: Long): Boolean =
+        currentReceipt(receipt) && ownership.generation == generation && ownership.transportIntentRevision == revision
+
+    private fun quietOwner(start: QuietStart): Boolean =
+        quietStart === start && !start.job.isCancelled && !start.job.isCompleted &&
+            currentPlayer(start.generation, start.media) && currentControl(start.generation, start.revision, start.receipt)
+
+    private fun takeQuietStart(): Job? {
+        val retired = quietStart
+        quietStart = null
+        return retired?.job
+    }
+
+    private fun cancelQuietStart(external: Boolean = false) {
+        val retired = takeQuietStart()
+        if (external) ownership.cancelStarts() else ownership.clearQuiet()
+        retired?.cancel()
     }
 
     private fun resume() {
         val effect = ownership.requestPlay()
         if (effect == PlaybackEffect.IGNORE) return
         main.removeCallbacks(idleRelease)
-        when (effect) {
-            PlaybackEffect.PUBLISH -> { publish(); return }
-            PlaybackEffect.REWIND -> { recording?.let { seekMatching(it, 0, true) }; return }
-            PlaybackEffect.START -> Unit
-            else -> return
-        }
-        ensureForeground()
-        val selectedPlayer = player ?: return
-        val generation = ownership.generation
-        val revision = ownership.transportIntentRevision
-        quietStart?.cancel()
-        ownership.awaitQuiet()
-        publish()
-        quietStart = scope.launch {
-            try {
-                check(previewQuietCoordinator.awaitQuiet()) { "Previous audio preview could not be silenced" }
-                if (!currentPlayer(generation, selectedPlayer) || !ownership.currentGesture(generation, revision) ||
-                    ownership.afterQuiet() != PlaybackEffect.START) return@launch
-                if (!acquireFocus()) {
-                    pauseCurrent()
-                    AppFeedbackCenter.post(getString(R.string.recording_playback_focus_denied), FeedbackTone.ERROR)
-                    return@launch
+        val retired = quietStart
+        // Duplicate resume on the same intent must not replace an in-flight
+        // AudioFocus request or take its not-yet-confirmed ownership.
+        if (effect == PlaybackEffect.START && retired != null && quietOwner(retired)) return
+        val receipt = ++controlReceipt
+        guardedControl(receipt) {
+            when (effect) {
+                PlaybackEffect.PUBLISH -> { publish(); return }
+                PlaybackEffect.REWIND -> { recording?.let { seekMatching(it, 0, true) }; return }
+                PlaybackEffect.START -> Unit
+                else -> return
+            }
+            val generation = ownership.generation
+            val revision = ownership.transportIntentRevision
+            ensureForeground()
+            if (!currentControl(generation, revision, receipt)) return
+            val selected = player ?: return
+            val start = QuietStart(selected, generation, revision, receipt)
+            start.job = scope.launch(start = CoroutineStart.LAZY) {
+                val mine = coroutineContext.job
+                fun ownsStart() = start.job === mine && quietOwner(start)
+                try {
+                    if (!ownsStart()) return@launch
+                    val quiet = previewQuietCoordinator.awaitQuiet()
+                    if (!ownsStart()) return@launch
+                    check(quiet) { "Previous audio preview could not be silenced" }
+                    if (!ownership.mayStartAfterQuiet()) return@launch
+                    val focusResult = acquireFocus()
+                    if (!ownsStart()) return@launch
+                    when (focusResult) {
+                        FocusAdmission.REPLACED -> return@launch
+                        FocusAdmission.DENIED -> {
+                            pauseCurrent()
+                            AppFeedbackCenter.post(getString(R.string.recording_playback_focus_denied), FeedbackTone.ERROR)
+                            return@launch
+                        }
+                        FocusAdmission.GRANTED -> Unit
+                    }
+                    // Returning from Android AudioFocus is not a start receipt.
+                    // The exact request and the current Rust quiet permit must agree.
+                    if (ownership.consumeQuietStart() != PlaybackEffect.START) return@launch
+                    try {
+                        selected.start()
+                    } catch (failure: Exception) {
+                        if (!ownsStart()) settleRetiredHardwareStart(selected, generation)
+                        throw failure
+                    }
+                    if (!ownsStart()) {
+                        settleRetiredHardwareStart(selected, generation)
+                        return@launch
+                    }
+                    applyProgress(ownership.started(observed()))
+                    publish()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (ownsStart()) fail(error)
+                } finally {
+                    if (quietStart === start && start.job === mine) {
+                        quietStart = null
+                        if (currentControl(generation, revision, receipt) && ownership.waitingForQuiet) ownership.clearQuiet()
+                    }
                 }
-                ownership.clearQuiet()
-                selectedPlayer.start()
-                applyProgress(ownership.started(observed()))
+            }
+            // Main.immediate can run inline. Install before cancelling the old
+            // owner or publishing to a synchronous Android/UI observer.
+            quietStart = start
+            ownership.awaitQuiet()
+            var launched = false
+            try {
+                retired?.job?.cancel()
+                if (!quietOwner(start)) return
                 publish()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (currentPlayer(generation, selectedPlayer) && ownership.currentGesture(generation, revision)) fail(error)
+                if (quietOwner(start)) launched = start.job.start()
+            } finally {
+                if (!launched) {
+                    if (quietStart === start) {
+                        quietStart = null
+                        if (currentControl(generation, revision, receipt)) ownership.clearQuiet()
+                    }
+                    start.job.cancel()
+                }
             }
         }
     }
 
-    private fun acquireFocus(): Boolean {
-        if (focus != null) return true
+    /** A reentrant pause can arrive before START has published PLAYING. */
+    private fun settleRetiredHardwareStart(media: MediaPlayer, generation: Long) {
+        if (!currentPlayer(generation, media) || playing) return
+        val revision = ownership.transportIntentRevision
+        val receipt = controlReceipt
+        cleanup {
+            if (media.isPlaying && currentControl(generation, revision, receipt) && player === media &&
+                ownership.active && !playing) media.pause()
+        }
+    }
+
+    private enum class FocusAdmission { GRANTED, DENIED, REPLACED }
+
+    private fun acquireFocus(): FocusAdmission {
+        if (focus != null) return if (focusConfirmed) FocusAdmission.GRANTED else FocusAdmission.REPLACED
         val token = ownership.generation
         lateinit var request: AudioFocusRequest
         request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -403,70 +514,129 @@ class RecordingPlaybackService : Service() {
                     pauseFromControls()
                 }
             }, main).build()
+        focusConfirmed = false
         focus = request
         val granted = audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (!granted) abandonFocus()
-        return granted
+        return when (PlaybackControlPlan.focus(focus === request, granted)) {
+            PlaybackControlPlan.FOCUS_RETAIN -> {
+                focusConfirmed = true
+                FocusAdmission.GRANTED
+            }
+            PlaybackControlPlan.FOCUS_RETIRE_DENIED -> {
+                abandonFocus()
+                FocusAdmission.DENIED
+            }
+            PlaybackControlPlan.FOCUS_RETIRE_LATE_GRANT -> {
+                // The synchronous callback may have abandoned while Android
+                // was still deciding this exact request. Do not clear its replacement.
+                cleanup { audio.abandonAudioFocusRequest(request) }
+                FocusAdmission.REPLACED
+            }
+            else -> FocusAdmission.REPLACED
+        }
     }
 
     private fun abandonFocus() {
         val owned = focus
         focus = null
+        focusConfirmed = false
         if (owned != null) cleanup { audio.abandonAudioFocusRequest(owned) }
     }
 
     internal fun pauseMatching(expected: RecordingEntity) {
         if (recording?.let { samePlaybackRecording(it, expected) } == true) pauseCurrent()
     }
-    internal fun pauseCurrent() = guarded {
-        ownership.pauseCurrent()
-        RecordingPlayback.revokeScrub(this)
-        pauseTransport(releaseFocus = true)
+    internal fun pauseCurrent() {
+        if (destroyed) return
+        val receipt = ++controlReceipt
+        guardedControl(receipt) {
+            ownership.pauseCurrent()
+            val generation = ownership.generation
+            val revision = ownership.transportIntentRevision
+            RecordingPlayback.revokeScrub(this)
+            if (currentControl(generation, revision, receipt)) pauseTransport(releaseFocus = true, receipt = receipt)
+        }
     }
-    internal fun suspendForGestureMatching(expected: RecordingEntity, authority: RecordingScrubAuthority) = guarded {
+
+    internal fun suspendForGestureMatching(expected: RecordingEntity, authority: RecordingScrubAuthority) {
         val key = authority.key
-        if (!authority.active || !ownsRecording(expected) ||
-            !ownership.currentGesture(key.generation, key.transportIntentRevision)) return@guarded
-        val handoff = ownership.handoff(player != null, authority.resumePlayback)
-        // The gesture AudioTrack owns audible playback; keep focus until it resumes or is cancelled.
-        pauseTransport(releaseFocus = false)
-        if (handoff == PlaybackEffect.HOLD) authority.acknowledgePlaybackSuspended()
-    }
-    private fun pauseTransport(releaseFocus: Boolean) {
-        quietStart?.cancel()
-        quietStart = null
-        ownership.clearQuiet()
-        val sample = playing && prepared
-        if (sample) player?.pause()
-        if (sample && !ownership.seeks.pending) ownership.paused(player?.currentPosition ?: position, sampled = true)
-        else ownership.paused()
-        main.removeCallbacks(progress)
-        if (releaseFocus) abandonFocus()
-        publish()
-        demotePaused()
-    }
-    internal fun seekMatching(expected: RecordingEntity, target: Int, resume: Boolean) = guarded {
-        if (recording?.let { samePlaybackRecording(it, expected) } != true) return@guarded
-        RecordingPlayback.revokeScrub(this)
-        ownership.discontinuity()
-        quietStart?.cancel()
-        quietStart = null
-        ownership.clearQuiet()
-        if (resume) {
-            main.removeCallbacks(idleRelease)
-            ensureForeground()
+        if (destroyed || !authority.active || !ownsRecording(expected) ||
+            !ownership.currentGesture(key.generation, key.transportIntentRevision)) return
+        val receipt = ++controlReceipt
+        guardedControl(receipt) {
+            val handoff = ownership.handoff(player != null, authority.resumePlayback)
+            // The gesture AudioTrack owns audible playback; keep focus until it resumes or is cancelled.
+            if (pauseTransport(releaseFocus = false, receipt = receipt) && handoff == PlaybackEffect.HOLD &&
+                authority.active && ownership.currentGesture(key.generation, key.transportIntentRevision)
+            ) authority.acknowledgePlaybackSuspended()
         }
-        ownership.seekWithIntent(target, resume)
-        if (prepared) {
-            if (playing) player?.pause()
-            ownership.paused()
+    }
+
+    private fun pauseTransport(releaseFocus: Boolean, receipt: Long = ++controlReceipt): Boolean =
+        guardedControl(receipt, false) {
+            val generation = ownership.generation
+            val revision = ownership.transportIntentRevision
+            cancelQuietStart()
+            if (!currentControl(generation, revision, receipt)) return@guardedControl false
+            val selected = player
+            val wasPlaying = playing
+            val wasPrepared = prepared
+            val plan = PlaybackControlPlan.pause(wasPlaying, wasPrepared, pending = false, releaseFocus = releaseFocus)
+            if (plan and PlaybackControlPlan.PAUSE_MEDIA != 0) selected?.pause()
+            if (!currentControl(generation, revision, receipt) || player !== selected) return@guardedControl false
+            val sampled = PlaybackControlPlan.pause(wasPlaying, wasPrepared, ownership.seeks.pending, releaseFocus)
+            val sample = sampled and PlaybackControlPlan.SAMPLE_PAUSE != 0
+            val pausedPosition = if (sample) selected?.currentPosition ?: position else 0
+            if (!currentControl(generation, revision, receipt) || player !== selected) return@guardedControl false
+            ownership.paused(pausedPosition, sampled = sample)
             main.removeCallbacks(progress)
-            ownership.seeks.request(position, resume)?.let { player?.seekTo(it) }
+            if (plan and PlaybackControlPlan.RELEASE_FOCUS != 0) abandonFocus()
+            if (!currentControl(generation, revision, receipt)) return@guardedControl false
+            publish()
+            if (!currentControl(generation, revision, receipt)) return@guardedControl false
+            demotePaused()
+            currentControl(generation, revision, receipt)
         }
-        if (!resume) abandonFocus()
-        publish()
-        if (!resume) demotePaused()
+
+    internal fun seekMatching(expected: RecordingEntity, target: Int, resume: Boolean) {
+        if (destroyed || recording?.let { samePlaybackRecording(it, expected) } != true) return
+        val generation = ownership.generation
+        val before = ownership.transportIntentRevision
+        val receipt = ++controlReceipt
+        guardedControl(receipt) {
+            RecordingPlayback.revokeScrub(this)
+            if (!currentControl(generation, before, receipt)) return
+            // Supersede an undelivered external hold without advancing the
+            // scrub revision of a direct resume-seek. Revoke before Android reentry.
+            val retired = takeQuietStart()
+            ownership.beginDirectSeek()
+            retired?.cancel()
+            if (!currentControl(generation, before, receipt)) return
+            if (resume) {
+                main.removeCallbacks(idleRelease)
+                ensureForeground()
+                if (!currentControl(generation, before, receipt)) return
+            }
+            ownership.seekWithIntent(target, resume)
+            val revision = ownership.transportIntentRevision
+            val selected = player
+            val plan = PlaybackControlPlan.seek(resume, prepared, playing)
+            if (plan and PlaybackControlPlan.SEEK_MEDIA != 0) {
+                if (plan and PlaybackControlPlan.PAUSE_MEDIA != 0) selected?.pause()
+                if (!currentControl(generation, revision, receipt) || player !== selected) return
+                ownership.paused()
+                main.removeCallbacks(progress)
+                ownership.seeks.request(position, resume)?.let { selected?.seekTo(it) }
+            }
+            if (!currentControl(generation, revision, receipt)) return
+            val demote = plan and PlaybackControlPlan.DEMOTE != 0
+            if (demote) abandonFocus()
+            if (!currentControl(generation, revision, receipt)) return
+            publish()
+            if (demote && currentControl(generation, revision, receipt)) demotePaused()
+        }
     }
+
     internal fun stopMatching(expected: RecordingEntity) {
         if (recording?.let { samePlaybackRecording(it, expected) } == true) finishPlayback()
     }
@@ -543,24 +713,27 @@ class RecordingPlaybackService : Service() {
         if (advancing) ownership.observed(player?.currentPosition ?: position)
         val anchor = PlaybackPositionAnchor(position, SystemClock.elapsedRealtime(), advancing, duration,
             ownership.clockEpoch, clockIdentity)
+        val session = session
         RecordingPlayback.publish(this, RecordingPlaybackState(recording, ownership.ready, playing,
             position, duration, ownership.generation, wantsPlayback = ownership.wantsPlayback,
             transportIntentRevision = ownership.transportIntentRevision, playbackAnchor = anchor))
-        if (!updateNotification) return
-        val session = session ?: return
+        if (!updateNotification || session == null || this.session !== session) return
         val title = recording?.displayName.orEmpty()
         // Seeks and transport changes still publish their clock/state, but not identical metadata.
         if (publishedMetadataTitle != title || publishedMetadataDuration != duration) {
             session.setMetadata(MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, duration.toLong()).build())
+            // A synchronous Stop or replacement can close this session in setMetadata.
+            // A pause on the same session still needs the outer state update.
+            if (this.session !== session) return
             publishedMetadataTitle = title
             publishedMetadataDuration = duration
         }
         session.setPlaybackState(PlaybackState.Builder().setActions(
             PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_STOP or PlaybackState.ACTION_SEEK_TO)
             .setState(ownership.sessionState, position.toLong(), if (playing) 1f else 0f).build())
-        if (updateNotification && ownership.active) {
+        if (this.session === session && ownership.active) {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
         }
     }
@@ -638,9 +811,8 @@ class RecordingPlaybackService : Service() {
                     scrubAdmission = null
                 }
                 Effect.CANCEL_QUIET -> {
-                    quietStart?.cancel()
-                    quietStart = null
-                    ownership.cancelStarts()
+                    ++controlReceipt
+                    cancelQuietStart(external = true)
                 }
                 Effect.RETIRE -> ownership.retire()
                 Effect.CANCEL_OPEN -> {
@@ -708,6 +880,16 @@ class RecordingPlaybackService : Service() {
     private inline fun guarded(block: () -> Unit) {
         if (destroyed) return
         try { block() } catch (error: Exception) { fail(error) }
+    }
+    private inline fun guardedControl(receipt: Long, block: () -> Unit) {
+        guardedControl(receipt, Unit, block)
+    }
+    private inline fun <T> guardedControl(receipt: Long, retired: T, block: () -> T): T {
+        if (!currentReceipt(receipt)) return retired
+        return try { block() } catch (error: Exception) {
+            if (currentReceipt(receipt)) fail(error)
+            retired
+        }
     }
     private fun cleanup(block: () -> Unit) {
         runCleanupReportingThrowable(block, ::reportCleanup)

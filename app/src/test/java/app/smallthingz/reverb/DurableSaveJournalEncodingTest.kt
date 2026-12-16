@@ -1,6 +1,7 @@
 package app.smallthingz.reverb
 
 import java.io.ByteArrayInputStream
+import java.io.DataOutputStream
 import java.io.DataInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -216,6 +217,149 @@ class DurableSaveJournalEncodingTest {
         assertEquals(enlarged, journal.decode(encoded, directory))
         journal.validateEncoded(encoded, directory)
         assertArrayEquals(encoded, journal.encode(journal.decode(encoded, directory)))
+    }
+
+    @Test
+    fun nativeWriterMatchesReleasedSchemaAcrossCohortsAndModifiedUtfBoundaries() = withJournal { journal, directory ->
+        val template = journal.decode(golden("queued-v2.bin"), directory)
+        val range = template.source.range
+        val malformedUnicode = "A\u0000\u007f\u0080\u07ff\u0800\ud800\udc00\uffff\udbff"
+        val target = RecordingOutputTarget("/fixture/output.wav", "generated-$malformedUnicode", "audio/wav",
+            RecordingStorageType.FILE, "/fixture", Long.MIN_VALUE, staging = true,
+            stagingDisplayName = "\u0000stage", stagingIdentity = "s\udfff", publishedIdentity = "p\u07ff")
+        for (rows in listOf(1, 15, 16, 17, 31, 33)) {
+            val record = template.copy(
+                request = template.request.copy(name = malformedUnicode.repeat(35), directoryId = "A".repeat(192)),
+                error = "\u0800".repeat(8192),
+                creationName = "\u0080".repeat(193),
+                materializedDurationMillis = Long.MAX_VALUE,
+                source = template.source.copy(
+                    range = range.copy(segments = List(rows) { range.segments.single() },
+                        leadingContext = List(rows + 2) { range.leadingContext.single() },
+                        trailingContext = List(rows - 1) { range.trailingContext.single() }),
+                    objects = List(rows + 2) { template.source.objects[it % template.source.objects.size] },
+                ),
+                output = target.takeIf { rows % 2 == 1 },
+                fingerprint = StableOutputFingerprint(CopyDigest(Long.MIN_VALUE, ByteArray(32) { (it * 29).toByte() }),
+                    null, malformedUnicode).takeIf { rows % 3 != 0 },
+            )
+            val expected = priorEncode(record, directory)
+            assertArrayEquals("rows=$rows", expected, journal.encode(record))
+            assertArrayEquals(expected, SaveManifestEmitter(record, { directory }, expected.size).encode())
+            assertEquals("Save manifest too large", assertThrows(IOException::class.java) {
+                SaveManifestEmitter(record, { directory }, expected.size - 1).encode()
+            }.message)
+        }
+    }
+
+    @Test
+    fun opaquePathRunsOnlyAfterTheOldIdBudgetAndRethrowsTheSameError() = withJournal { journal, directory ->
+        val record = journal.decode(golden("queued-v2.bin"), directory)
+        val plain = record.source.range.segments.single()
+        val fault = AssertionError("fixture absolute path revoked")
+        var observed = 0
+        val opaque = object : File(plain.record.file.path) {
+            override fun getAbsolutePath(): String {
+                observed++
+                throw fault
+            }
+        }
+        val edited = record.copy(source = record.source.copy(range = record.source.range.copy(
+            segments = arrayListOf(plain.copy(record = plain.record.copy(file = opaque))))))
+        val row = firstSegmentIdOffset(priorEncode(record, directory))
+        val tooSmall = 8 + row + 7
+        assertEquals("Save manifest too large", assertThrows(IOException::class.java) {
+            SaveManifestEmitter(edited, { directory }, tooSmall).encode()
+        }.message)
+        assertEquals(0, observed)
+        assertSame(fault, assertThrows(AssertionError::class.java) {
+            SaveManifestEmitter(edited, { directory }, tooSmall + 1).encode()
+        })
+        assertEquals(1, observed)
+    }
+
+    @Test
+    fun earlierOversizedNameBeatsLaterOpaquePathAndBadHeaderBeatsSourceAuthority() = withJournal { journal, directory ->
+        val record = journal.decode(golden("queued-v2.bin"), directory)
+        val plain = record.source.range.segments.single()
+        val later = object : File(plain.record.file.path) {
+            override fun getAbsolutePath(): String = throw AssertionError("must never observe the later path")
+        }
+        val names = record.source.objects.map {
+            if (it.sourcePath == plain.record.file.absolutePath) it.copy(name = "X".repeat(8193)) else it
+        }
+        val bad = record.copy(source = record.source.copy(
+            range = record.source.range.copy(segments = arrayListOf(plain, plain.copy(record = plain.record.copy(file = later)))),
+            objects = names,
+        ))
+        assertEquals("Oversized save field", assertThrows(IOException::class.java) { journal.encode(bad) }.message)
+        val oversized = record.copy(request = record.request.copy(name = "X".repeat(8193)))
+        assertEquals("Oversized save field", assertThrows(IOException::class.java) {
+            SaveManifestEmitter(oversized, { throw AssertionError("must never read source authority") },
+                DurableSaveJournal.MAX_MANIFEST_BYTES).encode()
+        }.message)
+    }
+
+    // Independent pre-migration JVM codec, only used to check bytes.
+    private fun priorEncode(record: DurableSaveRecord, directory: File): ByteArray {
+        val body = DurableSaveManifestBuffer()
+        DataOutputStream(body).use { out ->
+            out.writeInt(0x5256534a); out.writeInt(2); out.writeUTF(record.id); out.writeByte(record.stage.code)
+            with(record.request) {
+                out.writeUTF(name); out.writeUTF(directoryId); out.writeByte(format.storageCode.toInt())
+                out.writeByte(codec.storageCode.toInt()); out.writeInt(sampleRate); out.writeInt(channelCount)
+                out.writeByte(sampleFormat.storageCode.toInt()); out.writeInt(flacCompression)
+            }
+            out.writeUTF(record.error); out.writeUTF(record.creationName); out.writeLong(record.materializedDurationMillis)
+            val names = record.source.objects.associate { DurablePcmPins.sourceFile(directory, it).absolutePath to it.name }
+            with(record.source.range) {
+                out.writeLong(startedAtMillis); out.writeLong(endedAtMillis); out.writeDouble(durationSeconds)
+                for (group in listOf(segments, leadingContext, trailingContext)) {
+                    out.writeInt(group.size)
+                    for (segment in group) {
+                        with(segment.record) {
+                            out.writeLong(id.toLong()); out.writeUTF(requireNotNull(names[file.absolutePath]))
+                            out.writeLong(createdAtMillis); out.writeLong(payloadBytes); out.writeLong(sampleFrames)
+                            out.writeInt(sampleRate); out.writeInt(channelCount); out.writeByte(sampleFormat.storageCode.toInt())
+                            out.writeInt(payloadChecksum); out.writeLong(headerGeneration); out.writeLong(payloadOffsetBytes)
+                        }
+                        with(segment) {
+                            out.writeLong(startFrame); out.writeLong(frameCount); out.writeLong(payloadOffsetBytes)
+                            out.writeLong(payloadBytesAtAcquire); out.writeInt(payloadChecksumAtAcquire)
+                            out.writeDouble(timelineStartSeconds); out.writeDouble(timelineEndSeconds)
+                            out.writeBoolean(continuesPreviousChunkAtAcquire); out.writeLong(timelineStartFrame)
+                        }
+                    }
+                }
+            }
+            out.writeInt(record.source.objects.size)
+            for (proof in record.source.objects) {
+                out.writeUTF(proof.name); out.writeUTF(proof.identity); out.writeLong(proof.payloadOffset)
+                out.writeLong(proof.payloadBytes); out.writeInt(proof.checksum); out.writeUTF(proof.sourcePath)
+                out.writeUTF(proof.sourceDirectoryIdentity); out.writeUTF(proof.storeDirectoryIdentity)
+            }
+            out.writeBoolean(record.output != null)
+            record.output?.let {
+                out.writeUTF(it.id); out.writeUTF(it.displayName); out.writeUTF(it.mimeType)
+                out.writeInt(it.storageType.storageCode.toInt()); out.writeUTF(it.directoryId); out.writeLong(it.startedAtMillis)
+                out.writeBoolean(it.staging); out.writeUTF(it.stagingDisplayName); out.writeUTF(it.stagingIdentity)
+                out.writeUTF(it.publishedIdentity)
+            }
+            out.writeBoolean(record.fingerprint != null)
+            record.fingerprint?.let {
+                out.writeLong(it.digest.byteCount); out.write(it.digest.sha256)
+                out.writeUTF(it.fileKey.orEmpty()); out.writeUTF(it.providerIdentity.orEmpty())
+            }
+        }
+        return body.finishWithChecksum()
+    }
+
+    private fun firstSegmentIdOffset(bytes: ByteArray): Int = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+        input.readInt(); input.readInt(); input.readUTF(); input.readByte()
+        input.readUTF(); input.readUTF(); input.readByte(); input.readByte()
+        input.readInt(); input.readInt(); input.readByte(); input.readInt()
+        input.readUTF(); input.readUTF(); repeat(4) { input.readLong() }; input.readInt()
+        bytes.size - input.available()
     }
 
     private fun golden(name: String): ByteArray {

@@ -32,6 +32,8 @@ internal object SaveSegmentWire {
     const val SLAB_ROWS = 16
     const val SEGMENT_WORDS = FIELDS + 2
     external fun decodeSegments(bytes: ByteArray, start: Int, limit: Int, remaining: Int, fields: LongArray): Long
+    external fun writeManifest(fields: LongArray, texts: Array<String?>, bytes: ByteArray, digest: ByteArray?,
+        bodyLimit: Int, presence: Int, effect: java.util.function.LongBinaryOperator): Boolean
 }
 
 internal enum class DurableSaveStage(val code: Int) {
@@ -76,9 +78,21 @@ internal class DurableSaveManifestBuffer(
         super.write(bytes, offset, length)
     }
 
-    fun finishWithChecksum(): ByteArray {
+    internal fun checksumBody(): Long {
         if (count > bodyLimit) throw IOException(message)
-        val checksum = CRC32().apply { update(buf, 0, count) }.value
+        return CRC32().apply { update(buf, 0, count) }.value
+    }
+
+    internal fun withNativeTrailer(trailer: ByteArray): ByteArray {
+        if (count > bodyLimit) throw IOException(message)
+        return ByteArray(count + 8).also { result ->
+            System.arraycopy(buf, 0, result, 0, count)
+            System.arraycopy(trailer, 0, result, count, 8)
+        }
+    }
+
+    fun finishWithChecksum(): ByteArray {
+        val checksum = checksumBody()
         return ByteArray(count + 8).also { result ->
             System.arraycopy(buf, 0, result, 0, count)
             for (index in 0 until 8) result[count + index] = (checksum ushr ((7 - index) * 8)).toByte()
@@ -440,58 +454,8 @@ internal class DurableSaveJournal(
         return entries
     }
 
-    internal fun encode(record: DurableSaveRecord): ByteArray {
-        val body = DurableSaveManifestBuffer()
-        DataOutputStream(body).use { out ->
-            out.writeInt(MAGIC); out.writeInt(VERSION); out.text(record.id); out.writeByte(record.stage.code)
-            with(record.request) {
-                out.text(name); out.text(directoryId); out.writeByte(format.storageCode.toInt())
-                out.writeByte(codec.storageCode.toInt()); out.writeInt(sampleRate); out.writeInt(channelCount)
-                out.writeByte(sampleFormat.storageCode.toInt()); out.writeInt(flacCompression)
-            }
-            out.text(record.error)
-            out.text(record.creationName)
-            out.writeLong(record.materializedDurationMillis)
-            val sourceCount = record.source.objects.size
-            if (sourceCount !in 1..DurablePcmPins.MAX_OBJECTS) throw IOException("Invalid save pin count")
-            val sourceDirectory = directory(record.id)
-            val sourceNames = HashMap<String, String>(sourceCount * 4 / 3 + 1)
-            for (proof in record.source.objects) {
-                sourceNames[DurablePcmPins.sourceFile(sourceDirectory, proof).absolutePath] = proof.name
-            }
-            with(record.source.range) {
-                val segmentWire = SegmentWireScratch()
-                out.writeLong(startedAtMillis); out.writeLong(endedAtMillis); out.writeDouble(durationSeconds)
-                out.segments(segments, sourceNames, segmentWire)
-                out.segments(leadingContext, sourceNames, segmentWire)
-                out.segments(trailingContext, sourceNames, segmentWire)
-            }
-            out.writeInt(sourceCount)
-            record.source.objects.forEach { proof ->
-                out.text(proof.name); out.text(proof.identity); out.writeLong(proof.payloadOffset)
-                out.writeLong(proof.payloadBytes); out.writeInt(proof.checksum); out.text(proof.sourcePath); out.text(proof.sourceDirectoryIdentity); out.text(proof.storeDirectoryIdentity)
-            }
-            out.writeBoolean(record.output != null)
-            record.output?.let { target ->
-                out.text(target.id); out.text(target.displayName); out.text(target.mimeType)
-                out.writeInt(target.storageType.storageCode.toInt()); out.text(target.directoryId); out.writeLong(target.startedAtMillis)
-                out.writeBoolean(target.staging); out.text(target.stagingDisplayName); out.text(target.stagingIdentity)
-                out.text(target.publishedIdentity)
-            }
-            out.writeBoolean(record.fingerprint != null)
-            record.fingerprint?.let { fingerprint ->
-                if (fingerprint.digest.sha256.size != 32) throw IOException("Invalid output digest")
-                out.writeLong(fingerprint.digest.byteCount); out.write(fingerprint.digest.sha256)
-                out.text(fingerprint.fileKey.orEmpty()); out.text(fingerprint.providerIdentity.orEmpty())
-            }
-        }
-        return body.finishWithChecksum()
-    }
-
-    private fun DataOutputStream.text(value: String) {
-        if (value.length > 8192) throw IOException("Oversized save field")
-        writeUTF(value)
-    }
+    internal fun encode(record: DurableSaveRecord): ByteArray =
+        SaveManifestEmitter(record, ::directory, MAX_MANIFEST_BYTES).encode()
 
     internal fun decode(bytes: ByteArray, directory: File): DurableSaveRecord =
         requireNotNull(parse(bytes, directory, materialize = true))
@@ -632,49 +596,6 @@ internal class DurableSaveJournal(
     private fun DataInputStream.text(): String = readUTF().also { if (it.length > 8192) throw IOException("Oversized save field") }
     private fun DataInputStream.count(): Int = readInt().also {
         if (it !in 0..DurablePcmPins.MAX_OBJECTS) throw IOException("Invalid save source count")
-    }
-
-    private class SegmentWireScratch {
-        val bytes = ByteArray(SaveSegmentWire.BYTES)
-        val fields = LongArray(SaveSegmentWire.FIELDS)
-    }
-
-    private fun DataOutputStream.segments(
-        segments: List<PersistentAudioChunkStore.Segment>,
-        sourceNames: Map<String, String>,
-        wire: SegmentWireScratch,
-    ) {
-        if (segments.size > DurablePcmPins.MAX_OBJECTS) throw IOException("Too many save segments")
-        writeInt(segments.size)
-        val fields = wire.fields
-        for (segment in segments) {
-            with(segment.record) {
-                writeLong(id.toLong())
-                text(sourceNames[file.absolutePath] ?: throw IOException("Unowned source path"))
-                fields[0] = createdAtMillis
-                fields[1] = payloadBytes
-                fields[2] = sampleFrames
-                fields[3] = sampleRate.toLong()
-                fields[4] = channelCount.toLong()
-                fields[5] = sampleFormat.storageCode.toLong()
-                fields[6] = payloadChecksum.toLong()
-                fields[7] = headerGeneration
-                fields[8] = payloadOffsetBytes
-            }
-            with(segment) {
-                fields[9] = startFrame
-                fields[10] = frameCount
-                fields[11] = payloadOffsetBytes
-                fields[12] = payloadBytesAtAcquire
-                fields[13] = payloadChecksumAtAcquire.toLong()
-                fields[14] = timelineStartSeconds.toBits()
-                fields[15] = timelineEndSeconds.toBits()
-                fields[16] = if (continuesPreviousChunkAtAcquire) 1L else 0L
-                fields[17] = timelineStartFrame
-            }
-            if (!SaveSegmentWire.encodeTail(wire.bytes, fields)) throw IOException("Unable to encode PCM geometry")
-            write(wire.bytes)
-        }
     }
 
     /**

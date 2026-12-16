@@ -38,6 +38,81 @@ const STOP: i64 = 12;
 const POST_TICK: i64 = 13;
 const REMOVE_TICK: i64 = 14;
 
+const fn quiet_start(flags: i64) -> bool {
+    flags & (PLAY | PREPARED | PENDING | EXTERNAL | QUIET) == (PLAY | PREPARED | QUIET)
+}
+
+const fn pause_effects(facts: usize) -> u8 {
+    let media = facts & 3 == 3; // playing and prepared
+    (media as u8) | (((media && facts & 4 == 0) as u8) << 1) | (((facts & 8 != 0) as u8) << 2)
+}
+
+const fn seek_effects(facts: usize) -> u8 {
+    let prepared = facts & 2 != 0;
+    ((prepared && facts & 4 != 0) as u8) | ((prepared as u8) << 1) | (((facts & 1 == 0) as u8) << 2)
+}
+
+const fn plan_flags(facts: usize) -> i64 {
+    (if facts & 1 != 0 { PLAY } else { 0 })
+        | (if facts & 2 != 0 { PREPARED } else { 0 })
+        | (if facts & 4 != 0 { PENDING } else { 0 })
+        | (if facts & 8 != 0 { EXTERNAL } else { 0 })
+        | (if facts & 16 != 0 { QUIET } else { 0 })
+}
+
+const fn control_plans() -> [u8; 60] {
+    let mut plans = [0; 60];
+    let mut i = 0;
+    while i < 32 {
+        if i < 16 { plans[i] = pause_effects(i); }
+        if i < 8 { plans[16 + i] = seek_effects(i); }
+        plans[24 + i] = quiet_start(plan_flags(i)) as u8;
+        i += 1;
+    }
+    plans[56] = 0; // stale denial: there is nothing to release
+    plans[57] = 1; // stale grant: release exactly that request
+    plans[58] = 2; // current denial: release and pause that transport
+    plans[59] = 3; // exact current grant
+    plans
+}
+
+#[export_name = "Java_app_smallthingz_reverb_PlaybackWire_controlPlans"]
+unsafe extern "system" fn platform_control_plans(env: Env, _: Object) -> Object {
+    const PLAN: [u8; 60] = control_plans();
+    let j = &**env;
+    let result = (j.new_byte_array)(env, PLAN.len() as i32);
+    if !result.is_null() {
+        (j.set_byte_region)(env, result, 0, PLAN.len() as i32, PLAN.as_ptr().cast());
+    }
+    result
+}
+
+#[test]
+fn controls_keep_the_platform_effect_order_and_consume_only_live_quiet() {
+    let table = control_plans();
+    for (i, masks) in table[..16].iter().enumerate() {
+        let should_pause = i & 3 == 3;
+        assert_eq!(masks & 1 != 0, should_pause);
+        assert_eq!(masks & 2 != 0, should_pause && i & 4 == 0);
+        assert_eq!(masks & 4 != 0, i & 8 != 0);
+    }
+    for (i, masks) in table[16..24].iter().enumerate() {
+        assert_eq!(masks & 1 != 0, i & 6 == 6);
+        assert_eq!(masks & 2 != 0, i & 2 != 0);
+        assert_eq!(masks & 4 != 0, i & 1 == 0);
+    }
+    assert_eq!(&table[56..], &[0, 1, 2, 3]);
+    for (i, allow) in table[24..56].iter().enumerate() {
+        let mut playback = [plan_flags(i), 17, 28, 0, 8, 9, 10];
+        let original = playback;
+        assert_eq!(*allow != 0, i == 19);
+        assert_eq!(media(&mut playback, 40, 0, false, 0), if *allow != 0 { START } else { IGNORE });
+        assert_eq!(&playback[1..], &original[1..]);
+        assert_eq!(playback[0], if *allow != 0 { original[0] & !QUIET } else { original[0] });
+        assert_eq!(media(&mut playback, 40, 0, false, 0), IGNORE);
+    }
+}
+
 // The main looper owns one progress callback. A synchronous StateFlow collector
 // can change observation while publication is running. Only its final demand
 // matters; never fork an immediate tick beside the callback's delayed successor.
@@ -194,6 +269,16 @@ fn media(words: &mut [i64; 7], event: i32, value: i64, option: bool, requested: 
             }
             let target = if event == 39 { value.clamp(0, i32::MAX as i64) } else { value };
             return ((2 + i64::from(option)) << 32) | i64::from(target as u32);
+        }
+        // The host has returned from the AudioFocus request and still owns
+        // the exact job/player/revision. Consume that one quiet permit.
+        40 if quiet_start(*flags) => {
+            *flags &= !QUIET;
+            return START;
+        }
+        41 => { // a direct seek supersedes posted delivery, not the scrub revision
+            *epoch = epoch.wrapping_add(1);
+            *flags &= !(EXTERNAL | QUIET);
         }
         35 => *flags &= !TICK_QUEUED, // main Handler rejected the post
         _ => (),

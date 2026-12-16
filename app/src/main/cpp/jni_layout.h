@@ -42,6 +42,7 @@ JNI_SLOT(GetStringLength, 164);
 JNI_SLOT(GetStringChars, 165);
 JNI_SLOT(ReleaseStringChars, 166);
 JNI_SLOT(GetArrayLength, 171);
+JNI_SLOT(GetObjectArrayElement, 173);
 JNI_SLOT(NewByteArray, 176);
 JNI_SLOT(NewIntArray, 179);
 JNI_SLOT(NewLongArray, 180);

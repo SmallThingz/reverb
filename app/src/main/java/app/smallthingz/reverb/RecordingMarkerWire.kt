@@ -25,6 +25,9 @@ internal object RecordingMarkerWire {
     const val FINAL = 8
     external fun startupPass(pass: Int, capture: Int, processPending: Boolean): Int
     external fun processSweep(count: Int, cursor: Int): Long
+    external fun restartedAt(armed: Boolean, boot: Int, nowBoot: Int, armWall: Long,
+        armElapsed: Long, wall: Long, elapsed: Long): Long
+    external fun exitSlot(pid: Int, from: Long, through: Long, capture: Boolean, candidates: LongArray): Int
     external fun unexpectedAppExit(reason: Int, status: Int): Boolean
     const val SESSION = 1
     const val REFERENCE = 2
@@ -34,6 +37,8 @@ internal object RecordingMarkerWire {
     const val READ = 3
     const val PROCESS_READ = 4
     const val KNOWN_STOP = 5
+    const val PRIOR_CAPTURE = 6
+    const val START_CAPTURE = 7
     const val REPLAY_TARGET = 1
     const val WAKE = 4
     external fun barrier(event: Int, state: Int = 0, proof: Int = 0): Int

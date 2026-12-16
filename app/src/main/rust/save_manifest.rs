@@ -2,6 +2,8 @@
 //! modified-UTF path and numeric tail. Platform path/descriptor authority
 //! remains separate from this lexical and wire validation.
 use crate::jni::{Env, Object};
+#[path = "save_manifest_write.rs"]
+mod write;
 
 const WIDTHS: [usize; 18] = [8, 8, 8, 4, 4, 1, 4, 8, 8, 8, 8, 8, 8, 4, 8, 8, 1, 8];
 const BYTES: usize = 114;

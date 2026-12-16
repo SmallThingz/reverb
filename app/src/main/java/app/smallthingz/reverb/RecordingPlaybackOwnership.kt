@@ -30,7 +30,38 @@ internal object PlaybackWire {
         RETAINED_PAUSE, MARK_DESTROYED, DETACH_SERVICE, CANCEL_SCOPE, UNREGISTER_NOISY, PAUSE_CURRENT,
     }
     external fun scrubLeaseTable(): ByteArray
+    external fun controlPlans(): ByteArray
     external fun service(event: Int, option: Boolean, effects: java.util.function.IntUnaryOperator)
+}
+
+/** Once-per-process transport plans. Framework objects and looper work never cross this table. */
+internal object PlaybackControlPlan {
+    private val plans = PlaybackWire.controlPlans().also { check(it.size == 60) }
+    const val PAUSE_MEDIA = 1
+    const val SAMPLE_PAUSE = 2
+    const val RELEASE_FOCUS = 4
+    const val SEEK_MEDIA = 2
+    const val DEMOTE = 4
+    const val FOCUS_RETIRE_LATE_GRANT = 1
+    const val FOCUS_RETIRE_DENIED = 2
+    const val FOCUS_RETAIN = 3
+
+    fun pause(playing: Boolean, prepared: Boolean, pending: Boolean, releaseFocus: Boolean): Int =
+        plans[bit(playing, 1) or bit(prepared, 2) or bit(pending, 4) or bit(releaseFocus, 8)].toInt()
+
+    fun seek(resume: Boolean, prepared: Boolean, playing: Boolean): Int =
+        plans[16 + (bit(resume, 1) or bit(prepared, 2) or bit(playing, 4))].toInt()
+
+    fun quiet(flags: Long): Boolean {
+        val facts = bit(flags and 2L != 0L, 1) or bit(flags and 32L != 0L, 2) or
+            bit(flags and 4L != 0L, 4) or bit(flags and 128L != 0L, 8) or bit(flags and 256L != 0L, 16)
+        return plans[24 + facts].toInt() != 0
+    }
+
+    fun focus(sameRequest: Boolean, granted: Boolean): Int =
+        plans[56 + (bit(sameRequest, 2) or bit(granted, 1))].toInt()
+
+    private fun bit(value: Boolean, mask: Int) = if (value) mask else 0
 }
 
 internal object PlaybackEffect {
@@ -77,9 +108,12 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun completed(scrub: Boolean) = PlaybackWire.step(state, 14, resume = scrub)
     fun delivered() = PlaybackWire.step(state, 15)
     fun requestPlay() = PlaybackWire.step(state, 16)
+    val waitingForQuiet get() = state[0] and 256L != 0L
     fun awaitQuiet() = PlaybackWire.step(state, 17)
     fun afterQuiet() = PlaybackWire.step(state, 18)
     fun clearQuiet() = PlaybackWire.step(state, 19)
+    fun mayStartAfterQuiet() = PlaybackControlPlan.quiet(state[0])
+    fun consumeQuietStart() = PlaybackWire.step(state, 40)
     fun started(observed: Boolean = false) = PlaybackWire.step(state, 20, resume = observed)
     fun handoff(hasPlayer: Boolean, resume: Boolean) = PlaybackWire.step(state, 21, if (hasPlayer) 1 else 0, resume)
     fun paused(position: Int = 0, sampled: Boolean = false) = PlaybackWire.step(state, 22, position.toLong(), sampled)
@@ -97,6 +131,7 @@ internal class RecordingPlaybackOwnership(private val nextGeneration: (() -> Lon
     fun endTick(observed: Boolean) = PlaybackWire.step(state, 34, resume = observed)
     fun tickRejected() = PlaybackWire.step(state, 35)
     fun pauseCurrent() { PlaybackWire.step(state, 36) }
+    fun beginDirectSeek() { PlaybackWire.step(state, 41) }
     fun seekWithIntent(target: Int, resume: Boolean) { PlaybackWire.step(state, 37, target.toLong(), resume) }
 
     fun replace(): Long {

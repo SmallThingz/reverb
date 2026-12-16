@@ -28,6 +28,32 @@ class CaptureBootRecoveryTest {
     )
 
     @Test
+    fun historicalExitSelectionPreservesFirstTieAndInclusiveWindowsAcrossPackets() {
+        val rows = LongArray(68)
+        fun record(i: Int, pid: Int, at: Long) {
+            rows[2 * i] = pid.toLong()
+            rows[2 * i + 1] = at
+        }
+        record(0, 43, 100)
+        record(1, 42, 99)
+        record(2, 42, 201)
+        record(3, 42, 200)
+        record(31, 42, 101)
+        record(32, 42, 100)
+        record(33, 42, 100)
+        for (capture in listOf(true, false)) {
+            assertEquals(32, RecordingMarkerWire.exitSlot(42, 100, 200, capture, rows))
+            assertEquals(3, RecordingMarkerWire.exitSlot(42, 200, 200, capture, rows))
+            assertEquals(-1, RecordingMarkerWire.exitSlot(42, 201, 200, capture, rows))
+            assertEquals(0, RecordingMarkerWire.exitSlot(42, 1, Long.MAX_VALUE, capture,
+                longArrayOf(42, Long.MAX_VALUE, 42, Long.MAX_VALUE)))
+            assertEquals(-1, RecordingMarkerWire.exitSlot(42, 1, 10, capture, longArrayOf(42, 1, 42)))
+        }
+        assertEquals(-1, RecordingMarkerWire.exitSlot(42, 0, 0, true, longArrayOf(42, 0)))
+        assertEquals(0, RecordingMarkerWire.exitSlot(42, 0, 0, false, longArrayOf(42, 0)))
+    }
+
+    @Test
     fun changedBootBeforeAndAfterOldArmUptime_recoversAtBootBoundary() {
         for (elapsed in listOf(120_000L, 1_200_000L)) {
             val fixture = RecoveryFixture()

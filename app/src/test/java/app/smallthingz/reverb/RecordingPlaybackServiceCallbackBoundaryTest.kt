@@ -116,6 +116,32 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
         assertFalse("Delayed preparation must not resurrect a paused owner", media.isReallyPlaying)
     }
 
+    @Test fun synchronousPauseDuringQuietPublicationCannotStartTheRetiredPlayer() =
+        withPlaybackService(declaredDuration = 1_000) { media, _, callback, _ ->
+            val app = RuntimeEnvironment.getApplication()
+            val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
+            Shadows.shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            var retired = false
+            val observer = CoroutineScope(Dispatchers.Unconfined).launch {
+                RecordingPlayback.state.drop(1).collect { state ->
+                    if (!retired && state.durationMillis == 2_000 && state.wantsPlayback && !state.playing) {
+                        retired = true
+                        callback.onPause()
+                    }
+                }
+            }
+            try {
+                media.invokePreparedListener()
+                ShadowLooper.idleMainLooper()
+                assertTrue(retired)
+                assertFalse(media.isReallyPlaying)
+                assertFalse(RecordingPlayback.state.value.playing)
+                assertFalse(RecordingPlayback.state.value.wantsPlayback)
+            } finally {
+                observer.cancel()
+            }
+        }
+
     @Test fun progressRebindDuringPublicationCannotForkTwoTickChains() = withPlaybackService { media, _, callback, main ->
         val app = RuntimeEnvironment.getApplication()
         val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
@@ -1007,6 +1033,65 @@ class RecordingPlaybackServiceCallbackBoundaryTest {
         val notice = manager.activeNotifications.single { it.id == 7391 }.notification
         assertEquals(service.getString(R.string.recording_playback_paused), notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
         assertEquals(service.getString(R.string.player_play), notice.actions.first().title.toString())
+    }
+
+    @Test
+    @Config(shadows = [PlaybackReentryShadow::class])
+    fun stopDuringMetadataDoesNotPublishStateToTheReleasedSession() = withPlaybackService { _, _, callback, _ ->
+        val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
+        val selected = checkNotNull(RecordingPlayback.state.value.recording)
+        val session = readField(service, "session") as MediaSession
+        val shadow = Shadow.extract<PlaybackReentryShadow>(session)
+        shadow.states.clear()
+        shadow.onMetadata = callback::onStop
+        service.renameMatching(selected, selected.copy(displayName = "retired.wav"))
+        assertNull(readField(service, "session"))
+        assertNull(RecordingPlayback.state.value.recording)
+        // Only the terminal state belongs to this session, before its release.
+        assertEquals(listOf(PlaybackState.STATE_PAUSED), shadow.states)
+        assertEquals("", readField(service, "publishedMetadataTitle"))
+    }
+
+    @Test
+    @Config(shadows = [PlaybackReentryShadow::class])
+    fun synchronousNewResumeSeekCannotBeOvertakenByPublishedExternalSeek() = withPlaybackService { media, _, callback, _ ->
+        media.setSeekDelay(-1)
+        media.invokePreparedListener()
+        val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
+        val selected = checkNotNull(RecordingPlayback.state.value.recording)
+        val session = readField(service, "session") as MediaSession
+        Shadow.extract<PlaybackReentryShadow>(session).onState = {
+            RecordingPlayback.seek(selected, 710, resume = true)
+        }
+        callback.onSeekTo(300)
+        assertEquals(710, media.pendingSeek)
+        ShadowLooper.idleMainLooper()
+        assertEquals(710, media.pendingSeek)
+        // A stale command could be queued behind the already-in-flight 710.
+        media.invokeSeekCompleteListener()
+        assertEquals(-1, media.pendingSeek)
+        assertEquals(710, RecordingPlayback.state.value.positionMillis)
+        assertTrue(RecordingPlayback.state.value.wantsPlayback)
+    }
+
+    @Test
+    @Config(shadows = [PlaybackReentryShadow::class])
+    fun retiredPublicationExceptionDoesNotFailNewResumeSeek() = withPlaybackService { media, _, callback, _ ->
+        media.setSeekDelay(-1)
+        media.invokePreparedListener()
+        val service = readField(RecordingPlayback, "service") as RecordingPlaybackService
+        val selected = checkNotNull(RecordingPlayback.state.value.recording)
+        val session = readField(service, "session") as MediaSession
+        Shadow.extract<PlaybackReentryShadow>(session).onState = {
+            RecordingPlayback.seek(selected, 840, resume = true)
+            throw IllegalStateException("Retired publication")
+        }
+        callback.onSeekTo(300)
+        assertEquals(selected, RecordingPlayback.state.value.recording)
+        assertEquals(840, media.pendingSeek)
+        media.invokeSeekCompleteListener()
+        assertEquals(840, RecordingPlayback.state.value.positionMillis)
+        assertTrue(RecordingPlayback.state.value.wantsPlayback)
     }
 
     @Test

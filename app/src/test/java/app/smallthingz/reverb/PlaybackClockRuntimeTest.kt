@@ -41,6 +41,44 @@ class PlaybackClockRuntimeTest {
         assertEquals(PlaybackEffect.IGNORE, p.beginTick(true))
     }
 
+    @Test fun quietPermitCannotStartWithoutTheCurrentPreparedIntentOrBeUsedTwice() {
+        val p = selected()
+        p.awaitQuiet()
+        assertFalse(p.mayStartAfterQuiet())
+        assertEquals(PlaybackEffect.IGNORE, p.consumeQuietStart())
+        p.prepared(800)
+        assertTrue(p.mayStartAfterQuiet())
+        assertEquals(PlaybackEffect.START, p.consumeQuietStart())
+        assertFalse(p.mayStartAfterQuiet())
+        assertEquals(PlaybackEffect.IGNORE, p.consumeQuietStart())
+        p.awaitQuiet()
+        p.seeks.request(120, true)
+        assertFalse(p.mayStartAfterQuiet())
+        assertEquals(PlaybackEffect.IGNORE, p.consumeQuietStart())
+        p.replace()
+        p.awaitQuiet()
+        assertFalse(p.mayStartAfterQuiet())
+    }
+
+    @Test fun directSeekDisarmsExistingExternalHoldWithoutChangingScrubRevision() {
+        val p = selected()
+        p.prepared(800)
+        p.awaitQuiet()
+        p.beginExternalCommand(100, restart = true, sessionSeek = true)
+        val before = p.transportIntentRevision
+        val epoch = p.clockEpoch
+        assertFalse(p.ready)
+        p.beginDirectSeek()
+        assertTrue(p.ready)
+        assertFalse(p.waitingForQuiet)
+        assertEquals(epoch + 1, p.clockEpoch)
+        assertEquals(before, p.transportIntentRevision)
+        p.seekWithIntent(420, resume = true)
+        assertEquals(before, p.transportIntentRevision)
+        assertEquals(420, p.position)
+        assertEquals(PlaybackEffect.START, p.requestPlay())
+    }
+
     @Test fun onlyPreparedUnblockedPlayingTimeAdvances() {
         val p = selected(-50)
         assertEquals(Int.MAX_VALUE, p.duration)
@@ -73,7 +111,7 @@ class PlaybackClockRuntimeTest {
 
     @Test fun preparationAndEofNeverReviveSupersededPlayback() {
         val p = selected(81)
-        p.beginExternalCommand()
+        p.beginExternalCommand(Long.MAX_VALUE, restart = true, sessionSeek = false)
         assertEquals(PlaybackEffect.RESTORE, p.prepared(50))
         assertEquals(50, p.position)
         assertFalse(p.ready)
@@ -82,11 +120,11 @@ class PlaybackClockRuntimeTest {
         p.delivered()
         assertTrue(p.ready)
         p.started()
-        p.beginExternalCommand()
+        p.beginExternalCommand(Long.MAX_VALUE, restart = true, sessionSeek = false)
         assertEquals(PlaybackEffect.PUBLISH, p.completed(scrub = true))
         assertFalse(p.playing)
         assertEquals(1L, p.clockEpoch)
-        p.pause()
+        p.pauseCurrent()
         assertEquals(PlaybackEffect.IGNORE, p.afterQuiet())
         assertTrue(p.ready)
         p.retire()
@@ -110,7 +148,7 @@ class PlaybackClockRuntimeTest {
         assertTrue(p.currentGesture(p.generation, revision))
         assertEquals(PlaybackEffect.HOLD, p.handoff(hasPlayer = true, resume = true))
         assertEquals(PlaybackEffect.REARM, p.idle(scrub = true))
-        p.pause()
+        p.pauseCurrent()
         assertFalse(p.currentGesture(p.generation, revision))
         assertEquals(PlaybackEffect.RETAIN, p.idle(scrub = false))
     }
@@ -120,7 +158,7 @@ class PlaybackClockRuntimeTest {
         assertEquals(PlaybackEffect.FAIL, p.expired(false))
         assertEquals(PlaybackEffect.STOP, p.expired(true))
         assertEquals(PlaybackEffect.SEEK, p.prepared(1000))
-        p.seekTo(Int.MAX_VALUE)
+        p.seekWithIntent(Int.MAX_VALUE, resume = true)
         assertEquals(1000, p.seeks.request(p.position, true))
         assertEquals(PlaybackEffect.HOLD, p.handoff(hasPlayer = true, resume = false))
         assertFalse(p.seeks.resume)

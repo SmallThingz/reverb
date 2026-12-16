@@ -6,6 +6,10 @@ mod capture_policy;
 mod capture_writer;
 #[path = "../../main/rust/jni.rs"]
 mod jni;
+#[path = "../../main/rust/pcm_reference.rs"]
+mod pcm_reference;
+#[path = "../../main/rust/save_manifest.rs"]
+mod save_manifest;
 #[path = "../../main/rust/pin_publication.rs"]
 mod pin_publication;
 #[path = "../../main/rust/range_lease.rs"]

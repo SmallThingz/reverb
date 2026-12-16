@@ -18,6 +18,8 @@ const OPEN: i32 = 7;
 const DUPLICATE: i32 = 8;
 const OBSERVATION: i32 = 9;
 const ALL_RECOVERIES: i32 = 10;
+const LEGACY_BOUNDS: i32 = 11;
+const MAX_CAPTURES: usize = 128;
 
 const SESSION: i64 = 8;
 const PENDING_APP: i64 = 16;
@@ -219,6 +221,61 @@ fn admit(rows: &[Fact], new: &Fact, op: i32, limit: i64, order: &mut [i32]) -> O
     Some(keep)
 }
 
+// Only the original v1 pending queue predates enqueue-before-detector. Its
+// first rows are pending owners (kind = armed); the tail is the entire
+// history (last four words = importance, PSS, RSS, detector/evidence bits).
+// Return owner:card index pairs. Identity collisions are checked *before*
+// filtering malformed evidence; a second match invalidates the first.
+fn legacy_bounds(
+    owners: &[Fact],
+    count: usize,
+    mut load: impl FnMut(usize, &mut [Fact]) -> Option<()>,
+    order: &mut [i32; CAP + 1],
+) -> Option<usize> {
+    if owners.len() > MAX_CAPTURES || count > CAP {
+        return None;
+    }
+    const UNSEEN: i32 = -1;
+    const REJECT: i32 = -2;
+    for (slot, owner) in order.iter_mut().zip(owners) {
+        let duplicate = owners.iter().filter(|x| x.pid == owner.pid && x.armed == owner.armed).nth(1);
+        *slot = if owner.kind == 1 && owner.started > 0 && duplicate.is_none() { UNSEEN } else { REJECT };
+    }
+    let mut packet = [Fact::default(); 16];
+    for start in (0..count).step_by(packet.len()) {
+        let n = (count - start).min(packet.len());
+        load(start, &mut packet[..n])?;
+        for (j, card) in packet[..n].iter().enumerate() {
+            if card.kind != 1 {
+                continue;
+            }
+            for (slot, owner) in order.iter_mut().zip(owners) {
+                if card.pid != owner.pid || card.armed != owner.armed {
+                    continue;
+                }
+                // The released detector clamped backwards clock samples to
+                // arm time; equality cannot establish a last-known-dead bound.
+                *slot = if *slot == UNSEEN && card.started == owner.started && card.occurred > owner.armed
+                    && card.flags == 1 && card.observation == i64::from(i32::MIN)
+                    && card.ack == -1 && card.resumed == -1
+                {
+                    (start + j) as i32
+                } else {
+                    REJECT
+                };
+            }
+        }
+    }
+    let mut n = 0;
+    for i in 0..owners.len() {
+        if order[i] >= 0 {
+            order[n] = ((i as i32) << 16) | order[i];
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
 // Owner/target packets are streamed in small regions, never pinned across
 // sorting, many-to-many identity matching or a Java re-entry.
 fn plan(
@@ -229,6 +286,9 @@ fn plan(
     mut load: impl FnMut(usize, &mut [Fact]) -> Option<()>,
     order: &mut [i32; CAP + 1],
 ) -> Option<usize> {
+    if op == LEGACY_BOUNDS {
+        return legacy_bounds(rows, owners, load, order);
+    }
     if rows.len() > CAP || rows.iter().any(|row| !(1..=3).contains(&row.kind)) {
         return None;
     }
@@ -435,6 +495,8 @@ const PUBLISHED: i32 = 2;
 const READ: i32 = 3;
 const PROCESS_READ: i32 = 4;
 const KNOWN_STOP: i32 = 5;
+const PRIOR_CAPTURE: i32 = 6;
+const START_CAPTURE: i32 = 7;
 
 fn barrier(event: i32, state: i32, proof: i32) -> i32 {
     match event {
@@ -448,6 +510,21 @@ fn barrier(event: i32, state: i32, proof: i32) -> i32 {
                 0
             }
         }
+        // Prior: same process stays armed; otherwise publish, first
+        // preserving an enrichment owner on systems supporting ExitInfo.
+        PRIOR_CAPTURE => match (proof, state) {
+            (1, _) => 0,
+            (0, 0) => 1,
+            (0, 1) => 2,
+            _ => -1,
+        },
+        // CaptureSessionStartDisposition: new, transparent, interrupted.
+        START_CAPTURE => match (proof, state) {
+            (0, _) => 0,
+            (1, 1) => 1,
+            (1, 0) => 2,
+            _ => -1,
+        },
         // Return steps from low nibble to high. Stop on the first success.
         // 1 = confirm absence, 2 = confirm disarmed, 3 = disarm,
         // 4 = restore or retain evidence. Only an owned current arm gets
@@ -471,6 +548,51 @@ extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_barrier(
     proof: i32,
 ) -> i32 {
     barrier(event, state, proof)
+}
+
+// Valid on-disk arm clocks are strictly positive. A wall clock change
+// alone is never reboot evidence, even when boot metadata is unavailable.
+#[no_mangle]
+extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_restartedAt(
+    _: Env, _: Object, armed: u8, boot: i32, now_boot: i32,
+    arm_wall: i64, arm_elapsed: i64, wall: i64, elapsed: i64,
+) -> i64 {
+    let rebooted = if boot >= 0 && now_boot >= 0 { boot != now_boot } else { arm_elapsed > elapsed };
+    if armed != 0 && rebooted { wall.wrapping_sub(elapsed).max(arm_wall) } else { 0 }
+}
+
+// Bounded Android IPC reply, normally one packet. Never retain or pin
+// ApplicationExitInfo objects; first in binder order wins timestamp ties.
+#[no_mangle]
+unsafe extern "system" fn Java_app_smallthingz_reverb_RecordingMarkerWire_exitSlot(
+    env: Env, _: Object, pid: i32, from: i64, through: i64, capture: u8, input: Object,
+) -> i32 {
+    if input.is_null() || (capture != 0 && through <= 0) {
+        return -1;
+    }
+    let jni = &**env;
+    let len = (jni.get_array_length)(env, input);
+    if len <= 0 || len % 2 != 0 {
+        return -1;
+    }
+    let mut packet = [0_i64; 64];
+    let mut best = -1;
+    let mut earliest = through;
+    for offset in (0..len as usize).step_by(packet.len()) {
+        let n = (len as usize - offset).min(packet.len());
+        (jni.get_long_region)(env, input, offset as i32, n as i32, packet.as_mut_ptr());
+        if (jni.exception_check)(env) != 0 {
+            return -1;
+        }
+        for (i, pair) in packet[..n].chunks_exact(2).enumerate() {
+            let at = pair[1];
+            if pair[0] == i64::from(pid) && (from..=earliest).contains(&at) && (best < 0 || at < earliest) {
+                best = (offset / 2 + i) as i32;
+                earliest = at;
+            }
+        }
+    }
+    best
 }
 
 // Shared offer for three ownership queues. Capture is fail-closed; process
@@ -507,7 +629,7 @@ fn offer(
         }
     }
     if mode == CAPTURE_QUEUE {
-        if count >= 128 {
+        if count >= MAX_CAPTURES {
             return Some(-1);
         }
         if boundary <= 0 {

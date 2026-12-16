@@ -186,6 +186,9 @@ internal data class RecordingIncidentReplayOwners(
     val pendingAppProcesses: List<AppProcessMarker> = emptyList(),
 )
 
+// Exact persisted v1 detector text is part of the compatibility proof.
+private const val PENDING_DETECTOR = "Recording process ended while capture was running; exit evidence pending"
+
 /** One bounded request per history operation. Keep actual rows, descriptions,
  * ongoing handles and replay capabilities here, never in the Rust reducer. */
 private object History {
@@ -200,6 +203,7 @@ private object History {
     const val DUPLICATE = 8
     const val OBSERVATION = 9
     const val ALL_RECOVERIES = 10
+    const val LEGACY_BOUNDS = 11
     const val COMBINE = 1 shl 16
     const val NEW_BASE = 2 shl 16
     const val KEEP_TIME = 4 shl 16
@@ -430,8 +434,8 @@ internal fun exitTimestampBelongsToPriorProcess(
     exitTimestampMillis: Long,
     captureArmedAtMillis: Long,
     endedByMillis: Long,
-): Boolean = endedByMillis > 0L && exitTimestampMillis >= captureArmedAtMillis &&
-    exitTimestampMillis <= endedByMillis
+): Boolean = RecordingMarkerWire.exitSlot(0, captureArmedAtMillis, endedByMillis, true,
+    longArrayOf(0L, exitTimestampMillis)) == 0
 
 // Int.MIN_VALUE is the history format's explicit absent-status sentinel. Android status 0
 // is still an observed exit, including when its reason is UNKNOWN and description is null.
@@ -507,8 +511,8 @@ internal class AppProcessStatePublication {
 }
 
 internal fun appExitTimestampMatches(owner: PendingAppProcessExit, pid: Int, timestamp: Long): Boolean =
-    pid == owner.marker.pid && timestamp >= owner.marker.processStartedAtMillis &&
-        timestamp <= owner.endedByMillis
+    RecordingMarkerWire.exitSlot(owner.marker.pid, owner.marker.processStartedAtMillis, owner.endedByMillis,
+        false, longArrayOf(pid.toLong(), timestamp)) == 0
 
 /** Optional Android evidence must not make readable history unavailable during an IPC outage. */
 internal fun <T> queryOptionalAppExitEvidence(query: () -> T?): T? = try {
@@ -655,11 +659,8 @@ internal fun pendingCaptureExitTimestampMatches(
     owner: PendingRecordingSession,
     pid: Int,
     timestamp: Long,
-): Boolean = owner.marker.pid == pid && exitTimestampBelongsToPriorProcess(
-    exitTimestampMillis = timestamp,
-    captureArmedAtMillis = owner.marker.armedAtMillis,
-    endedByMillis = owner.endedByMillis,
-)
+): Boolean = RecordingMarkerWire.exitSlot(owner.marker.pid, owner.marker.armedAtMillis, owner.endedByMillis,
+    true, longArrayOf(pid.toLong(), timestamp)) == 0
 
 internal fun publishPendingRecordingSession(
     existing: List<PendingRecordingSession>,
@@ -839,11 +840,9 @@ internal fun <Marker : Any> completeKnownCaptureStop(
 internal fun captureSessionStartDisposition(
     sameProcessArmedSession: Boolean,
     continuousRestart: Boolean,
-): CaptureSessionStartDisposition = when {
-    !sameProcessArmedSession -> CaptureSessionStartDisposition.NEW_SESSION
-    continuousRestart -> CaptureSessionStartDisposition.CONTINUE_SESSION
-    else -> CaptureSessionStartDisposition.RESOLVE_INTERRUPTED_SESSION
-}
+): CaptureSessionStartDisposition = CaptureSessionStartDisposition.entries[RecordingMarkerWire.barrier(
+    RecordingMarkerWire.START_CAPTURE, if (continuousRestart) 1 else 0, if (sameProcessArmedSession) 1 else 0,
+)]
 
 /** Elapsed time orders an arm and outage within the same process lifetime. */
 internal fun processLocalIncidentMarkerMatches(
@@ -1111,21 +1110,10 @@ internal object RecordingIncidentStore {
                 prior = state
             },
             findExit = { owner ->
-                historicalAppExit(appContext, owner)?.let { exit ->
-                    RecordingIncident(
-                        occurredAtMillis = exit.timestamp,
-                        kind = RecordingIncidentKind.UNEXPECTED_ERROR,
-                        exitReason = exit.reason,
-                        exitStatus = exit.status,
-                        pid = exit.pid,
-                        importance = exit.importance,
-                        pssKb = exit.pss,
-                        rssKb = exit.rss,
-                        processStartedAtMillis = owner.marker.processStartedAtMillis,
-                        description = exit.description?.trim()?.takeIf { it.isNotEmpty() }
-                            ?.take(MAX_DESCRIPTION_CHARS) ?: "Previous app process ended unexpectedly",
-                    )
-                }
+                historicalAppExit(appContext, owner)?.incident(
+                    RecordingIncidentKind.UNEXPECTED_ERROR, owner.marker.processStartedAtMillis,
+                    fallback = "Previous app process ended unexpectedly",
+                )
             },
             publishIncident = { incident ->
                 val existing = readHistory(historyFile(appContext))
@@ -1154,11 +1142,8 @@ internal object RecordingIncidentStore {
         ) return false
         val capturePending = resolvePendingSessions(appContext)
 
-        val marker = readSession(markerFile) ?: run {
-            deleteAtomicDurablyIfPresent(markerFile)
-            return capturePending
-        }
-        if (!marker.armed) {
+        val marker = readSession(markerFile)
+        if (marker == null || !marker.armed) {
             deleteAtomicDurablyIfPresent(markerFile)
             return capturePending
         }
@@ -1174,36 +1159,23 @@ internal object RecordingIncidentStore {
             )
         ) return capturePending
 
-        if (markerBelongsToCurrentProcess(marker)) return capturePending
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            appendIncident(
-                appContext,
-                incidentWithoutExitEvidence(marker, System.currentTimeMillis()),
-            )
-            deleteAtomicDurablyIfPresent(markerFile)
-            return capturePending
+        val action = RecordingMarkerWire.barrier(RecordingMarkerWire.PRIOR_CAPTURE,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) 1 else 0,
+            if (markerBelongsToCurrentProcess(marker)) 1 else 0)
+        val reason = when (action) {
+            0 -> return capturePending
+            1 -> "Recording process ended while capture was running"
+            2 -> {
+                // ExitInfo may lag startup. The queue must be durable before sampling the
+                // provisional card's clock or replacing the only active-session proof.
+                enqueuePendingSession(appContext, marker)
+                PENDING_DETECTOR
+            }
+            else -> throw IOException("Invalid prior capture recovery plan")
         }
-
-        // Preserve the previous armed session before the restarted recorder can overwrite the
-        // active marker. ExitInfo can lag process startup, so absence of evidence is not evidence
-        // of a clean exit. The pending queue is retried on startup, capture start, and history read.
-        // Do not allow the next capture start to overwrite the only durable evidence of the
-        // previous armed session. Any read/write failure propagates so capture fails closed.
-        enqueuePendingSession(appContext, marker)
-        // This marker belongs to a process that is already gone, so the interruption itself is
-        // certain even if Android has not published ApplicationExitInfo yet. Surface a
-        // provisional incident immediately; the pending queue remains the durable authority for
-        // later reason/timestamp enrichment, and appendIncident merges by capture-session ID.
-        appendIncident(
-            appContext,
-            incidentWithoutExitEvidence(
-                marker = marker,
-                occurredAtMillis = System.currentTimeMillis(),
-                description = "Recording process ended while capture was running; exit evidence pending",
-            ),
-        )
+        appendIncident(appContext, incidentWithoutExitEvidence(marker, System.currentTimeMillis(), reason))
         deleteAtomicDurablyIfPresent(markerFile)
-        return resolvePendingSessions(appContext)
+        return if (action == 2) resolvePendingSessions(appContext) else capturePending
     }
 
     @Synchronized
@@ -1699,9 +1671,10 @@ internal object RecordingIncidentStore {
         return resolvePendingCaptureExitEvidence(
             pending = pending,
             findIncident = { owner ->
-                historicalExit(context, owner)?.let { exit ->
-                    incidentFromExit(owner.marker, exit, owner.resumedAtMillis)
-                }
+                historicalExit(context, owner)?.incident(
+                    RecordingIncidentKind.UNEXPECTED_SHUTDOWN, recordingSessionProcessStartedAtMillis(owner.marker),
+                    owner.marker.armedAtMillis, owner.resumedAtMillis,
+                )
             },
             publishObservedIncident = { incident ->
                 appendIncident(context, incident, incomingExitObserved = true)
@@ -1720,9 +1693,7 @@ internal object RecordingIncidentStore {
         return queryOptionalAppExitEvidence {
             context.getSystemService(ActivityManager::class.java)
                 ?.getHistoricalProcessExitReasons(context.packageName, marker.pid, 32)
-                ?.asSequence()
-                ?.filter { info -> appExitTimestampMatches(owner, info.pid, info.timestamp) }
-                ?.minByOrNull(ApplicationExitInfo::getTimestamp)
+                ?.firstExit(marker.pid, marker.processStartedAtMillis, owner.endedByMillis, false)
         }
     }
 
@@ -1734,12 +1705,19 @@ internal object RecordingIncidentStore {
         val manager = context.getSystemService(ActivityManager::class.java) ?: return null
         return runCatching {
             manager.getHistoricalProcessExitReasons(context.packageName, owner.marker.pid, 32)
-                .asSequence()
-                .filter { info ->
-                    pendingCaptureExitTimestampMatches(owner, info.pid, info.timestamp)
-                }
-                .minByOrNull(ApplicationExitInfo::getTimestamp)
+                .firstExit(owner.marker.pid, owner.marker.armedAtMillis, owner.endedByMillis, true)
         }.getOrNull()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun List<ApplicationExitInfo>.firstExit(pid: Int, from: Long, through: Long, capture: Boolean): ApplicationExitInfo? {
+        if (isEmpty()) return null
+        val facts = LongArray(Math.multiplyExact(size, 2))
+        for ((i, info) in withIndex()) {
+            facts[2 * i] = info.pid.toLong()
+            facts[2 * i + 1] = info.timestamp
+        }
+        return getOrNull(RecordingMarkerWire.exitSlot(pid, from, through, capture, facts))
     }
 
     internal fun recoverDeviceRestartedSession(
@@ -1750,35 +1728,13 @@ internal object RecordingIncidentStore {
         publishIncident: (RecordingIncident) -> Unit,
         retireMarker: () -> Unit,
     ): Boolean {
-        if (!marker.armed) return false
-        val restarted = if (marker.bootCount >= 0 && currentBootCount >= 0) {
-            marker.bootCount != currentBootCount
-        } else {
-            // Legacy/unavailable metadata retains the existing positive uptime-reset evidence.
-            // A wall-clock change alone is never proof of a device restart.
-            marker.armedElapsedRealtimeMillis > currentElapsedRealtimeMillis
-        }
-        if (!restarted) return false
-        publishIncident(incidentFromDeviceRestart(
-            marker, currentWallClockMillis, currentElapsedRealtimeMillis,
-        ))
+        val at = RecordingMarkerWire.restartedAt(marker.armed, marker.bootCount, currentBootCount,
+            marker.armedAtMillis, marker.armedElapsedRealtimeMillis, currentWallClockMillis, currentElapsedRealtimeMillis)
+        if (at == 0L) return false
+        publishIncident(incidentWithoutExitEvidence(marker, at, "Device restarted while capture was running"))
         // Keep the exact active owner retryable until history publication is durably acknowledged.
         retireMarker()
         return true
-    }
-
-    private fun incidentFromDeviceRestart(
-        marker: ActiveRecordingSessionMarker,
-        currentWallClockMillis: Long,
-        currentElapsedRealtimeMillis: Long,
-    ): RecordingIncident {
-        val estimatedBootMillis =
-            (currentWallClockMillis - currentElapsedRealtimeMillis).coerceAtLeast(marker.armedAtMillis)
-        return incidentWithoutExitEvidence(
-            marker = marker,
-            occurredAtMillis = estimatedBootMillis,
-            description = "Device restarted while capture was running",
-        )
     }
 
     private fun incidentWithoutExitEvidence(
@@ -1803,31 +1759,23 @@ internal object RecordingIncidentStore {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun incidentFromExit(
-        marker: ActiveRecordingSessionMarker,
-        exit: ApplicationExitInfo,
-        resumedAtMillis: Long,
-    ): RecordingIncident {
-        val processStartedAtMillis = recordingSessionProcessStartedAtMillis(marker)
-        val description = exit.description
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?.take(MAX_DESCRIPTION_CHARS)
-        return RecordingIncident(
-            occurredAtMillis = exit.timestamp,
-            resumedAtMillis = resumedAtMillis,
-            kind = RecordingIncidentKind.UNEXPECTED_SHUTDOWN,
-            exitReason = exit.reason,
-            exitStatus = exit.status,
-            pid = exit.pid,
-            importance = exit.importance,
-            pssKb = exit.pss,
-            rssKb = exit.rss,
-            processStartedAtMillis = processStartedAtMillis,
-            captureArmedAtMillis = marker.armedAtMillis,
-            description = description,
-        )
-    }
+    private fun ApplicationExitInfo.incident(
+        kind: RecordingIncidentKind, started: Long,
+        armed: Long = -1L, resumed: Long = -1L, fallback: String? = null,
+    ) = RecordingIncident(
+        occurredAtMillis = timestamp,
+        resumedAtMillis = resumed,
+        kind = kind,
+        exitReason = reason,
+        exitStatus = status,
+        pid = pid,
+        importance = importance,
+        pssKb = pss,
+        rssKb = rss,
+        processStartedAtMillis = started,
+        captureArmedAtMillis = armed,
+        description = description?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_DESCRIPTION_CHARS) ?: fallback,
+    )
 
     private fun historyRetainingReplayableDeletions(
         context: Context,
@@ -2038,29 +1986,40 @@ internal object RecordingIncidentStore {
         // Only the original v1 queue predates the current enqueue-before-detector write.
         // A zero carried forward by a newer writer cannot date a subsequently created card.
         val history = readHistory(AtomicFile(File(file.baseFile.parentFile, HISTORY_FILE_NAME)))
-        val bounded = owners.map { owner ->
-            val marker = owner.marker
-            if (!marker.armed || owners.count {
-                    it.marker.pid == marker.pid && it.marker.armedAtMillis == marker.armedAtMillis
-                } != 1
-            ) return@map owner
-            val started = recordingSessionProcessStartedAtMillis(marker)
-            val card = history.singleOrNull {
-                it.kind == RecordingIncidentKind.UNEXPECTED_SHUTDOWN && it.pid == marker.pid &&
-                    it.captureArmedAtMillis == marker.armedAtMillis
-            } ?: return@map owner
-            // This persisted English literal identifies the released prior-process detector.
-            // It clamped backward clock samples to armedAt; equality cannot prove a deadline.
-            if (started <= 0L || card.processStartedAtMillis != started ||
-                card.occurredAtMillis <= marker.armedAtMillis ||
-                card.description != "Recording process ended while capture was running; exit evidence pending" ||
-                recordingIncidentHasObservedExitEvidence(card) || card.importance != Int.MIN_VALUE ||
-                card.pssKb != -1L || card.rssKb != -1L
-            ) owner else owner.copy(endedByMillis = card.occurredAtMillis)
+        // This packet is private to v1 repair. Do not discard disarmed duplicates or
+        // tombstones: even an unusable match can make a detector ambiguous.
+        val facts = LongArray(Math.multiplyExact(owners.size + history.size, 9))
+        var i = 0
+        for ((marker) in owners) {
+            facts[i] = if (marker.armed) 1L else 0L
+            facts[i + 1] = marker.pid.toLong()
+            facts[i + 2] = recordingSessionProcessStartedAtMillis(marker)
+            facts[i + 3] = marker.armedAtMillis
+            i += 9
+        }
+        for (card in history) {
+            facts[i++] = card.kind.storageCode.toLong()
+            facts[i++] = card.pid.toLong()
+            facts[i++] = card.processStartedAtMillis
+            facts[i++] = card.captureArmedAtMillis
+            facts[i++] = card.occurredAtMillis
+            facts[i++] = card.importance.toLong()
+            facts[i++] = card.pssKb
+            facts[i++] = card.rssKb
+            facts[i++] = (if (card.description == PENDING_DETECTOR) 1L else 0L) or
+                (if (recordingIncidentHasObservedExitEvidence(card)) 2L else 0L)
+        }
+        val repairs = RecordingMarkerWire.history(facts, owners.size, History.LEGACY_BOUNDS, 0L)
+            ?: throw IOException("Invalid legacy recording repair plan")
+        if (repairs.isEmpty()) return owners
+        val bounded = owners.toMutableList()
+        for (pair in repairs) {
+            val index = pair ushr 16
+            bounded[index] = owners[index].copy(endedByMillis = history[pair and 0xffff].occurredAtMillis)
         }
         // Evidence enrichment overwrites the detector description. Make the bound replayable
         // first, even if history publishes and retiring the pending owner subsequently fails.
-        if (bounded != owners) writePendingSessions(file, bounded)
+        writePendingSessions(file, bounded)
         return bounded
     }
 

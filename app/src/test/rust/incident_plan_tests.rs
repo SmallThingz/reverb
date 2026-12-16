@@ -297,3 +297,53 @@ fn owner_offers_preserve_original_capture_bounds_and_evict_only_optional_process
     assert_eq!(apply(RETRY_QUEUE, &[[41, 60, 0]], [41, 60, 1], 0), Some(1));
     assert_eq!(apply(RETRY_QUEUE, &[[41, 60, 1]], [41, 60, 1], 0), Some(0));
 }
+
+#[test]
+fn prior_recovery_distinguishes_enrichment_from_transparent_restart() {
+    for state in [0, 1] {
+        assert_eq!(barrier(PRIOR_CAPTURE, state, 1), 0);
+        assert_eq!(barrier(PRIOR_CAPTURE, state, 0), 1 + state);
+        assert_eq!(barrier(START_CAPTURE, state, 0), 0);
+        assert_eq!(barrier(START_CAPTURE, state, 1), 2 - state);
+    }
+}
+
+#[test]
+fn legacy_repair_never_filters_away_ambiguity_or_enrichment() {
+    let owner = row(0);
+    let detector = Fact {
+        observation: i64::from(i32::MIN), ack: -1, resumed: -1, flags: 1, ..row(74)
+    };
+    let repair = |owners: &[Fact], cards: &[Fact]| selected(owners, LEGACY_BOUNDS, 0, cards);
+    assert_eq!(repair(&[owner], &[detector]), vec![0]);
+    let disarmed = Fact { kind: 0, started: 42, ..owner };
+    assert!(repair(&[owner, disarmed], &[detector]).is_empty());
+    assert!(repair(&[disarmed], &[Fact { started: 42, ..detector }]).is_empty());
+    assert!(repair(&[Fact { started: 0, ..owner }], &[Fact { started: 0, ..detector }]).is_empty());
+    for invalid in [
+        Fact { occurred: owner.armed, ..detector },
+        Fact { started: 72, ..detector },
+        Fact { flags: 0, ..detector },
+        Fact { flags: 3, ..detector },
+        Fact { observation: 0, ..detector },
+        Fact { ack: 0, ..detector },
+        Fact { resumed: 0, ..detector },
+    ] {
+        assert!(repair(&[owner], &[invalid]).is_empty());
+        assert!(repair(&[owner], &[invalid, detector]).is_empty());
+        assert!(repair(&[owner], &[detector, invalid]).is_empty());
+    }
+    let mut cards = [Fact { kind: 2, ..detector }; CAP];
+    cards[CAP - 1] = detector;
+    let mut owners = [disarmed; MAX_CAPTURES];
+    for (index, item) in owners.iter_mut().enumerate() {
+        item.pid += index as i64 + 1;
+    }
+    owners[MAX_CAPTURES - 1] = owner;
+    assert_eq!(repair(&owners, &cards), vec![127 << 16 | 387]);
+    cards[0] = detector;
+    assert!(repair(&owners, &cards).is_empty());
+    let mut order = [0; CAP + 1];
+    assert_eq!(legacy_bounds(&owners, CAP, |_, _| None, &mut order), None);
+    assert_eq!(legacy_bounds(&owners, CAP + 1, |_, _| Some(()), &mut order), None);
+}

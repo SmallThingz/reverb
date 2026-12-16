@@ -37,6 +37,13 @@ internal object DurablePcmPins {
 
     data class Snapshot(val range: FrozenPcmRange, val objects: List<ObjectProof>)
 
+    /** The link owner alone builds this backing array; range writers can read it ahead safely. */
+    internal class FrozenProofs internal constructor(private val values: ArrayList<ObjectProof>) :
+        AbstractList<ObjectProof>(), java.util.RandomAccess {
+        override val size get() = values.size
+        override fun get(index: Int) = values[index]
+    }
+
     internal fun sourceRecords(source: FrozenPcmRange): List<PersistentAudioChunkStore.ChunkRecord> {
         val records = ArrayList<PersistentAudioChunkStore.ChunkRecord>()
         val seen = HashSet<String>()
@@ -69,7 +76,7 @@ internal object DurablePcmPins {
         SaveSegmentWire.requireOwner(directory.name)
         val directoryIdentities = HashMap<File, String>()
         fun directoryIdentity(file: File) = directoryIdentities.getOrPut(file) { resolveDirectoryIdentity(file) }
-        val proofs = java.util.Collections.unmodifiableList(originals.mapIndexed { index, record ->
+        val proofs = FrozenProofs(originals.mapIndexedTo(ArrayList(originals.size)) { index, record ->
             if (record.state != PersistentAudioChunkStore.ChunkState.FINALIZED) throw IOException("Save source was not sealed")
             val identity = synchronized(mutationLock) { identityResolver(record.file) }
             if (!identity.startsWith("stat:")) throw IOException("Save source object identity unavailable")
