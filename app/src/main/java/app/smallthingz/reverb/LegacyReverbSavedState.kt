@@ -20,6 +20,11 @@ internal object Released012SavedUiKeys {
     const val LIBRARY_EMPTY = "-jqtks9ihe1uc"
 }
 
+private val RELEASED_GROUP_KEYS = with(Released012SavedUiKeys) {
+    arrayOf(MAIN, SETTINGS, CAPTURE, INCIDENTS, LIBRARY_LIST, LIBRARY_EMPTY,
+        ABOUT_ID, ABOUT_SCROLL, ONBOARDING, ONBOARDING_SCROLL)
+}
+
 internal data class LegacySavedUiRejection(val key: String, val slot: Int?, val reason: String)
 
 internal data class LegacyReverbSavedState(
@@ -51,169 +56,92 @@ internal fun decodeReleased012SavedUi(
     val rejected = ArrayList<LegacySavedUiRejection>()
     val remaining = LinkedHashMap<String, List<Any?>?>()
     val remainingAbout = LinkedHashMap<String, List<Any?>?>()
-    var main = nativeMain
-    var directoryKey = nativeDirectoryResultKey
-    if (!nativeMainPresent) {
-        var navigation = NativeMainSavedNavigation()
-        var restoredAny = false
-        legacyProviderGroup(Released012SavedUiKeys.MAIN, 5, read, rejected)?.let { group ->
-            group.value(0) { released012StateValue(it) as? Boolean }?.let {
-                navigation = navigation.copy(showSettings = it); restoredAny = true
+    val groups = arrayOfNulls<LegacyProviderGroup>(RELEASED_GROUP_KEYS.size)
+    val fields = arrayOfNulls<Any>(26)
+    val flags = (if (nativeMainPresent) 1 else 0) or (if (nativeDirectoryKeyPresent) 2 else 0) or
+        (if (nativeOnboardingDraftPresent) 4 else 0) or (if (nativeOnboardingViewportPresent) 8 else 0)
+    val restored = LibraryRouter.restoreReleasedUi(flags) { op, args ->
+        val group = args and 15
+        val slot = (args ushr 4) and 15
+        val column = args ushr 8
+        val current = groups[group]
+        when (op) {
+            0 -> {
+                val source = if (group == 7) { _: String -> readAboutScroll(fields[25] as UUID) } else read
+                groups[group] = legacyProviderGroup(RELEASED_GROUP_KEYS[group], slot, source, rejected)
+                if (groups[group] != null) 1 else 0
             }
-            group.value(1) { released012StateValue(it) as? Int }?.let {
-                navigation = navigation.copy(settingsBufferTargetCode = it); restoredAny = true
+            1, 2 -> {
+                val owner = checkNotNull(current)
+                val value = if (op == 1) owner.value(slot) { decodeLegacyField(column, it) }
+                    else owner.peek(slot)?.let { decodeLegacyField(column, it) }
+                fields[column] = value
+                if (value != null) 1 else 0
             }
-            group.value(2) { released012StateValue(it) as? Boolean }?.let {
-                navigation = navigation.copy(showAboutDialog = it); restoredAny = true
+            3 -> { checkNotNull(current).consume(slot); 0 }
+            4 -> {
+                val reason = if (group == 1) "Directory transaction and launcher identity must restore together"
+                    else "Expected the released Dialog UUID object"
+                checkNotNull(current).rejectPresent(slot, reason)
+                0
             }
-            group.value(3) { released012StateValue(it) as? Boolean }?.let {
-                navigation = navigation.copy(showIncidents = it); restoredAny = true
-            }
-            group.value(4) { released012StateValue(it) as? Boolean }?.let {
-                navigation = navigation.copy(showLibrary = it); restoredAny = true
-            }
-            group.saveRemainder(remaining)
-        }
-        var position: SettingsListSavedPosition? = null
-        var picker: List<Any>? = null
-        var tile: List<Any>? = null
-        var draft: List<Any>? = null
-        legacyProviderGroup(Released012SavedUiKeys.SETTINGS, 5, read, rejected)?.let { group ->
-            position = group.value(0) { value ->
-                val values = value as? List<*> ?: return@value null
-                if (values.size == 2 && values[0] is Int && values[1] is Int)
-                    SettingsListSavedPosition(values[0] as Int, values[1] as Int) else null
-            }
-            tile = group.value(2) { value ->
-                primitiveSavedList(value)?.takeIf { QuickSettingsTileEditorTarget.restoreDraft(it) != null }
-            }
-            draft = group.value(3) { value ->
-                primitiveSavedList(value)?.takeIf { SettingsUiDraft.restore(it) != null }
-            }
-            restoredAny = restoredAny || position != null || tile != null || draft != null
-
-            // Registry registration can deliver immediately. The original transaction and its
-            // original UUID must reach the owner together, before that lazy registration occurs.
-            if (!nativeDirectoryKeyPresent) {
-                val savedPicker = primitiveSavedList(group.peek(1))?.takeIf {
-                    it.size == 4 && it[0] is Boolean && it[1] is Boolean &&
-                        it[2] is Boolean && it[3] is String
-                }
-                val savedKey = group.peek(4) as? String
-                if (savedPicker != null && savedKey != null) {
-                    picker = savedPicker
-                    directoryKey = savedKey
-                    group.consume(1)
-                    group.consume(4)
-                    restoredAny = true
-                } else {
-                    group.rejectPresent(1, "Directory transaction and launcher identity must restore together")
-                    group.rejectPresent(4, "Directory transaction and launcher identity must restore together")
-                }
-            }
-            group.saveRemainder(remaining)
-        }
-        var selectedBuffer: Int? = null
-        legacyProviderGroup(Released012SavedUiKeys.CAPTURE, 1, read, rejected)?.let { group ->
-            selectedBuffer = group.value(0) { released012StateValue(it) as? ReverbService.BufferSlot }
-                ?.storageCode?.toInt()
-            restoredAny = restoredAny || selectedBuffer != null
-            group.saveRemainder(remaining)
-        }
-        var incidentsPosition: NativeListSavedPosition? = null
-        legacyProviderGroup(Released012SavedUiKeys.INCIDENTS, 1, read, rejected)?.let { group ->
-            incidentsPosition = group.value(0) { value ->
-                val values = value as? List<*> ?: return@value null
-                if (values.size == 2 && values[0] is Int && values[1] is Int)
-                    NativeListSavedPosition(values[0] as Int, values[1] as Int) else null
-            }
-            restoredAny = restoredAny || incidentsPosition != null
-            group.saveRemainder(remaining)
-        }
-        var libraryListPosition: NativeListSavedPosition? = null
-        var libraryEmptyPosition: Int? = null
-        legacyProviderGroup(Released012SavedUiKeys.LIBRARY_LIST, 1, read, rejected)?.let { group ->
-            libraryListPosition = group.value(0) { value ->
-                val values = value as? List<*> ?: return@value null
-                if (values.size == 2 && values[0] is Int && values[1] is Int)
-                    NativeListSavedPosition(values[0] as Int, values[1] as Int) else null
-            }
-            group.saveRemainder(remaining)
-        }
-        legacyProviderGroup(Released012SavedUiKeys.LIBRARY_EMPTY, 1, read, rejected)?.let { group ->
-            libraryEmptyPosition = group.value(0) { it as? Int }
-            group.saveRemainder(remaining)
-        }
-        val libraryPosition = if (libraryListPosition != null || libraryEmptyPosition != null)
-            NativeLibrarySavedScrollPosition(libraryListPosition, libraryEmptyPosition) else null
-        restoredAny = restoredAny || libraryPosition != null
-        var aboutScroll: Int? = null
-        legacyProviderGroup(Released012SavedUiKeys.ABOUT_ID, 1, read, rejected)?.let { identity ->
-            val uuid = identity.peek(0) as? UUID
-            if (uuid == null) identity.rejectPresent(0, "Expected the released Dialog UUID object")
-            else legacyProviderGroup(Released012SavedUiKeys.ABOUT_SCROLL, 1,
-                { readAboutScroll(uuid) }, rejected)?.let { scroll ->
-                aboutScroll = scroll.value(0) { it as? Int }
-                if (aboutScroll != null) {
-                    identity.consume(0)
-                    restoredAny = true
-                }
-                scroll.saveRemainder(remainingAbout)
-            }
-            identity.saveRemainder(remaining)
-        }
-        if (restoredAny) main = NativeMainScreenSavedState(
-            navigation = navigation,
-            selectedBufferCode = selectedBuffer,
-            aboutScrollPosition = aboutScroll,
-            settingsDraft = draft,
-            directoryPicker = picker,
-            tileEditor = tile,
-            settingsPosition = position,
-            libraryPosition = libraryPosition,
-            incidentsPosition = incidentsPosition,
-        )
-    }
-    var onboardingDraft: Map<String, Boolean>? = null
-    var onboardingViewport = nativeOnboardingViewport
-    var pager: Pair<Int, Float>? = null
-    if (!nativeOnboardingDraftPresent || !nativeOnboardingViewportPresent) {
-        legacyProviderGroup(Released012SavedUiKeys.ONBOARDING, 7, read, rejected)?.let { group ->
-            if (!nativeOnboardingViewportPresent) {
-                pager = group.value(0) { raw ->
-                    val values = raw as? List<*> ?: return@value null
-                    if (values.size != 3 || values[0] !is Int || values[1] !is Float || values[2] !is Int)
-                        return@value null
-                    val page = values[0] as Int
-                    val offset = values[1] as Float
-                    // The source replaces the saved page-count callback with the current one.
-                    if (page in 0..2 && offset in -.5f.. .5f) page to offset else null
-                }
-            }
-            if (!nativeOnboardingDraftPresent) {
-                val fields = arrayOf("one_shot", "looping", "original_compression", "original_silence",
-                    "compression", "silence")
-                val values = LinkedHashMap<String, Boolean>()
-                fields.forEachIndexed { index, field ->
-                    group.value(index + 1) { released012StateValue(it) as? Boolean }?.let { values[field] = it }
-                }
-                onboardingDraft = values.takeUnless { it.isEmpty() }
-            }
-            group.saveRemainder(remaining)
+            5 -> { checkNotNull(current).saveRemainder(if (group == 7) remainingAbout else remaining); 0 }
+            else -> error("Invalid released UI effect")
         }
     }
-    if (!nativeOnboardingViewportPresent) {
-        var scroll: List<Int>? = null
-        legacyProviderGroup(Released012SavedUiKeys.ONBOARDING_SCROLL, 3, read, rejected)?.let { group ->
-            val positions = (0..2).map { index -> group.value(index) { it as? Int } }
-            if (positions.any { it != null }) scroll = positions.map { it ?: 0 }
-            group.saveRemainder(remaining)
-        }
-        if (pager != null || scroll != null) onboardingViewport = NativeOnboardingViewportSavedState(
-            pager?.first ?: 0, pager?.second ?: 0f, scroll ?: listOf(0, 0, 0))
+    val directory = restored and 2 != 0
+    val main = if (restored and 1 == 0) nativeMain else NativeMainScreenSavedState(
+        navigation = NativeMainSavedNavigation(fields[0] == true, fields[1] as? Int ?: -1,
+            fields[2] == true, fields[3] == true, fields[4] == true),
+        selectedBufferCode = fields[10] as? Int,
+        aboutScrollPosition = fields[14] as? Int,
+        settingsDraft = restoredSavedList(fields[8]),
+        directoryPicker = if (directory) restoredSavedList(fields[6]) else null,
+        tileEditor = restoredSavedList(fields[7]),
+        settingsPosition = fields[5] as? SettingsListSavedPosition,
+        libraryPosition = if (restored and 16 == 0) null else
+            NativeLibrarySavedScrollPosition(fields[12] as? NativeListSavedPosition, fields[13] as? Int),
+        incidentsPosition = fields[11] as? NativeListSavedPosition,
+    )
+    val draft = if (restored and 4 == 0) null else LinkedHashMap<String, Boolean>().apply {
+        arrayOf("one_shot", "looping", "original_compression", "original_silence", "compression", "silence")
+            .forEachIndexed { index, key -> (fields[16 + index] as? Boolean)?.let { put(key, it) } }
     }
-    return LegacyReverbSavedState(main, directoryKey, onboardingDraft, onboardingViewport, remaining, remainingAbout, rejected)
+    val viewport = if (restored and 8 == 0) nativeOnboardingViewport else {
+        val pager = fields[15] as? Pair<*, *>
+        NativeOnboardingViewportSavedState(pager?.first as? Int ?: 0, pager?.second as? Float ?: 0f,
+            (22..24).map { fields[it] as? Int ?: 0 })
+    }
+    return LegacyReverbSavedState(main, if (directory) fields[9] as String else nativeDirectoryResultKey,
+        draft, viewport, remaining, remainingAbout, rejected)
 }
+
+private fun decodeLegacyField(column: Int, raw: Any): Any? = when (column) {
+    0, 2, 3, 4, in 16..21 -> released012StateValue(raw) as? Boolean
+    1 -> released012StateValue(raw) as? Int
+    5, 11, 12 -> (raw as? List<*>)?.takeIf { it.size == 2 && it[0] is Int && it[1] is Int }?.let {
+        if (column == 5) SettingsListSavedPosition(it[0] as Int, it[1] as Int)
+        else NativeListSavedPosition(it[0] as Int, it[1] as Int)
+    }
+    6 -> primitiveSavedList(raw)?.takeIf {
+        it.size == 4 && it[0] is Boolean && it[1] is Boolean && it[2] is Boolean && it[3] is String
+    }
+    7 -> primitiveSavedList(raw)?.takeIf { QuickSettingsTileEditorTarget.restoreDraft(it) != null }
+    8 -> primitiveSavedList(raw)?.takeIf { SettingsUiDraft.restore(it) != null }
+    9 -> raw as? String
+    10 -> (released012StateValue(raw) as? ReverbService.BufferSlot)?.storageCode?.toInt()
+    13, 14, in 22..24 -> raw as? Int
+    15 -> (raw as? List<*>)?.takeIf { it.size == 3 && it[0] is Int && it[1] is Float && it[2] is Int }?.let {
+        val page = it[0] as Int
+        val offset = it[1] as Float
+        if (page in 0..2 && offset in -.5f.. .5f) page to offset else null
+    }
+    25 -> raw as? UUID
+    else -> error("Invalid released UI column")
+}
+
+@Suppress("UNCHECKED_CAST") // Only columns 6..8 store these already validated lists.
+private fun restoredSavedList(value: Any?): List<Any>? = value as? List<Any>
 
 private fun primitiveSavedList(value: Any?): List<Any>? {
     val list = value as? List<*> ?: return null

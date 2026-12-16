@@ -1,7 +1,5 @@
 package app.smallthingz.reverb
 
-import kotlin.math.roundToInt
-
 internal fun interface FineSeekQuantizer {
     fun quantize(value: Double): Double
 }
@@ -77,46 +75,4 @@ internal fun projectRangeFineSeekPosition(
         target, editTargetValue(values, target).toDouble(), pendingDeltaSeconds.toDouble(),
         limits.start.toDouble(), limits.end.toDouble(),
     )
-}
-
-/** Only the gesture identity and the raw sample survive between frames. */
-internal class InlineFineSeekPosition {
-    private var lastTarget: InlineFineSeekTarget? = null
-    private var lastDuration = 0
-    private var sample = 0L
-
-    fun reset() { lastTarget = null }
-
-    fun project(target: InlineFineSeekTarget, current: Int, duration: Int, seconds: Float, commit: Boolean): Double {
-        val length = duration.coerceAtLeast(1)
-        val carry = if (lastTarget == target && lastDuration == length) sample else Double.NaN.toRawBits()
-        val next = InlineSeek.project(InlineSeek.FINE, target, duration, (carry ushr 32).toInt(),
-            carry.toInt(), current, seconds.toRawBits())
-        if (commit) {
-            lastTarget = target
-            lastDuration = length
-            sample = next
-        }
-        return Double.fromBits(next)
-    }
-
-    inline fun <R> advance(target: InlineFineSeekTarget, cursor: Int, start: Int, end: Int, duration: Int,
-        seconds: Float, apply: (Int, Int, Int) -> R): R {
-        val current = when (target) {
-            InlineFineSeekTarget.PLAYHEAD -> cursor
-            InlineFineSeekTarget.TRIM_START -> start
-            InlineFineSeekTarget.TRIM_END -> end
-        }
-        val requested = project(target, current, duration, seconds, commit = true).roundToInt()
-        if (target == InlineFineSeekTarget.PLAYHEAD && cursor in 0..duration && start in 0..end && end <= duration) {
-            return apply(requested, start, end)
-        }
-        // Retain the old normalization for malformed or just-shortened revisions.
-        val delta = requested - current
-        val bounds = InlineSeek.project(InlineSeek.STEP, target, duration, start, end, delta)
-        val next = if (target == InlineFineSeekTarget.PLAYHEAD)
-            InlineSeek.project(InlineSeek.CURSOR, target, duration, value = cursor, aux = delta).toInt()
-        else cursor.coerceIn(0, duration.coerceAtLeast(1))
-        return apply(next, (bounds shr 32).toInt(), bounds.toInt())
-    }
 }

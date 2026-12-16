@@ -5,6 +5,8 @@ mod retention_recovery;
 mod sample_window;
 #[path = "input_observation.rs"]
 mod input_observation;
+#[path = "capture_startup.rs"]
+mod capture_startup;
 #[path = "clear_work.rs"]
 mod clear_work;
 #[path = "save_publication.rs"]
@@ -506,7 +508,8 @@ pub extern "system" fn settings_resume(
 
 // Compile the finite lifetime state space once. Android indexes this table with
 // fresh facts at every existing observation point, including after reentrant work.
-const LIFETIME_BYTES: usize = 128 + 5 * 8;
+const LIFETIME_PREFIX: usize = 128 + 5 * 8;
+const LIFETIME_BYTES: usize = LIFETIME_PREFIX + capture_startup::BYTES;
 const fn lifetime_table() -> [u8; LIFETIME_BYTES] {
     let mut decisions = [0; LIFETIME_BYTES];
     let mut i = 0;
@@ -543,6 +546,7 @@ const fn lifetime_table() -> [u8; LIFETIME_BYTES] {
         decisions[160 + state] = 2; // retry adopted
         state += 1;
     }
+    capture_startup::append(&mut decisions, LIFETIME_PREFIX);
     decisions
 }
 
@@ -930,7 +934,8 @@ pub unsafe extern "system" fn recording_tile_display(env: Env, _: Object) -> Obj
 // Only its explicit close or finally may release that reference; detach first
 // so reentrant/late close attempts cannot retry a failed cleanup.
 const BUFFERED_WIDTH: usize = 6;
-const SAVE_BYTES: usize = 324 + BUFFERED_WIDTH * BUFFERED_WIDTH;
+const BUFFERED_END: usize = 324 + BUFFERED_WIDTH * BUFFERED_WIDTH;
+const SAVE_BYTES: usize = BUFFERED_END + save_publication::PUBLICATION_BYTES;
 const fn buffered_step(state: usize, event: usize) -> u8 {
     const PREPARED: usize = 1;
     const FAILED: usize = 2;
@@ -1037,6 +1042,7 @@ const fn save_states() -> [u8; SAVE_BYTES] {
         table[324 + i] = buffered_step(i / BUFFERED_WIDTH, i % BUFFERED_WIDTH);
         i += 1;
     }
+    save_publication::publish_policy(&mut table, BUFFERED_END);
     table
 }
 

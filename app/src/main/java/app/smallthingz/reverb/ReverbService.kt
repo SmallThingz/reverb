@@ -519,134 +519,128 @@ open class ReverbService : Service() {
     override fun onCreate() {
         super.onCreate()
         RecordingQuickTileStateCache.beginRuntime(quickTileStateOwner)
-        val unexpectedBufferRecovery: (String) -> Unit = { detail ->
-            RecordingIncidentStore.recordUnexpectedErrorInBackground(
-                this,
-                "Persistent audio buffer recovery",
-                IllegalStateException(detail),
-            )
-        }
-        loopingAudioChunkStore = PersistentAudioChunkStore(
-            this,
-            onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = retentionObservation,
-        )
-        oneShotAudioChunkStore = PersistentAudioChunkStore(
-            this,
-            cacheFolderName = ONE_SHOT_BUFFER_CACHE_FOLDER_NAME,
-            legacyCacheFolderName = null,
-            overwriteOldest = false,
-            onUnexpectedRecovery = unexpectedBufferRecovery,
-            onMaintenanceNeeded = retentionObservation,
-        )
-        createNotificationChannel()
-        BootResumeNotification.discoverExistingNotice(this)
-        audioThread = HandlerThread(THREAD_NAME_AUDIO, Process.THREAD_PRIORITY_AUDIO)
-            .also { it.start() }
-        audioHandler = Handler(audioThread.looper)
-        captureIo = CaptureIoCoordinator(audioHandler,
-            onPacket = ::consumeQueuedCapture,
-            onInputFailure = ::finishQueuedInputFailure,
-            onWriterFailure = { error -> pauseListeningAfterPersistenceFailure("queued PCM writer",
-                error as? Exception ?: IOException("Queued PCM writer failed", error)) },
-            onDispatchFailure = ::failCaptureWriterDispatch,
-        )
-        exportWorkExecutor = idleRecordingExecutor { runnable ->
-            Thread(runnable, THREAD_NAME_EXPORT_WORK).apply {
-                priority = Thread.NORM_PRIORITY
-                isDaemon = true
+        CaptureStartup().run(CaptureLifetime.Startup.BOOTSTRAP)
+    }
+
+    // One Service startup owns these transient facts. After the queue effect,
+    // only the ordered capture writer can install configuration or restart.
+    private inner class CaptureStartup : java.util.function.IntPredicate {
+        private var failure: Exception? = null
+        private var intended = false
+        private var generation = 0L
+
+        fun run(phase: CaptureLifetime.Startup): Boolean = CaptureLifetime.startup(phase, this)
+
+        private fun prepareOnWriter() {
+            val ready = try { run(CaptureLifetime.Startup.PREPARE) }
+            catch (error: Exception) {
+                failure = error
+                run(CaptureLifetime.Startup.PREPARE_FAILED)
+                return
             }
+            if (ready) run(CaptureLifetime.Startup.CLAIM_ADOPTION)
         }
-        durableSaveAdmissionExecutor = java.util.concurrent.ThreadPoolExecutor(
-            1, 1, 0L, TimeUnit.MILLISECONDS,
-            java.util.concurrent.ArrayBlockingQueue(MAX_PENDING_DURABLE_SAVE_ADMISSIONS),
-            { runnable -> Thread(runnable, "reverb-save-admission").apply { isDaemon = true } },
-        )
-        durableSaveCoordinator.setRecoveryRequest(this) {
-            mainHandler.post { scheduleDurableSaveRecovery(allowForegroundRetry = true) }
-        }
-        scheduleDurableSaveRecovery()
-        durabilitySyncExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                runnable.run()
-            }, "reverb-durability-sync").apply {
-                isDaemon = true
-            }
-        }
-        bufferClearExecutor = idleRecordingExecutor { runnable ->
-            Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                runnable.run()
-            }, "reverb-buffer-clear").apply {
-                isDaemon = true
-            }
-        }
-        try {
-            loadDurableCaptureIntentPreferences()
-        } catch (error: Exception) {
-            synchronized(listeningIntentLock) { persistenceFailureBlocked = true }
-            reportPersistentStoreFailure("load durable capture intent", error)
-        }
-        postCaptureWork post@ {
-            try {
-                // Previous Service teardown and accepted exports may still own these files.
-                // Await the pair before taking either store monitor; main remains responsive.
-                PersistentAudioChunkStore.awaitDirectoryOwnership(
-                    listOf(loopingAudioChunkStore, oneShotAudioChunkStore),
-                    cancelled = { serviceDestroying },
+
+        override fun test(code: Int): Boolean {
+            when (CaptureLifetime.StartupEffect.entries[code]) {
+                CaptureLifetime.StartupEffect.STORES -> {
+                    val unexpectedRecovery: (String) -> Unit = { detail ->
+                        RecordingIncidentStore.recordUnexpectedErrorInBackground(
+                            this@ReverbService, "Persistent audio buffer recovery", IllegalStateException(detail),
+                        )
+                    }
+                    loopingAudioChunkStore = PersistentAudioChunkStore(this@ReverbService,
+                        onUnexpectedRecovery = unexpectedRecovery, onMaintenanceNeeded = retentionObservation)
+                    oneShotAudioChunkStore = PersistentAudioChunkStore(this@ReverbService,
+                        cacheFolderName = ONE_SHOT_BUFFER_CACHE_FOLDER_NAME, legacyCacheFolderName = null,
+                        overwriteOldest = false, onUnexpectedRecovery = unexpectedRecovery,
+                        onMaintenanceNeeded = retentionObservation)
+                }
+                CaptureLifetime.StartupEffect.CHANNEL -> createNotificationChannel()
+                CaptureLifetime.StartupEffect.BOOT_NOTICE -> BootResumeNotification.discoverExistingNotice(this@ReverbService)
+                CaptureLifetime.StartupEffect.AUDIO_OWNER -> {
+                    audioThread = HandlerThread(THREAD_NAME_AUDIO, Process.THREAD_PRIORITY_AUDIO).also { it.start() }
+                    audioHandler = Handler(audioThread.looper)
+                    captureIo = CaptureIoCoordinator(audioHandler,
+                        onPacket = this@ReverbService::consumeQueuedCapture,
+                        onInputFailure = this@ReverbService::finishQueuedInputFailure,
+                        onWriterFailure = { error -> pauseListeningAfterPersistenceFailure("queued PCM writer",
+                            error as? Exception ?: IOException("Queued PCM writer failed", error)) },
+                        onDispatchFailure = this@ReverbService::failCaptureWriterDispatch)
+                }
+                CaptureLifetime.StartupEffect.EXPORT_EXECUTOR -> exportWorkExecutor = idleRecordingExecutor { work ->
+                    Thread(work, THREAD_NAME_EXPORT_WORK).apply {
+                        priority = Thread.NORM_PRIORITY
+                        isDaemon = true
+                    }
+                }
+                CaptureLifetime.StartupEffect.SAVE_EXECUTOR -> durableSaveAdmissionExecutor = java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 0L, TimeUnit.MILLISECONDS,
+                    java.util.concurrent.ArrayBlockingQueue(MAX_PENDING_DURABLE_SAVE_ADMISSIONS),
+                    { work -> Thread(work, "reverb-save-admission").apply { isDaemon = true } },
                 )
-                if (serviceDestroying) return@post
-                captureStoresAdmitted = true
-                loadConfiguredPreferences()
-                configurePersistentBuffer()
-                switchResolvedCaptureBufferOnAudioThread(notifyTiles = false) {
+                CaptureLifetime.StartupEffect.SAVE_RECOVERY -> {
+                    durableSaveCoordinator.setRecoveryRequest(this@ReverbService) {
+                        mainHandler.post { scheduleDurableSaveRecovery(allowForegroundRetry = true) }
+                    }
+                    scheduleDurableSaveRecovery()
+                }
+                CaptureLifetime.StartupEffect.DURABILITY_EXECUTOR -> durabilitySyncExecutor = Executors.newSingleThreadExecutor { work ->
+                    Thread({
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                        work.run()
+                    }, "reverb-durability-sync").apply { isDaemon = true }
+                }
+                CaptureLifetime.StartupEffect.CLEAR_EXECUTOR -> bufferClearExecutor = idleRecordingExecutor { work ->
+                    Thread({
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                        work.run()
+                    }, "reverb-buffer-clear").apply { isDaemon = true }
+                }
+                CaptureLifetime.StartupEffect.READ_INTENT -> try {
+                    loadDurableCaptureIntentPreferences()
+                } catch (error: Exception) {
+                    failure = error
+                    return false
+                }
+                CaptureLifetime.StartupEffect.INTENT_FAILED -> {
+                    synchronized(listeningIntentLock) { persistenceFailureBlocked = true }
+                    reportPersistentStoreFailure("load durable capture intent", checkNotNull(failure))
+                    failure = null
+                }
+                CaptureLifetime.StartupEffect.QUEUE_PREPARATION -> return postCaptureWork { prepareOnWriter() }
+                CaptureLifetime.StartupEffect.WAIT_DIRECTORIES -> PersistentAudioChunkStore.awaitDirectoryOwnership(
+                    listOf(loopingAudioChunkStore, oneShotAudioChunkStore), cancelled = { serviceDestroying },
+                )
+                CaptureLifetime.StartupEffect.CURRENT -> return !serviceDestroying
+                CaptureLifetime.StartupEffect.ADMIT_STORES -> captureStoresAdmitted = true
+                CaptureLifetime.StartupEffect.LOAD_PREFERENCES -> loadConfiguredPreferences()
+                CaptureLifetime.StartupEffect.CONFIGURE -> configurePersistentBuffer()
+                CaptureLifetime.StartupEffect.RESOLVE_TARGET -> switchResolvedCaptureBufferOnAudioThread(notifyTiles = false) {
                     resolveConfiguredCaptureBufferSlot()
                 }
-                syncOneShotFullQuickTileOnAudioThread()
-                captureStoresReady = true
-            } catch (error: Exception) {
-                captureInitializationPending = false
-                if (!serviceDestroying) {
-                    pauseListeningAfterPersistenceFailure("initialize", error)
+                CaptureLifetime.StartupEffect.SYNC_TILE -> syncOneShotFullQuickTileOnAudioThread()
+                CaptureLifetime.StartupEffect.PUBLISH_READY -> captureStoresReady = true
+                CaptureLifetime.StartupEffect.CLEAR_PENDING -> captureInitializationPending = false
+                CaptureLifetime.StartupEffect.PAUSE_FAILURE -> pauseListeningAfterPersistenceFailure("initialize", checkNotNull(failure))
+                CaptureLifetime.StartupEffect.OWN_ADOPTION -> try { run(CaptureLifetime.Startup.ADOPT) }
+                    finally { captureInitializationPending = false }
+                CaptureLifetime.StartupEffect.SAMPLE_INTENT -> intended = isListeningEnabled()
+                CaptureLifetime.StartupEffect.MAY_AUTO_START -> return CaptureLifetime.startupAllowsAutomaticListening(
+                    intended, serviceDestroying, foregroundStartBlocked, persistenceFailureBlocked,
+                )
+                CaptureLifetime.StartupEffect.SAMPLE_GENERATION -> generation = listeningCommandGeneration.get()
+                CaptureLifetime.StartupEffect.SHOULD_REQUEUE -> return CaptureLifetime.startupShouldRequeue(
+                    intended, state, serviceDestroying, foregroundStartBlocked, persistenceFailureBlocked,
+                )
+                CaptureLifetime.StartupEffect.REQUEUE -> {
+                    val sampled = generation
+                    // An already logical sticky start may carry a pre-initialization generation.
+                    return postCaptureWork(pauseInput = true) { startAudioInputOnAudioThread(sampled) }
                 }
-                return@post
+                CaptureLifetime.StartupEffect.START -> innerStartListening(generation)
             }
-            if (serviceDestroying) return@post
-            // Adoption remains on the same ordered audio owner as initialization and queued
-            // capture commands. Main must never wait for a later command's durable commit.
-            run {
-                try {
-                    if (serviceDestroying) return@run
-                    val listeningIntentEnabled = isListeningEnabled()
-                    if (!shouldAttemptAutomaticListeningStart(
-                            listeningIntentEnabled = listeningIntentEnabled,
-                            serviceDestroying = serviceDestroying,
-                            foregroundStartBlocked = foregroundStartBlocked,
-                            persistenceFailureBlocked = persistenceFailureBlocked,
-                        )
-                    ) return@run
-
-                    val currentGeneration = listeningCommandGeneration.get()
-                    if (shouldEnsureRuntimeCaptureAfterInitialization(
-                            listeningIntentEnabled = listeningIntentEnabled,
-                            recorderState = state,
-                            serviceDestroying = serviceDestroying,
-                            foregroundStartBlocked = foregroundStartBlocked,
-                            persistenceFailureBlocked = persistenceFailureBlocked,
-                        )
-                    ) {
-                        // Sticky onStartCommand can queue a start with the pre-initialization
-                        // generation. Resolving the configured buffer may advance that generation;
-                        // always ensure capture with the current one once initialization settles.
-                        postCaptureWork(pauseInput = true) post@ { startAudioInputOnAudioThread(currentGeneration) }
-                    } else {
-                        innerStartListening(currentGeneration)
-                    }
-                } finally {
-                    captureInitializationPending = false
-                }
-            }
+            return true
         }
     }
 
@@ -2359,12 +2353,12 @@ open class ReverbService : Service() {
             mainHandler.post {
                 // A newer recovery/progress/completion supersedes this attempt's failure.
                 // The claim is the delivery ordering point; receiver code runs outside the lock.
-                val plan = CapturePolicy.saveDelivery(beforeAdmission, serviceDestroying, foregroundServiceTimedOut,
-                    owner.generation, durableWorkGeneration.get(), publication != null)
-                val deliver = when (CapturePolicy.SaveDelivery.entries[plan]) {
-                    CapturePolicy.SaveDelivery.DIRECT -> true
-                    CapturePolicy.SaveDelivery.CLAIM -> DurableSaveJobs.claimFailureDelivery(checkNotNull(publication))
-                    CapturePolicy.SaveDelivery.QUEUED -> false
+                val plan = SavePolicy.delivery(beforeAdmission, serviceDestroying, foregroundServiceTimedOut,
+                    owner.generation != durableWorkGeneration.get(), publication != null)
+                val deliver = when (plan) {
+                    SavePolicy.Delivery.DIRECT -> true
+                    SavePolicy.Delivery.CLAIM -> DurableSaveJobs.claimFailureDelivery(checkNotNull(publication))
+                    SavePolicy.Delivery.QUEUED -> false
                 }
                 if (deliver) {
                     owner.receiver.fileFailed(message, error)
@@ -6081,29 +6075,6 @@ internal fun captureIntentNeedsPersistence(
     previousStoredSlot: ReverbService.BufferSlot?,
     requestedSlot: ReverbService.BufferSlot,
 ): Boolean = CapturePolicy.intentWrites(true, previousEnabled, requestedEnabled, previousStoredSlot == requestedSlot)
-
-internal fun shouldAttemptAutomaticListeningStart(
-    listeningIntentEnabled: Boolean,
-    serviceDestroying: Boolean,
-    foregroundStartBlocked: Boolean,
-    persistenceFailureBlocked: Boolean,
-): Boolean = captureLifetimeAllows(
-    AUTO_START, listeningIntentEnabled, foregroundStartBlocked, false, persistenceFailureBlocked, serviceDestroying,
-)
-
-internal fun shouldEnsureRuntimeCaptureAfterInitialization(
-    listeningIntentEnabled: Boolean,
-    recorderState: Int,
-    serviceDestroying: Boolean,
-    foregroundStartBlocked: Boolean,
-    persistenceFailureBlocked: Boolean,
-): Boolean = recorderState == ReverbService.STATE_LISTENING &&
-    shouldAttemptAutomaticListeningStart(
-        listeningIntentEnabled = listeningIntentEnabled,
-        serviceDestroying = serviceDestroying,
-        foregroundStartBlocked = foregroundStartBlocked,
-        persistenceFailureBlocked = persistenceFailureBlocked,
-    )
 
 internal data class ForegroundCaptureAttempt(
     val commandGeneration: Long,

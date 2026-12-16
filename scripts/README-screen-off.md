@@ -15,7 +15,7 @@ python3 scripts/measure_screen_off.py --label base-01 --mode one-shot \
   --profile mono48-pcm16-gateoff --apk /path/to/base-qa.apk --out base-01-one-shot.json
 ```
 
-The 120 s warmup and 600 s recording window use **host** sleep; no adb sampling loop or app timer. Endpoint checks require Asleep, one matching process with the same PID and start tick, accessible run-as proc counters, device CLK_TCK, and dumpsys meminfo -s with TOTAL PSS/RSS (use a recent Android device). Missing data is not a zero. Sleep is verified only at the endpoints. Discard an interrupted, awakened or thermally throttled run, a killed idle process, a route/format change, a silent policy interruption, an unexpected incident, a full one-shot or a loop that didn't evict. Check the mode and recorded duration again after the last snapshot.
+The 120 s warmup and 600 s recording window use **host** sleep; no adb sampling loop or app timer. The endpoint sampler brackets its PSS/RSS read with Asleep checks and a matching QA PID and process start tick. It rejects ambiguous or missing process, clock and memory counters rather than recording zeros. The trailing process read checks identity only; CPU uses the first read at each endpoint. This does not prove continuous sleep, launcher identity, foreground-service eligibility or audio-route ownership. Discard an interrupted, awakened or thermally throttled run, a killed idle process, a route/format change, a silent policy interruption, an unexpected incident, a full one-shot or a loop that didn't evict. Check the mode and recorded duration again after the last snapshot.
 
 ## Results
 

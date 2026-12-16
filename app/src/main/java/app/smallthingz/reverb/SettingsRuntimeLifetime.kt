@@ -36,9 +36,52 @@ internal class SettingsRuntimeLifetime {
  * word; only Rust's immutable policy is shared across instances.
  */
 internal object CaptureLifetime {
+    private const val STARTUP = 168
+    private const val PROGRAMS = 5
+    private const val STARTUP_ROWS = STARTUP + PROGRAMS
+    private const val STARTUP_ROUTE = STARTUP_ROWS + 32 * 3
+    private const val STARTUP_ACCEPT = -2
     private val table = CapturePolicy.lifetimeTable().also {
-        check(it.size == 168) { "Capture lifetime ABI: expected 168 bytes, got ${it.size}; rebuild Kotlin and Rust together" }
+        check(it.size == STARTUP_ROUTE + 32) { "Capture lifetime ABI mismatch: rebuild Kotlin and Rust together" }
     }
+
+    enum class Startup { BOOTSTRAP, PREPARE, PREPARE_FAILED, CLAIM_ADOPTION, ADOPT }
+    enum class StartupEffect {
+        STORES, CHANNEL, BOOT_NOTICE, AUDIO_OWNER, EXPORT_EXECUTOR, SAVE_EXECUTOR, SAVE_RECOVERY,
+        DURABILITY_EXECUTOR, CLEAR_EXECUTOR, READ_INTENT, INTENT_FAILED, QUEUE_PREPARATION,
+        WAIT_DIRECTORIES, CURRENT, ADMIT_STORES, LOAD_PREFERENCES, CONFIGURE, RESOLVE_TARGET,
+        SYNC_TILE, PUBLISH_READY, CLEAR_PENDING, PAUSE_FAILURE, OWN_ADOPTION, SAMPLE_INTENT,
+        MAY_AUTO_START, SAMPLE_GENERATION, SHOULD_REQUEUE, REQUEUE, START,
+    }
+
+    fun startup(phase: Startup, effect: java.util.function.IntPredicate): Boolean {
+        val base = STARTUP_ROWS + table[STARTUP + phase.ordinal].toInt() * 3
+        var step = 0
+        while (step >= 0) {
+            val at = base + step * 3
+            val observed = effect.test(table[at].toInt())
+            step = table[at + if (observed) 2 else 1].toInt()
+        }
+        return step == STARTUP_ACCEPT
+    }
+
+    private fun startupRoute(listeningIntentEnabled: Boolean, serviceDestroying: Boolean,
+        foregroundStartBlocked: Boolean, persistenceFailureBlocked: Boolean, listening: Boolean): Int {
+        val key = (if (listeningIntentEnabled) 1 else 0) or (if (foregroundStartBlocked) 2 else 0) or
+            (if (persistenceFailureBlocked) 4 else 0) or (if (serviceDestroying) 8 else 0) or
+            (if (listening) 16 else 0)
+        return table[STARTUP_ROUTE + key].toInt()
+    }
+
+    fun startupAllowsAutomaticListening(listeningIntentEnabled: Boolean, serviceDestroying: Boolean,
+        foregroundStartBlocked: Boolean, persistenceFailureBlocked: Boolean): Boolean =
+        startupRoute(listeningIntentEnabled, serviceDestroying, foregroundStartBlocked,
+            persistenceFailureBlocked, listening = false) and 1 != 0
+
+    fun startupShouldRequeue(listeningIntentEnabled: Boolean, recorderState: Int, serviceDestroying: Boolean,
+        foregroundStartBlocked: Boolean, persistenceFailureBlocked: Boolean): Boolean =
+        startupRoute(listeningIntentEnabled, serviceDestroying, foregroundStartBlocked,
+            persistenceFailureBlocked, listening = recorderState == ReverbService.STATE_LISTENING) and 2 != 0
 
     fun allows(key: Int, decision: Int) = table[key].toInt() and decision != 0
 

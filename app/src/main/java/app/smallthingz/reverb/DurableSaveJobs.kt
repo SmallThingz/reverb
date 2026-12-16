@@ -185,10 +185,10 @@ internal class DurableSavePresentationState {
         fun decision(id: String, recovering: Boolean = false): Int {
             val current = currentPublications[id]
             val observed = scan.observed[id]
-            return CapturePolicy.saveReceipt(id in ownedIds, id in retiredPublishedIds, current === observed,
+            return SavePolicy.receipt(id in ownedIds, id in retiredPublishedIds, current === observed,
                 observed == null, current?.fromHydration == true, recovering)
         }
-        fun unchanged(id: String): Boolean = decision(id) and CapturePolicy.CAN_RETIRE != 0
+        fun unchanged(id: String): Boolean = decision(id) and SavePolicy.CAN_RETIRE != 0
 
         for (id in scan.retiredIds) {
             if (unchanged(id)) remove(id)
@@ -198,10 +198,10 @@ internal class DurableSavePresentationState {
         val updates = LinkedHashMap<String, PendingSave>()
         for (job in scan.rows) {
             val plan = decision(job.id, job.phase == SavePhase.RECOVERING)
-            if (plan and CapturePolicy.ADOPT == 0) continue
+            if (plan and SavePolicy.ADOPT == 0) continue
             val receipt = replacePublication(job.id, fromHydration = false)
             updates[job.id] = job
-            if (plan and CapturePolicy.MATERIALIZE != 0) handles.add(DurableSaveHandle(job.id, receipt))
+            if (plan and SavePolicy.MATERIALIZE != 0) handles.add(DurableSaveHandle(job.id, receipt))
         }
         if (updates.isNotEmpty()) {
             mutableState.value.filterNotTo(staging) { it.id in updates }
@@ -221,8 +221,10 @@ internal class DurableSavePresentationState {
     /** Linearizes delivery without invoking arbitrary receiver code under this monitor. */
     @Synchronized
     fun claimFailureDelivery(receipt: DurableSavePublicationReceipt): Boolean {
-        if (currentPublications[receipt.id] !== receipt || receipt.failureClaimed ||
-            mutableState.value.none { it.id == receipt.id && it.phase == SavePhase.FAILED }) return false
+        val current = currentPublications[receipt.id] === receipt
+        // Never read a stale or foreign receipt's monitor-owned claim flag.
+        if (!SavePolicy.canClaimFailure(current, current && receipt.failureClaimed) ||
+            mutableState.value.none { it.id == receipt.id && it.presentation and SavePolicy.ALERT != 0 }) return false
         receipt.failureClaimed = true
         return true
     }
@@ -237,16 +239,20 @@ internal class DurableSavePresentationState {
     @Synchronized
     fun remove(id: String) {
         invalidatePublication(id)
-        val job = mutableState.value.firstOrNull { it.id == id } ?: return
-        if (job.publishedRecordingId == null) {
-            mutableState.value = mutableState.value.filterNot { it.id == id }
-            return
+        val job = mutableState.value.firstOrNull { it.id == id }
+        when (SavePolicy.retirement(job != null, job?.publishedRecordingId != null)) {
+            SavePolicy.RETIRE_ABSENT -> return
+            SavePolicy.RETIRE_REMOVE -> {
+                mutableState.value = mutableState.value.filterNot { it.id == id }
+                return
+            }
+            SavePolicy.RETIRE_HANDOFF -> Unit
         }
         retiredPublishedIds.add(id)
         mutableState.value = mutableState.value.map { if (it.id == id) it.copy(terminallyRetired = true) else it }
         // Completed outputs are already catalog-owned. Bound their presentation-only handoff;
         // active/failed jobs with retained sources are never evicted by this cache limit.
-        while (retiredPublishedIds.size > 128) {
+        while (retiredPublishedIds.size > SavePolicy.retainedHandoffLimit) {
             val oldest = retiredPublishedIds.first()
             retiredPublishedIds.remove(oldest)
             invalidatePublication(oldest)
@@ -270,7 +276,7 @@ internal class DurableSavePresentationState {
     @Synchronized
     fun reconcileAuthoritativeJobs(presentIds: Set<String>, canRemove: (String) -> Boolean = { true }) {
         val absentFailures = mutableState.value.filter {
-            it.phase == SavePhase.FAILED && it.id !in presentIds && canRemove(it.id)
+            it.presentation and SavePolicy.ALERT != 0 && it.id !in presentIds && canRemove(it.id)
         }.mapTo(HashSet()) { it.id }
         if (absentFailures.isEmpty()) return
         absentFailures.forEach(::invalidatePublication)

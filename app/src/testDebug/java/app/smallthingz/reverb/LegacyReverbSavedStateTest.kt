@@ -65,6 +65,38 @@ class LegacyReverbSavedStateTest {
         assertTrue(result.rejections.isEmpty())
     }
 
+    @Test fun exactProviderOrderIncludesNestedAboutAndAbortsOnOriginalGetterFailure() {
+        val keys = Released012SavedUiKeys
+        val uuid = UUID.fromString(directoryKey)
+        val expected = listOf(keys.MAIN, keys.SETTINGS, keys.CAPTURE, keys.INCIDENTS, keys.LIBRARY_LIST,
+            keys.LIBRARY_EMPTY, keys.ABOUT_ID, keys.ABOUT_SCROLL, keys.ONBOARDING, keys.ONBOARDING_SCROLL)
+        val fault = IllegalStateException("released registry getter failed")
+        for (cut in -1 until expected.size) {
+            val reads = mutableListOf<String>()
+            fun record(key: String) {
+                reads += key
+                if (reads.lastIndex == cut) throw fault
+            }
+            val result = runCatching {
+                decodeReleased012SavedUi({ key ->
+                    record(key)
+                    if (key == keys.ABOUT_ID) listOf(uuid) else null
+                }, null, false, null, false, readAboutScroll = {
+                    assertSame(uuid, it)
+                    record(keys.ABOUT_SCROLL)
+                    listOf(16)
+                })
+            }
+            if (cut < 0) {
+                assertEquals(expected, reads)
+                assertEquals(16, result.getOrThrow().main?.aboutScrollPosition)
+            } else {
+                assertSame(fault, result.exceptionOrNull())
+                assertEquals(expected.take(cut + 1), reads)
+            }
+        }
+    }
+
     @Test fun nativeFormatsWinWithoutReadingTheirLegacyGroups() {
         val main = NativeMainScreenSavedState(NativeMainSavedNavigation(showLibrary = true))
         val viewport = NativeOnboardingViewportSavedState(2, .25f, listOf(10, 20, 30))

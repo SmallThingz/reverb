@@ -1432,7 +1432,7 @@ class FormattingAndHistoryMathTest {
     @Test
     fun foregroundRestriction_blocksAutomaticRetry_withoutErasingDurableIntent() {
         assertTrue(
-            shouldAttemptAutomaticListeningStart(
+            CaptureLifetime.startupAllowsAutomaticListening(
                 listeningIntentEnabled = true,
                 serviceDestroying = false,
                 foregroundStartBlocked = false,
@@ -1440,7 +1440,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldAttemptAutomaticListeningStart(
+            CaptureLifetime.startupAllowsAutomaticListening(
                 listeningIntentEnabled = true,
                 serviceDestroying = false,
                 foregroundStartBlocked = true,
@@ -1448,7 +1448,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldAttemptAutomaticListeningStart(
+            CaptureLifetime.startupAllowsAutomaticListening(
                 listeningIntentEnabled = true,
                 serviceDestroying = false,
                 foregroundStartBlocked = false,
@@ -1456,7 +1456,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldAttemptAutomaticListeningStart(
+            CaptureLifetime.startupAllowsAutomaticListening(
                 listeningIntentEnabled = false,
                 serviceDestroying = false,
                 foregroundStartBlocked = false,
@@ -1464,7 +1464,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldAttemptAutomaticListeningStart(
+            CaptureLifetime.startupAllowsAutomaticListening(
                 listeningIntentEnabled = true,
                 serviceDestroying = true,
                 foregroundStartBlocked = false,
@@ -1476,7 +1476,7 @@ class FormattingAndHistoryMathTest {
     @Test
     fun initializationEnsuresRuntimeCaptureWhenStickyStartAlreadySetLogicalListening() {
         assertTrue(
-            shouldEnsureRuntimeCaptureAfterInitialization(
+            CaptureLifetime.startupShouldRequeue(
                 listeningIntentEnabled = true,
                 recorderState = ReverbService.STATE_LISTENING,
                 serviceDestroying = false,
@@ -1485,7 +1485,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldEnsureRuntimeCaptureAfterInitialization(
+            CaptureLifetime.startupShouldRequeue(
                 listeningIntentEnabled = true,
                 recorderState = ReverbService.STATE_PAUSED,
                 serviceDestroying = false,
@@ -1494,7 +1494,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldEnsureRuntimeCaptureAfterInitialization(
+            CaptureLifetime.startupShouldRequeue(
                 listeningIntentEnabled = true,
                 recorderState = ReverbService.STATE_LISTENING,
                 serviceDestroying = false,
@@ -1503,7 +1503,7 @@ class FormattingAndHistoryMathTest {
             ),
         )
         assertFalse(
-            shouldEnsureRuntimeCaptureAfterInitialization(
+            CaptureLifetime.startupShouldRequeue(
                 listeningIntentEnabled = true,
                 recorderState = ReverbService.STATE_LISTENING,
                 serviceDestroying = true,

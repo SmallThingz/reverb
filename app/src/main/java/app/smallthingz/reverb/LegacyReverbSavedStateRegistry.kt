@@ -17,10 +17,12 @@ internal fun restoreReleased012SavedUi(
     nativeOnboardingViewportPresent: Boolean,
 ): LegacyReverbSavedState {
     val root = registry.consumeRestoredStateForKey(Released012SavedUiKeys.ROOT_REGISTRY)
+        ?: return LegacyReverbSavedState(nativeMain, nativeDirectoryResultKey, null, nativeOnboardingViewport,
+            emptyMap(), emptyMap(), emptyList())
     var aboutRegistryKey: String? = null
     var aboutRoot: Bundle? = null
     val restored = decodeReleased012SavedUi(
-        read = { key -> root?.get(key) },
+        read = root::get,
         nativeMain = nativeMain,
         nativeMainPresent = nativeMainPresent,
         nativeDirectoryResultKey = nativeDirectoryResultKey,
@@ -35,15 +37,13 @@ internal fun restoreReleased012SavedUi(
             aboutRoot?.get(Released012SavedUiKeys.ABOUT_SCROLL)
         },
     )
-    if (root != null) {
-        restored.remainingGroups.forEach { (key, values) ->
-            if (values == null) root.remove(key)
-            else root.putParcelableArrayList(key, ArrayList(values) as ArrayList<Parcelable?>)
-        }
-        // Preserve only unconsumed legacy data, including keys this fixed migration never reads.
-        // Native Activity fields own imported values on every subsequent save.
-        registry.registerSavedStateProvider(Released012SavedUiKeys.ROOT_REGISTRY) { root }
+    restored.remainingGroups.forEach { (key, values) ->
+        if (values == null) root.remove(key)
+        else root.putParcelableArrayList(key, ArrayList(values) as ArrayList<Parcelable?>)
     }
+    // Preserve only unconsumed legacy data, including keys this fixed migration never reads.
+    // Native Activity fields own imported values on every subsequent save.
+    registry.registerSavedStateProvider(Released012SavedUiKeys.ROOT_REGISTRY) { root }
     aboutRoot?.let { dialog ->
         restored.remainingAboutGroups.forEach { (key, values) ->
             if (values == null) dialog.remove(key)

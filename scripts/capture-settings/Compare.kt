@@ -23,12 +23,12 @@ fun main() {
         val retry = flag(64)
         check(settingsRuntimeKeepaliveShouldBeSticky(enabled, blocked, timeout, failed) ==
             oracleSticky(enabled, blocked, timeout, failed))
-        check(shouldAttemptAutomaticListeningStart(enabled, destroying, blocked, failed) ==
+        check(CaptureLifetime.startupAllowsAutomaticListening(enabled, destroying, blocked, failed) ==
             oracleAuto(enabled, destroying, blocked, failed))
         check(shouldRetrySuspendedListeningWithForegroundUi(enabled, destroying, ui, blocked, timeout, failed, retry) ==
             oracleRetry(enabled, destroying, ui, blocked, timeout, failed, retry))
         for (state in 0..1) {
-            check(shouldEnsureRuntimeCaptureAfterInitialization(enabled, state, destroying, blocked, failed) ==
+            check(CaptureLifetime.startupShouldRequeue(enabled, state, destroying, blocked, failed) ==
                 oracleEnsure(enabled, state, destroying, blocked, failed))
             check(serviceHasHealthyListeningLifetime(state, enabled, blocked, timeout, failed) ==
                 oracleHealthy(state, enabled, blocked, timeout, failed))

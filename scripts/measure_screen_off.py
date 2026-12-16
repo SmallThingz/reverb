@@ -2,6 +2,7 @@
 """Read-only Reverb QA endpoint sampler. Nothing is installed or started."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -13,27 +14,46 @@ PKG = "app.smallthingz.reverb.reliability"
 
 def parse_stat(line):
     # Linux task comm can contain whitespace and right parentheses.
-    tail = line.rsplit(")", 1)[1].split()
-    return {"start_ticks": int(tail[19]), "cpu_ticks": int(tail[11]) + int(tail[12])}
+    prefix, closing, suffix = line.rpartition(")")
+    pid, opening, _ = prefix.partition(" (")
+    tail = suffix.split()
+    if not (opening and closing and len(tail) >= 20 and pid.isdecimal() and int(pid) > 0):
+        raise ValueError("Invalid process stat; discard this trial")
+    start, user, system = (int(tail[i]) for i in (19, 11, 12))
+    if start <= 0 or min(user, system) < 0:
+        raise ValueError("Invalid process stat counters; discard this trial")
+    return {"pid": int(pid), "start_ticks": start, "cpu_ticks": user + system}
 
 
 def parse_snapshot(raw):
     data = {"threads": {}}
+    process = {}
     for line in raw.splitlines():
         key, _, val = line.strip().partition(" ")
-        if key == "PROC":
-            data.update(parse_stat(val))
-        elif key in ("pid", "hz", "pss_kib", "rss_kib"):
-            data[key] = int(val)
-        elif key == "uptime":
-            data[key] = float(val)
+        if key in ("PROC", "PROC_END"):
+            if key in process:
+                raise ValueError("Duplicate process stat; discard this trial")
+            process[key] = parse_stat(val)
+        elif key in ("pid", "hz", "pss_kib", "rss_kib", "uptime"):
+            if key in data:
+                raise ValueError("Duplicate endpoint counter; discard this trial")
+            data[key] = float(val) if key == "uptime" else int(val)
         elif key == "THREAD":
             tid, name, voluntary, forced, stat = val.split(" ", 4)
-            data["threads"][tid] = dict(parse_stat(stat), name=name,
-                voluntary=int(voluntary), involuntary=int(forced))
-    required = {"start_ticks", "cpu_ticks", "pid", "hz", "uptime", "pss_kib", "rss_kib"}
-    if not required.issubset(data) or data["hz"] <= 0 or min(data["pss_kib"], data["rss_kib"]) <= 0:
+            stats = parse_stat(stat)
+            if not tid.isdecimal() or str(stats.pop("pid")) != tid or tid in data["threads"]:
+                raise ValueError("Invalid thread identity; discard this trial")
+            data["threads"][tid] = dict(stats, name=name, voluntary=int(voluntary), involuntary=int(forced))
+    required = {"pid", "hz", "uptime", "pss_kib", "rss_kib"}
+    if (not required.issubset(data) or data["hz"] <= 0 or
+            not math.isfinite(data["uptime"]) or data["uptime"] <= 0 or
+            min(data["pss_kib"], data["rss_kib"]) <= 0):
         raise ValueError("Missing CPU clock, process or memory counters; discard this trial")
+    first, last = process.get("PROC"), process.get("PROC_END")
+    if (not first or not last or first["pid"] != data["pid"] or last["pid"] != data["pid"] or
+            first["start_ticks"] != last["start_ticks"] or first["cpu_ticks"] > last["cpu_ticks"]):
+        raise ValueError("Process identity or counters changed during endpoint; discard this trial")
+    data.update(first)
     return data
 
 
@@ -50,6 +70,8 @@ def report(a, b):
     for tid, x in a["threads"].items():
         y = b["threads"].get(tid)
         if not y or (x["name"], x["start_ticks"]) != (y["name"], y["start_ticks"]):
+            continue
+        if any(y[k] < x[k] or x[k] < 0 for k in ("cpu_ticks", "voluntary", "involuntary")):
             continue
         threads[tid] = {"name": x["name"], "cpu_ms_per_min": cpu(x, y),
             "voluntary_switches_per_min": round((y["voluntary"] - x["voluntary"]) * factor, 3),
@@ -93,12 +115,18 @@ dumpsys meminfo -s "$p" | awk '{
     if ($(i+1)=="RSS:") print "rss_kib", $(i+2)
   }
 }'
-""" % (PKG, PKG, shlex.quote(inner))
+dumpsys power | grep -Eq 'mWakefulness=Asleep([[:space:]]|$)' || exit 21
+same=$(pidof %s) || exit 25
+[ "$same" = "$p" ] || exit 25
+last=$(run-as %s cat "/proc/$p/stat") || exit 24
+echo PROC_END "$last"
+""" % (PKG, PKG, shlex.quote(inner), PKG, PKG)
     result = subprocess.run(["adb", "-s", serial, "shell", "sh", "-s"], input=cmd,
                             text=True, capture_output=True, timeout=45)
     if result.returncode:
         reason = {21: "not Asleep", 22: "QA process absent", 23: "expected one QA process",
-                  24: "run-as or proc access unavailable"}.get(result.returncode, "adb/device error")
+                  24: "run-as or proc access unavailable",
+                  25: "QA process changed during endpoint"}.get(result.returncode, "adb/device error")
         raise RuntimeError(reason + "; discard trial")
     return parse_snapshot(result.stdout)
 

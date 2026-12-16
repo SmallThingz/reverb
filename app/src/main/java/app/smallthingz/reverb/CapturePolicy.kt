@@ -220,17 +220,7 @@ internal object CapturePolicy {
         b: Boolean, bb: Boolean, bp: Boolean, bl: Boolean): Int
     enum class Wake { STALE, PARK, INSPECT, DELAY, IMMEDIATE }
     external fun retentionAdmission(effect: java.util.function.IntPredicate): Int
-    enum class ScanSave { SKIP, RETIRE, RECOVER, QUEUE, FAIL }
-    external fun scanSave(stage: Int, owned: Boolean, active: Boolean, error: Boolean): Int
-    const val CAN_RETIRE = 1
-    const val ADOPT = 2
-    const val MATERIALIZE = 4
     external fun saveRecoveryPlan(): ByteArray
-    external fun saveReceipt(owned: Boolean, retired: Boolean, same: Boolean,
-        absent: Boolean, hydrated: Boolean, recovering: Boolean): Int
-    enum class SaveDelivery { QUEUED, DIRECT, CLAIM }
-    external fun saveDelivery(before: Boolean, destroying: Boolean, timeout: Boolean,
-        generation: Long, current: Long, receipt: Boolean): Int
     external fun savePercent(value: Float): Int
     external fun saveProgressDue(forced: Boolean, now: Long, previous: Long): Boolean
     external fun orderSaves(scratch: LongArray, count: Int): Boolean
@@ -282,7 +272,7 @@ internal object SaveRecoveryPlan {
 
 // Stable ABI for the Rust-generated Save admission and export transition table.
 internal object SavePolicy {
-    private val table = CapturePolicy.saveStates().also { check(it.size == 360) }
+    private val table = CapturePolicy.saveStates().also { check(it.size == 453) }
     fun buffered(state: Int, event: Int): Int = table[324 + state * 6 + event].toInt()
     const val RETRY = 4
     const val SAVE = 8
@@ -326,4 +316,36 @@ internal object SavePolicy {
         table[300 + phase + (if (retired) 4 else 0) + (if (startup) 8 else 0)].toInt()
     fun refresh(loaded: Boolean, failure: Boolean, explicit: Boolean): Int =
         table[316 + (if (loaded) 1 else 0) + (if (failure) 2 else 0) + (if (explicit) 4 else 0)].toInt()
+
+    // Packed publication table shared with scan, receipt, failure and retirement.
+    enum class Scan { SKIP, RETIRE, RECOVER, QUEUE, FAIL }
+    private fun publication(index: Int): Int =
+        (table[360 + index / 2].toInt() ushr ((index and 1) * 4)) and 15
+    private fun flag(value: Boolean, mask: Int): Int = if (value) mask else 0
+    fun scan(stage: Int, owned: Boolean, active: Boolean, error: Boolean): Scan {
+        val code = publication((if (stage in 1..9) stage else 0) * 8 +
+            flag(owned, 1) + flag(active, 2) + flag(error, 4))
+        return Scan.entries[(code shl 28) shr 28] // signed nibble, including invalid -1
+    }
+
+    const val CAN_RETIRE = 1
+    const val ADOPT = 2
+    const val MATERIALIZE = 4
+    fun receipt(owned: Boolean, retired: Boolean, same: Boolean, absent: Boolean,
+        hydrated: Boolean, recovering: Boolean): Int = publication(80 + flag(owned, 1) +
+        flag(retired, 2) + flag(same, 4) + flag(absent, 8) + flag(hydrated, 16) + flag(recovering, 32))
+
+    enum class Delivery { QUEUED, DIRECT, CLAIM }
+    fun delivery(before: Boolean, destroying: Boolean, timeout: Boolean, stale: Boolean, receipt: Boolean): Delivery =
+        Delivery.entries[publication(144 + flag(before, 1) + flag(destroying, 2) + flag(timeout, 4) +
+            flag(stale, 8) + flag(receipt, 16))]
+
+    const val RETIRE_ABSENT = 0
+    const val RETIRE_REMOVE = 1
+    const val RETIRE_HANDOFF = 2
+    fun retirement(present: Boolean, published: Boolean): Int =
+        publication(176 + flag(present, 1) + flag(published, 2))
+    fun canClaimFailure(current: Boolean, claimed: Boolean): Boolean =
+        publication(180 + flag(current, 1) + flag(claimed, 2)) != 0
+    val retainedHandoffLimit: Int get() = table[452].toInt() and 255
 }

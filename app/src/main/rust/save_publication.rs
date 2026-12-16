@@ -4,73 +4,80 @@ use crate::jni::{critical, Env, Object};
 
 // Persisted DurableSaveStage codes. Ignore currently owned records even on
 // startup, and never activate a materializer from the passive hydration path.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_scanSave"]
-pub extern "system" fn scan(
-    _: Env,
-    _: Object,
-    stage: i32,
-    owned: u8,
-    active: u8,
-    error: u8,
-) -> i32 {
+// Invalid persisted codes share row 0 and preserve the previous invalid plan.
+const fn scan(stage: usize, facts: usize) -> u8 {
     match stage {
-        _ if owned != 0 => 0,
+        _ if facts & 1 != 0 => 0, // skip
         1 | 9 => 1, // PINNING or CANCELLED: write cancellation before retirement
-        2..=8 if active != 0 => 2, // recovery scan
-        2..=8 if error == 0 => 3, // queued on startup
+        2..=8 if facts & 2 != 0 => 2, // active recovery scan
+        2..=8 if facts & 4 == 0 => 3, // queued on startup
         2..=8 => 4, // failed on startup
-        _ => -1,
+        _ => 15, // invalid
     }
 }
 
 // Retiring requires unchanged authority. Only a row absent at scan time
 // may adopt a newer passive hydration; no active publisher can be displaced.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveReceipt"]
-pub extern "system" fn receipt(
-    _: Env,
-    _: Object,
-    owned: u8,
-    retired: u8,
-    same: u8,
-    absent: u8,
-    hydrated: u8,
-    recovering: u8,
-) -> i32 {
-    if owned != 0 {
+const fn receipt(facts: usize) -> u8 {
+    let owned = facts & 1 != 0;
+    let retired = facts & 2 != 0;
+    let same = facts & 4 != 0;
+    let absent = facts & 8 != 0;
+    let hydrated = facts & 16 != 0;
+    let recovering = facts & 32 != 0;
+    if owned {
         return 0;
     }
-    let mut flags = (same != 0) as i32;
-    if retired == 0 && (same != 0 || (absent != 0 && hydrated != 0)) {
+    let mut flags = same as u8;
+    if !retired && (same || (absent && hydrated)) {
         flags |= 2;
-        if recovering != 0 {
+        if recovering {
             flags |= 4;
         }
     }
     flags
 }
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveDelivery"]
-pub extern "system" fn delivery(
-    _: Env,
-    _: Object,
-    before: u8,
-    destroying: u8,
-    timeout: u8,
-    generation: i64,
-    current: i64,
-    receipt: u8,
-) -> i32 {
-    if before != 0 {
-        1
+const fn delivery(facts: usize) -> u8 {
+    if facts & 1 != 0 {
+        1 // direct before admission
+    } else if facts & 14 == 0 && facts & 16 != 0 {
+        2 // claim under the publication monitor
+    } else {
+        0 // stale: acknowledge admission only
     }
-    // No queued job to release UI ownership.
-    else if destroying == 0 && timeout == 0 && generation == current && receipt != 0 {
-        2
+}
+
+// Four retire effects (present row and published ID) and four receipt
+// preflights (exact current receipt and already delivered). JVM owns the
+// map entries, monitor and mutable StateFlow, not these transitions.
+const fn lifecycle(facts: usize) -> u8 {
+    if facts & 4 != 0 {
+        return (facts & 3 == 1) as u8;
     }
-    // Claim under the publication lock.
-    else {
-        0
-    } // Stale: acknowledge admission only.
+    match facts & 3 {
+        1 => 1, // remove only the unpublished row
+        3 => 2, // keep a bounded terminal row until catalog acknowledgment
+        _ => 0, // no row
+    }
+}
+
+// Appended to the already loaded save-policy byte array; one nibble per
+// decision. No JNI per scanned row or receipt and no second JVM table.
+pub(super) const PUBLICATION_BYTES: usize = 93;
+pub(super) const fn publish_policy(table: &mut [u8], base: usize) {
+    let mut i = 0;
+    while i < 80 + 64 + 32 + 8 {
+        let plan = match i {
+            0..=79 => scan(i / 8, i % 8),
+            80..=143 => receipt(i - 80),
+            144..=175 => delivery(i - 144),
+            _ => lifecycle(i - 176),
+        };
+        table[base + i / 2] |= plan << (4 * (i & 1));
+        i += 1;
+    }
+    table[base + 92] = 128; // retain completed handoffs only, never active or failed source rows
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgressDue"]

@@ -1,5 +1,7 @@
 //! Android supplies platform state to the same scalar UI policy used by the web.
 use crate::{jni::{Env, Object}, library::*};
+#[path = "released_ui.rs"]
+mod released_ui;
 
 macro_rules! route {
     ($entry:ident ($($arg:ident: $ty:ty),*) -> $out:ty, $call:expr) => {
