@@ -27,8 +27,6 @@ internal object SaveSegmentWire {
     }
     const val BYTES = 114
     const val FIELDS = 18
-    external fun encodeTail(bytes: ByteArray, fields: LongArray): Boolean
-    external fun decodeTail(bytes: ByteArray, fields: LongArray): Int
     const val SLAB_ROWS = 16
     const val SEGMENT_WORDS = FIELDS + 2
     external fun decodeSegments(bytes: ByteArray, start: Int, limit: Int, remaining: Int, fields: LongArray): Long

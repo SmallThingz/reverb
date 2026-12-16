@@ -9,7 +9,35 @@ internal object ClearPlan {
     const val ACK = 32
     const val RELEASE = 64
     const val CANCEL_TILE = 128
-    private val table = CapturePolicy.clearOwnerTable().also { check(it.size == 288) }
+    private const val START_PLAN = 288
+    private const val PREPARE_PLAN = START_PLAN + 5 * 3
+    private const val PREPARE_ELIGIBILITY = PREPARE_PLAN + 12 * 3
+    private const val ACCEPT = -2
+    private val table = CapturePolicy.clearOwnerTable().also { check(it.size == PREPARE_ELIGIBILITY + 8) }
+
+    enum class StartEffect { REGISTER, FOREGROUND, ENQUEUE, FOREGROUND_FAILED, ENQUEUE_REJECTED }
+    enum class PrepareEffect { CURRENT, SAMPLE_GENERATION, ELIGIBLE, HAS_HELD_AUDIO, HEALTHY,
+        UNHEALTHY, DRAIN, SETTLED, UNSETTLED }
+
+    fun runStart(effect: java.util.function.IntPredicate): Boolean = dispatch(START_PLAN, effect)
+    fun runPrepare(effect: java.util.function.IntPredicate): Boolean = dispatch(PREPARE_PLAN, effect)
+
+    // Interpreter only: Rust selects the next effect from the observed verdict.
+    // A failed effect propagates without entering another JNI call or effect.
+    private fun dispatch(base: Int, effect: java.util.function.IntPredicate): Boolean {
+        var node = 0
+        while (node >= 0) {
+            val row = base + node * 3
+            val observed = effect.test(table[row].toInt())
+            node = table[row + if (observed) 2 else 1].toInt()
+        }
+        return node == ACCEPT
+    }
+
+    fun preparationEligible(same: Boolean, enabled: Boolean, accepted: Long, current: Long): Boolean {
+        val key = (if (same) 1 else 0) or (if (enabled) 2 else 0) or (if (accepted == current) 4 else 0)
+        return table[PREPARE_ELIGIBILITY + key].toInt() != 0
+    }
 
     fun start(closed: Boolean, ready: Boolean, destroying: Boolean, executor: Boolean,
         occupied: Boolean, enabled: Boolean, same: Boolean): Boolean {

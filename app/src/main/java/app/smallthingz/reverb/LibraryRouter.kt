@@ -72,7 +72,6 @@ internal object LibraryRouter {
     external fun retentionAmount(size: Boolean, value: Double): Long
     external fun retentionForm(facts: Int, rate: Int, frame: Int, first: Int, looping: Int,
         firstBytes: Long, loopBytes: Long): Int
-    external fun draft(state: Int, event: Int, dirty: Boolean, edited: Boolean, outputChanged: Boolean): Int
     external fun drag(event: Int, state: Long, flags: Int, a: Float, b: Float): Long
     external fun seek(op: Int, duration: Int, start: Int, end: Int, value: Int, aux: Int): Long
     external fun curveControls(previous: Int, hz: Int, next: Int, db: Int): Long

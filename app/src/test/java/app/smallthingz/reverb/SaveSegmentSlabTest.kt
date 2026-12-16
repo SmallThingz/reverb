@@ -14,7 +14,7 @@ class SaveSegmentSlabTest {
     private val output = LongArray(1 + SaveSegmentWire.SLAB_ROWS * SaveSegmentWire.SEGMENT_WORDS)
     private val goodFields = longArrayOf(9, 8, 4, 8_000, 1, 2, -71, 9, 128, 0, 4,
         128, 8, -71, 0.0.toBits(), 0.0005.toBits(), 1, -1)
-    private val tail = ByteArray(SaveSegmentWire.BYTES).also { assertTrue(SaveSegmentWire.encodeTail(it, goodFields)) }
+    private val tail = releasedSegmentTail(goodFields)
 
     @Test fun eachTruncationAndMalformedPrecedenceMatchesJavaReadOrderAndConsumedPosition() {
         val good = row("pcm-00009".toByteArray(), id = 0xffffffffL)
@@ -108,12 +108,7 @@ class SaveSegmentSlabTest {
             if (!SaveSegmentWire.validName(name, SaveSegmentWire.PIN)) return result(6)
             val bytes = ByteArray(SaveSegmentWire.BYTES)
             input.readFully(bytes)
-            result(when (SaveSegmentWire.decodeTail(bytes, LongArray(SaveSegmentWire.FIELDS))) {
-                0 -> 0
-                1 -> 7
-                2 -> 8
-                else -> 9
-            })
+            result(releasedSegmentStatus(bytes))
         } catch (error: EOFException) {
             result(1, error)
         } catch (error: UTFDataFormatException) {

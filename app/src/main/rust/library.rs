@@ -265,11 +265,6 @@ pub extern "C" fn reverb_settings_duration(event: i32, value: i32, maximum: i32,
     wheel.edit(event, value, maximum).unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C" fn reverb_settings_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32 {
-    reverb_ui::settings::transition(state, event, dirty != 0, edited != 0, output_changed != 0)
-}
-
 // Catalog refresh is shared by Library and Settings Move availability. The
 // dispatcher keeps opaque suspend callbacks and destination identities; this
 // owner decides replacement, admission, spinner handoff and retirement.

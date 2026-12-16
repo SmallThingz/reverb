@@ -44,6 +44,49 @@ class ServiceCommandWireTest {
         }
     }
 
+    @Test fun boundedUtf16RoutingPreservesRealDispatchAndDebugClassification() {
+        val prefix = "app.smallthingz.reverb."
+        fun assertRoute(action: String?, debug: Boolean, route: Int, first: Start) {
+            assertEquals(route, ServiceWire.start(action, debug))
+            val trace = mutableListOf<Start>()
+            ServiceWire.dispatch(action, debug) { code -> trace.add(Start.entries[code]); true }
+            assertEquals(first, trace.first())
+        }
+        val routes = listOf(
+            Triple("QUICK_SAVE", ServiceWire.QUICK_SAVE, Start.SAVE),
+            Triple("RECOMPRESS", ServiceWire.RECOMPRESS, Start.RECOMPRESS),
+            Triple("UI_CAPTURE_KEEPALIVE", ServiceWire.UI, Start.REMEMBER_ID),
+            Triple("APPLY_SETTINGS", ServiceWire.APPLY_SETTINGS, Start.APPLY),
+            Triple("SETTINGS_RUNTIME_KEEPALIVE", ServiceWire.SETTINGS, Start.SETTINGS_ACTIVE),
+            Triple("EXPORT_KEEPALIVE", ServiceWire.EXPORT, Start.FOREGROUND_EXPORT),
+            Triple("BUFFER_CLEAR_KEEPALIVE", ServiceWire.CLEAR, Start.CLEAR_ACTIVE),
+            Triple("RETENTION_MAINTENANCE_KEEPALIVE", ServiceWire.RETENTION, Start.RETENTION_ACTIVE),
+            Triple("QUICK_TILE_COMMAND", ServiceWire.TILE, Start.REMEMBER_ID),
+        )
+        for (debug in listOf(false, true)) {
+            assertRoute(null, debug, ServiceWire.CAPTURE, Start.REMEMBER_ID)
+            for ((name, route, first) in routes) {
+                val action = prefix + name
+                assertRoute(action, debug, route, first)
+                for (cut in action.indices) {
+                    assertRoute(action.take(cut), debug, ServiceWire.CAPTURE, Start.REMEMBER_ID)
+                    val nonAsciiAlias = (action[cut].code + 256).toChar()
+                    assertRoute(action.replaceRange(cut, cut + 1, nonAsciiAlias.toString()),
+                        debug, ServiceWire.CAPTURE, Start.REMEMBER_ID)
+                }
+                assertRoute(action + "x".repeat(4096), debug, ServiceWire.CAPTURE, Start.REMEMBER_ID)
+            }
+            val enable = prefix + "debug.ENABLE_LISTENING"
+            assertRoute(enable, debug, if (debug) ServiceWire.DEBUG_ENABLE else ServiceWire.CAPTURE,
+                if (debug) Start.DEBUG_ENABLED else Start.REMEMBER_ID)
+            for (len in listOf(0, 1, 33, 34, 35, 36, 64, 4096)) {
+                val action = prefix + "debug." + "\uD800".repeat(len)
+                assertRoute(action, debug, if (debug) ServiceWire.DEBUG_STOPPED else ServiceWire.CAPTURE,
+                    if (debug) Start.DEBUG else Start.REMEMBER_ID)
+            }
+        }
+    }
+
     @Test fun timeoutSeparatesDurableCaptureEpochAndDataSyncCancellation() {
         for (listening in listOf(false, true)) for (enabled in listOf(false, true)) for (sync in listOf(false, true)) {
             val plan = ServiceWire.timeout(listening, enabled, sync)

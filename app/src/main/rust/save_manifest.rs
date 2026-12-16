@@ -58,45 +58,6 @@ fn decode(bytes: &[u8; BYTES]) -> Result<Fields, i32> {
     Ok(fields)
 }
 
-unsafe fn sizes_match(env: Env, wire: Object, fields: Object) -> bool {
-    let table = &**env;
-    !wire.is_null() && !fields.is_null() &&
-        (table.get_array_length)(env, wire) == BYTES as i32 &&
-        (table.get_array_length)(env, fields) == WIDTHS.len() as i32
-}
-
-#[no_mangle]
-unsafe extern "system" fn Java_app_smallthingz_reverb_SaveSegmentWire_encodeTail(
-    env: Env, _receiver: Object, wire: Object, fields: Object,
-) -> u8 {
-    if !sizes_match(env, wire, fields) { return 0; }
-    let table = &**env;
-    let mut values = [0; WIDTHS.len()];
-    (table.get_long_region)(env, fields, 0, values.len() as i32, values.as_mut_ptr());
-    if (table.exception_check)(env) != 0 { return 0; }
-    let bytes = encode(&values);
-    (table.set_byte_region)(env, wire, 0, BYTES as i32, bytes.as_ptr().cast());
-    u8::from((table.exception_check)(env) == 0)
-}
-
-#[no_mangle]
-unsafe extern "system" fn Java_app_smallthingz_reverb_SaveSegmentWire_decodeTail(
-    env: Env, _receiver: Object, wire: Object, fields: Object,
-) -> i32 {
-    if !sizes_match(env, wire, fields) { return -1; }
-    let table = &**env;
-    let mut bytes = [0u8; BYTES];
-    (table.get_byte_region)(env, wire, 0, BYTES as i32, bytes.as_mut_ptr().cast());
-    if (table.exception_check)(env) != 0 { return -1; }
-    match decode(&bytes) {
-        Ok(values) => {
-            (table.set_long_region)(env, fields, 0, values.len() as i32, values.as_ptr());
-            if (table.exception_check)(env) == 0 { 0 } else { -1 }
-        }
-        Err(reason) => reason,
-    }
-}
-
 // Persisted DurableSaveStage codes, never enum ordinals. A failed job can
 // retain any decoded evidence; accepting a row never grants permission to
 // release pins. A byte count of -1 means no fingerprint, distinct from zero.

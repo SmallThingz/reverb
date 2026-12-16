@@ -120,8 +120,6 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_retentionAmount(size: u8, value
 route!(Java_app_smallthingz_reverb_LibraryRouter_retentionForm(facts: i32, rate: i32, frame: i32,
     first: i32, looping: i32, first_bytes: i64, loop_bytes: i64) -> i32,
     reverb_ui::retention::form(facts, rate, frame, [first, looping], [first_bytes, loop_bytes]));
-route!(Java_app_smallthingz_reverb_LibraryRouter_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32,
-    reverb_settings_draft(state, event, dirty, edited, output_changed));
 route!(Java_app_smallthingz_reverb_LibraryRouter_touchAxis(start: f32, end: f32, extent: f32, minimum: f32, outside: u8) -> i64,
     reverb_ui::layout::touch_axis(start, end, extent, minimum, outside != 0));
 route!(Java_app_smallthingz_reverb_LibraryRouter_layout(slot: i32, width: i32, height: i32, density: f32,

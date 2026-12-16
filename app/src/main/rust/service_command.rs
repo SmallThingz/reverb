@@ -2,21 +2,29 @@
 //! foreground calls stay at the platform boundary; all routes are exclusive.
 use crate::jni::{Env, Object};
 
-fn command(action: &[u8], debug: bool) -> i32 {
-    match action.strip_prefix(b"app.smallthingz.reverb.") {
-        Some(b"QUICK_SAVE") => 1,
-        Some(b"RECOMPRESS") => 2,
-        Some(b"UI_CAPTURE_KEEPALIVE") => 3,
-        Some(b"APPLY_SETTINGS") => 4,
-        Some(b"SETTINGS_RUNTIME_KEEPALIVE") => 5,
-        Some(b"EXPORT_KEEPALIVE") => 6,
-        Some(b"BUFFER_CLEAR_KEEPALIVE") => 7,
-        Some(b"RETENTION_MAINTENANCE_KEEPALIVE") => 8,
-        Some(b"QUICK_TILE_COMMAND") => 9,
-        Some(b"debug.ENABLE_LISTENING") if debug => 10,
-        Some(s) if debug && s.starts_with(b"debug.") => 11,
-        _ => 0, // includes null-intent Android sticky restart
+// Row index + 1 is the existing command code. Store names once with no
+// per-entry pointer table or duplicate UTF-16/ASCII copy on the JNI stack.
+const STARTED_ACTIONS: &[u8] = b"QUICK_SAVE\0RECOMPRESS\0UI_CAPTURE_KEEPALIVE\0APPLY_SETTINGS\0\
+    SETTINGS_RUNTIME_KEEPALIVE\0EXPORT_KEEPALIVE\0BUFFER_CLEAR_KEEPALIVE\0\
+    RETENTION_MAINTENANCE_KEEPALIVE\0QUICK_TILE_COMMAND";
+
+fn command(action: &[u16], debug: bool) -> i32 {
+    use crate::utf16::equal_ascii;
+    let prefix = b"app.smallthingz.reverb.";
+    let Some((head, action)) = action.split_at_checked(prefix.len()) else { return 0; };
+    if !equal_ascii(head, prefix) { return 0; }
+    if let Some(row) = STARTED_ACTIONS.split(|&byte| byte == 0).position(|name| equal_ascii(action, name)) {
+        return row as i32 + 1;
     }
+    if debug {
+        if equal_ascii(action, b"debug.ENABLE_LISTENING") {
+            return 10;
+        }
+        if action.get(..6).is_some_and(|prefix| equal_ascii(prefix, b"debug.")) {
+            return 11;
+        }
+    }
+    0 // includes null-intent Android sticky restart
 }
 
 #[export_name = "Java_app_smallthingz_reverb_ServiceWire_start"]
@@ -28,7 +36,6 @@ unsafe extern "system" fn start(env: Env, _: Object, action: Object, debug: u8) 
     // Longer than every exact action; preserve debug prefix routing for
     // arbitrarily long unknown actions. Non-ASCII units must never alias ASCII.
     let mut units = [0u16; 64];
-    let mut ascii = [0u8; 64];
     let count = (j.get_string_length)(env, action).min(64);
     if count <= 0 {
         return 0;
@@ -37,10 +44,7 @@ unsafe extern "system" fn start(env: Env, _: Object, action: Object, debug: u8) 
     if (j.exception_check)(env) != 0 {
         return 0;
     }
-    for i in 0..count as usize {
-        ascii[i] = units[i].min(255) as u8;
-    }
-    command(&ascii[..count as usize], debug != 0)
+    command(&units[..count as usize], debug != 0)
 }
 
 #[export_name = "Java_app_smallthingz_reverb_ServiceWire_timeout"]

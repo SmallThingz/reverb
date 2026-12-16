@@ -4,6 +4,10 @@
 use crate::jni::{Env, Object};
 use crate::recorder::predicate;
 
+const fn clear_eligible(cancel: bool, destroying: bool, same: bool, enabled: bool, current: bool) -> bool {
+    !cancel && !destroying && current && (!enabled || !same)
+}
+
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearEligible"]
 pub extern "system" fn eligible(
     _: Env,
@@ -15,7 +19,7 @@ pub extern "system" fn eligible(
     accepted: i64,
     current: i64,
 ) -> u8 {
-    (cancel == 0 && destroying == 0 && accepted == current && (enabled == 0 || same == 0)) as u8
+    clear_eligible(cancel != 0, destroying != 0, same != 0, enabled != 0, accepted == current) as u8
 }
 
 // BufferClearPhase 0..5 publish; 6 user, 7 platform, 8 teardown,
@@ -48,8 +52,48 @@ const fn clear_owner(event: usize, state: usize) -> u8 {
     }
 }
 
-const fn owner_table() -> [u8; 288] {
-    let mut table = [0; 288];
+// Rows have [Android effect, false successor, true successor]. A successor
+// indexes this program, not the effect: the same proof runs at multiple nodes.
+const DENY: u8 = (-1i8) as u8;
+const ACCEPT: u8 = (-2i8) as u8;
+const START: [[u8; 3]; 5] = [
+    [0, DENY, 1], // register under the admission monitor
+    [1, 3, 2],    // foreground can reenter without the monitor
+    [2, 4, ACCEPT], // recheck owner and enqueue both continuations together
+    [3, DENY, DENY], // foreground refusal
+    [4, DENY, DENY], // cancel the actual ticket before publishing/reporting queue refusal
+];
+const PREPARE: [[u8; 3]; 12] = [
+    [0, DENY, 1], // current capture command/fence and owner
+    [1, DENY, 2], // snapshot its signed generation once
+    [0, DENY, 3],
+    [2, DENY, 4], // current destination, listening intent and generation
+    [3, 10, 5],   // gate holds audio for the selected slot
+    [4, 6, 7],    // held audio needs healthy authority before drain
+    [5, DENY, DENY], // throw exact unhealthy-authority failure
+    [6, DENY, 8], // drain, recording the prior interruption epoch
+    [7, 9, 10],   // verify epoch, persistence and authority again
+    [8, DENY, DENY], // throw exact incomplete-drain failure
+    [0, DENY, 11], // resample both proofs on either route
+    [2, DENY, ACCEPT],
+];
+const OWNER_BYTES: usize = 160 + 128;
+const ELIGIBILITY_OFFSET: usize = OWNER_BYTES + (START.len() + PREPARE.len()) * 3;
+const TABLE_BYTES: usize = ELIGIBILITY_OFFSET + 8;
+
+const fn copy_effects(table: &mut [u8; TABLE_BYTES], base: usize, plan: &[[u8; 3]]) {
+    let mut index = 0;
+    while index < plan.len() {
+        let [effect, no, yes] = plan[index];
+        table[base + index * 3] = effect;
+        table[base + index * 3 + 1] = no;
+        table[base + index * 3 + 2] = yes;
+        index += 1;
+    }
+}
+
+const fn owner_table() -> [u8; TABLE_BYTES] {
+    let mut table = [0; TABLE_BYTES];
     let mut i = 0;
     while i < 160 {
         table[i] = clear_owner(i / 16, i % 16);
@@ -70,12 +114,21 @@ const fn owner_table() -> [u8; 288] {
             && (!enabled || !same)) as u8;
         i += 1;
     }
+    // Extend the original once-loaded owner table. The two cold command
+    // sequences need no retained JNI reference or native-to-JVM callback.
+    copy_effects(&mut table, OWNER_BYTES, &START);
+    copy_effects(&mut table, OWNER_BYTES + START.len() * 3, &PREPARE);
+    i = 0;
+    while i < 8 {
+        table[ELIGIBILITY_OFFSET + i] = clear_eligible(false, false, i & 1 != 0, i & 2 != 0, i & 4 != 0) as u8;
+        i += 1;
+    }
     table
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_clearOwnerTable"]
 pub unsafe extern "system" fn owner(env: Env, _: Object) -> Object {
-    static TABLE: [u8; 288] = owner_table();
+    static TABLE: [u8; TABLE_BYTES] = owner_table();
     super::copy_policy(env, &TABLE)
 }
 

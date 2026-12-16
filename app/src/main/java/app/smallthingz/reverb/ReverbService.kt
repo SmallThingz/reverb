@@ -4607,115 +4607,121 @@ open class ReverbService : Service() {
     fun startClearBuffer(bufferSlot: BufferSlot = BufferSlot.LOOPING): Long? {
         val control = captureControlFence.snapshot()
         val policy = ClearPlan // Load the immutable policy before taking the admission monitor.
-        val operation = synchronized(bufferClearLock) {
-            // Published state can conservatively reject the recording target. Ordered
-            // preparation below owns authoritative eligibility and generation.
-            if (!policy.start(bufferClearAdmissionClosed, captureStoresReady, serviceDestroying,
-                    ::bufferClearExecutor.isInitialized, activeBufferClearOperation != null,
-                    durableListeningIntentEnabled, activeBufferSlot == bufferSlot)) return@synchronized null
-            BufferClearOperation(
-                id = nextBufferClearOperationId.getAndIncrement(),
-                admissionLock = bufferClearLock,
-                bufferSlot = bufferSlot,
-                tileClearToken = RecordingQuickTileStateCache.beginBufferClear(quickTileStateOwner, bufferSlot)
-                    ?: return@synchronized null,
-            ).also { accepted ->
-                activeBufferClearOperation = accepted
-                bufferClearStatus = BufferClearStatus(
-                    operationId = accepted.id,
-                    bufferSlot = bufferSlot,
-                    phase = BufferClearPhase.STARTING,
-                )
-            }
-        } ?: return null
+        lateinit var operation: BufferClearOperation
+        lateinit var queuedPreparation: FutureTask<Long?>
+        lateinit var rejected: RejectedExecutionException
+        fun publishStartFailure(owned: BufferClearOperation) =
+            publishBufferClear(owned, BufferClearPhase.FAILED, 0L, 0L, 0, 0)
 
-        if (!ensureBufferClearForegroundLifetime(operation)) {
-            publishBufferClear(
-                operation = operation,
-                phase = BufferClearPhase.FAILED,
-                totalBytes = 0L,
-                remainingBytes = 0L,
-                totalChunks = 0,
-                remainingChunks = 0,
-            )
-            return null
-        }
-
-        val preparation = FutureTask<Long?> {
-            synchronized(listeningIntentLock) {
-                if (operation.cancelRequested || serviceDestroying || !captureStoresReady ||
-                    !bufferClearOperationIsCurrent(operation) || !captureControlFence.mayApply(control)
-                ) return@synchronized null
-                val generation = listeningCommandGeneration.get()
-                fun stillEligible(): Boolean = !operation.cancelRequested && !serviceDestroying &&
-                    captureStoresReady && bufferClearOperationIsCurrent(operation) &&
-                    captureControlFence.mayApply(control) && clearBufferCommandMayExecute(
-                        requestedBuffer = bufferSlot,
-                        activeBuffer = activeBufferSlot,
-                        listeningIntentEnabled = isListeningEnabled(),
-                        acceptedGeneration = generation,
-                        currentGeneration = listeningCommandGeneration.get(),
-                    )
-                if (!stillEligible()) return@synchronized null
-                if (silenceGateSlot == bufferSlot) {
-                    // The capture fence drains native packets, but their partial gate window
-                    // still owns this destination. Deliver it before destructive retirement.
-                    if (persistenceFailureBlocked || !durableCaptureIntentAuthorityValid) {
-                        throw IOException("Held capture audio has no healthy authority for buffer Clear")
-                    }
-                    val interruptedEpoch = persistenceInterruptedCaptureEpoch
-                    try { finishSilenceGate() }
-                    catch (error: Exception) {
-                        try { pauseListeningAfterPersistenceFailure("settle held audio before buffer Clear", error) }
-                        catch (reportingError: Throwable) {
-                            if (reportingError !== error) error.addSuppressed(reportingError)
+        val started = policy.runStart { code ->
+            when (ClearPlan.StartEffect.entries[code]) {
+                ClearPlan.StartEffect.REGISTER -> synchronized(bufferClearLock) {
+                    // Published state is only a conservative reject. The ordered capture
+                    // preparation and each destruction step must still verify authority.
+                    if (!policy.start(bufferClearAdmissionClosed, captureStoresReady, serviceDestroying,
+                            ::bufferClearExecutor.isInitialized, activeBufferClearOperation != null,
+                            durableListeningIntentEnabled, activeBufferSlot == bufferSlot)) return@synchronized false
+                    val id = nextBufferClearOperationId.getAndIncrement()
+                    val tileToken = RecordingQuickTileStateCache.beginBufferClear(quickTileStateOwner, bufferSlot)
+                        ?: return@synchronized false
+                    operation = BufferClearOperation(id, bufferClearLock, bufferSlot, tileToken)
+                    activeBufferClearOperation = operation
+                    bufferClearStatus = BufferClearStatus(operation.id, bufferSlot, BufferClearPhase.STARTING)
+                    true
+                }
+                ClearPlan.StartEffect.FOREGROUND -> ensureBufferClearForegroundLifetime(operation)
+                ClearPlan.StartEffect.ENQUEUE -> {
+                    val owned = operation
+                    val preparation = FutureTask<Long?> { prepareBufferClear(owned, control) }
+                    queuedPreparation = preparation
+                    try {
+                        synchronized(bufferClearLock) {
+                            if (bufferClearAdmissionClosed || activeBufferClearOperation !== owned) {
+                                throw RejectedExecutionException("Buffer Clear admission is closed")
+                            }
+                            // Admit the actual worker and its ordered preparation together.
+                            // These submissions must not become two separate authority checks.
+                            bufferClearExecutor.execute { runBufferClear(owned, preparation) }
+                            if (!postCaptureRunnable(preparation, onRejected = {
+                                    preparation.cancel(false)
+                                    publishStartFailure(owned)
+                                })) {
+                                throw RejectedExecutionException("Buffer Clear preparation was rejected")
+                            }
                         }
-                        throw error
-                    }
-                    if (persistenceFailureBlocked || persistenceInterruptedCaptureEpoch != interruptedEpoch ||
-                        !durableCaptureIntentAuthorityValid) {
-                        throw IOException("Unable to settle held capture audio before buffer Clear")
+                        true
+                    } catch (error: RejectedExecutionException) {
+                        rejected = error
+                        false
                     }
                 }
-                generation.takeIf { stillEligible() }
+                ClearPlan.StartEffect.FOREGROUND_FAILED -> {
+                    publishStartFailure(operation)
+                    true
+                }
+                ClearPlan.StartEffect.ENQUEUE_REJECTED -> {
+                    queuedPreparation.cancel(false)
+                    publishStartFailure(operation)
+                    if (!serviceDestroying) {
+                        reportPersistentStoreFailure("start clear history", rejected)
+                        if (!appUiForeground) {
+                            AppFeedbackCenter.post(actionableErrorMessage(this@ReverbService,
+                                getString(R.string.clear_buffer_failed), rejected), FeedbackTone.ERROR)
+                        }
+                    }
+                    true
+                }
             }
         }
-        return try {
-            synchronized(bufferClearLock) {
-                if (bufferClearAdmissionClosed || activeBufferClearOperation !== operation) {
-                    throw RejectedExecutionException("Buffer Clear admission is closed")
-                }
-                // Admit the actual worker and its ordered preparation together. Earlier Stop
-                // persistence settles first; later queued capture commands cannot be absorbed
-                // into Clear's generation. No nested executor submission can fail at teardown.
-                bufferClearExecutor.execute { runBufferClear(operation, preparation) }
-                if (!postCaptureRunnable(preparation, onRejected = {
-                    preparation.cancel(false)
-                    publishBufferClear(operation, BufferClearPhase.FAILED, 0L, 0L, 0, 0)
-                })) {
-                    throw RejectedExecutionException("Buffer Clear preparation was rejected")
-                }
-            }
-            operation.id
-        } catch (error: RejectedExecutionException) {
-            preparation.cancel(false)
-            publishBufferClear(
-                operation = operation,
-                phase = BufferClearPhase.FAILED,
-                totalBytes = 0L,
-                remainingBytes = 0L,
-                totalChunks = 0,
-                remainingChunks = 0,
-            )
-            if (!serviceDestroying) {
-                reportPersistentStoreFailure("start clear history", error)
-                if (!appUiForeground) {
-                    AppFeedbackCenter.post(actionableErrorMessage(this@ReverbService, getString(R.string.clear_buffer_failed), error), FeedbackTone.ERROR)
-                }
-            }
-            null
-        }
+        return if (started) operation.id else null
     }
+
+    private fun prepareBufferClear(operation: BufferClearOperation, control: Long): Long? =
+        synchronized(listeningIntentLock) {
+            var generation = 0L
+            var interruptedEpoch = 0L
+            val slot = operation.bufferSlot
+            val prepared = ClearPlan.runPrepare { code ->
+                when (ClearPlan.PrepareEffect.entries[code]) {
+                    ClearPlan.PrepareEffect.CURRENT ->
+                        !operation.cancelRequested && !serviceDestroying && captureStoresReady &&
+                            bufferClearOperationIsCurrent(operation) && captureControlFence.mayApply(control)
+                    ClearPlan.PrepareEffect.SAMPLE_GENERATION -> {
+                        generation = listeningCommandGeneration.get()
+                        true
+                    }
+                    ClearPlan.PrepareEffect.ELIGIBLE -> ClearPlan.preparationEligible(
+                        same = slot == activeBufferSlot,
+                        enabled = isListeningEnabled(),
+                        accepted = generation,
+                        current = listeningCommandGeneration.get(),
+                    )
+                    ClearPlan.PrepareEffect.HAS_HELD_AUDIO -> silenceGateSlot == slot
+                    ClearPlan.PrepareEffect.HEALTHY -> !persistenceFailureBlocked && durableCaptureIntentAuthorityValid
+                    ClearPlan.PrepareEffect.UNHEALTHY ->
+                        throw IOException("Held capture audio has no healthy authority for buffer Clear")
+                    ClearPlan.PrepareEffect.DRAIN -> {
+                        // The capture fence drains native packets; the partial JVM gate still
+                        // owns this destination until this ordered flush has succeeded.
+                        interruptedEpoch = persistenceInterruptedCaptureEpoch
+                        try { finishSilenceGate() }
+                        catch (error: Exception) {
+                            try { pauseListeningAfterPersistenceFailure("settle held audio before buffer Clear", error) }
+                            catch (reportingError: Throwable) {
+                                if (reportingError !== error) error.addSuppressed(reportingError)
+                            }
+                            throw error
+                        }
+                        true
+                    }
+                    ClearPlan.PrepareEffect.SETTLED -> !persistenceFailureBlocked &&
+                        persistenceInterruptedCaptureEpoch == interruptedEpoch && durableCaptureIntentAuthorityValid
+                    ClearPlan.PrepareEffect.UNSETTLED ->
+                        throw IOException("Unable to settle held capture audio before buffer Clear")
+                }
+            }
+            if (prepared) generation else null
+        }
 
     fun cancelBufferClear(operationId: Long): Boolean =
         requestBufferClearCancellation(ClearPlan.USER, operationId)
