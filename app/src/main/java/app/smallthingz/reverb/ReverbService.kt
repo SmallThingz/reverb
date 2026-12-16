@@ -3941,7 +3941,8 @@ open class ReverbService : Service() {
             packet.endedAtNanos, packet.captureStartedAtNanos, owner, startedMillis)
         completeCaptureRestartFromPacket(input, packet)
         if (bootCaptureConfirmation != null || BootResumeNotification.needsCaptureProof) confirmBootCaptureFromPacket(input, packet)
-        if (!serviceDestroying && state == STATE_LISTENING &&
+        // A read admitted without a visualizer cannot belong to a later registration.
+        if (id.visualizationEpoch != null && !serviceDestroying && state == STATE_LISTENING &&
             id.continuityGeneration == captureContinuityGeneration.get()) {
             publishVisualization(bytes, 0, packet.byteCount, slot, id)
         }
@@ -4224,30 +4225,35 @@ open class ReverbService : Service() {
 
     private fun confirmBootCaptureFromPacket(input: CaptureIoCoordinator.Input, packet: CapturePcmRing.Packet) {
         val id = packet.lease.identity
-        if (packet.byteCount <= 0 || !bootCaptureIsCurrent(id.commandGeneration, id.continuityGeneration, input)) return
+        val command = id.commandGeneration
+        val continuity = id.continuityGeneration
+        // Policy/Activity callbacks can outlive the detached recorder. Keep its exact
+        // owner token and record, not the input's PCM ring, scratch or reader thread.
+        val owner = input.owner
+        if (packet.byteCount <= 0 || !bootCaptureIsCurrent(command, continuity, owner)) return
         val helper = bootCaptureConfirmation?.takeIf { it.active }
         val reminderOnly = helper == null
         val confirmation = helper ?: noticeConfirmationFor(id, packet.endedAtNanos) ?: return
-        if (!confirmation.accepts(id.commandGeneration, id.continuityGeneration, packet.endedAtNanos, packet.byteCount) ||
+        if (!confirmation.accepts(command, continuity, packet.endedAtNanos, packet.byteCount) ||
             !bootProofOwnerIsCurrent(confirmation, reminderOnly)) return
 
-        if (input.record.supportsClientSilencing) {
+        if (owner.record.supportsClientSilencing) {
             confirmation.checkMicrophonePolicy(
                 inputEpoch = id.inputEpoch,
                 readStartedAtNanos = id.startedAtNanos,
                 postToWriter = { audioHandler.post(it) },
                 sample = {
                     if (!bootProofOwnerIsCurrent(confirmation, reminderOnly) ||
-                        !bootCaptureIsCurrent(id.commandGeneration, id.continuityGeneration, input)) null
-                    else try { input.record.isClientSilenced() }
+                        !bootCaptureIsCurrent(command, continuity, owner)) null
+                    else try { owner.record.isClientSilenced() }
                     catch (error: Exception) {
                         Log.w(TAG, "Unable to query microphone policy for boot confirmation", error)
                         null
                     }
                 },
-                confirmed = { finishBootCaptureConfirmation(confirmation, reminderOnly, input, id) },
+                confirmed = { finishBootCaptureConfirmation(confirmation, reminderOnly, owner, command, continuity) },
             )
-        } else finishBootCaptureConfirmation(confirmation, reminderOnly, input, id)
+        } else finishBootCaptureConfirmation(confirmation, reminderOnly, owner, command, continuity)
     }
 
     private fun noticeConfirmationFor(id: CaptureReadIdentity, readEndedAtNanos: Long): BootCaptureConfirmation? {
@@ -4279,10 +4285,11 @@ open class ReverbService : Service() {
     private fun finishBootCaptureConfirmation(
         confirmation: BootCaptureConfirmation,
         reminderOnly: Boolean,
-        input: CaptureIoCoordinator.Input,
-        id: CaptureReadIdentity,
+        owner: CaptureIoCoordinator.InputOwner,
+        command: Long,
+        continuity: Long,
     ) {
-        if (!bootCaptureIsCurrent(id.commandGeneration, id.continuityGeneration, input) ||
+        if (!bootCaptureIsCurrent(command, continuity, owner) ||
             !bootProofOwnerIsCurrent(confirmation, reminderOnly)) return
         BootResumeNotification.dismiss(this)
         if (reminderOnly) {
@@ -4291,19 +4298,19 @@ open class ReverbService : Service() {
         }
         bootCaptureConfirmation = null
         if (!mainHandler.post {
-            val current = appUiForeground && bootCaptureIsCurrent(id.commandGeneration, id.continuityGeneration, input)
+            val current = appUiForeground && bootCaptureIsCurrent(command, continuity, owner)
             if (current && confirmation.active) Log.i("BootResumeActivity",
-                "pcm-confirmed generation=${id.commandGeneration} continuity=${id.continuityGeneration}")
+                "pcm-confirmed generation=$command continuity=$continuity")
             confirmation.deliver(current)
         }) confirmation.close()
     }
 
-    private fun bootCaptureIsCurrent(command: Long, continuity: Long, input: CaptureIoCoordinator.Input): Boolean =
+    private fun bootCaptureIsCurrent(command: Long, continuity: Long, owner: CaptureIoCoordinator.InputOwner): Boolean =
         // Main-thread acknowledgement must never wait for a recorder preference commit/rollback.
         // These runtime fields are volatile; monotonic generations reject a superseded snapshot.
         CapturePolicy.bootCurrent(serviceDestroying, persistenceFailureBlocked, foregroundStartBlocked,
             state == STATE_LISTENING, durableCaptureIntentAuthorityValid, durableListeningIntentEnabled,
-            ::captureIo.isInitialized && captureIo.currentInput() === input, audioRecord === input.record,
+            ::captureIo.isInitialized && captureIo.ownsInput(owner), audioRecord === owner.record,
             foregroundServiceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0,
             command, listeningCommandGeneration.get(), continuity, captureContinuityGeneration.get())
 

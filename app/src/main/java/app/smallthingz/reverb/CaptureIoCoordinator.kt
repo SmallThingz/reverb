@@ -23,6 +23,8 @@ internal class CaptureIoCoordinator(
         val ring = CapturePcmRing(budget)
         val native = ByteBuffer.allocateDirect(budget.maxReadBytes).order(ByteOrder.nativeOrder())
     }
+    /** Per-install admission/retirement monitor with no link back to PCM storage or threads. */
+    class InputOwner internal constructor(val record: CaptureAudioInput)
     class Input internal constructor(
         val record: CaptureAudioInput,
         val releaseGeneration: Long,
@@ -35,7 +37,7 @@ internal class CaptureIoCoordinator(
     ) {
         internal val thread = HandlerThread("reverb-native-input", Process.THREAD_PRIORITY_AUDIO)
         internal lateinit var handler: Handler
-        internal val lifecycleLock = Any()
+        internal val owner = InputOwner(record)
         @Volatile internal var failure: Throwable? = null
         val processedFrames: Long get() = storage.ring.processedFrames()
         internal lateinit var read: Runnable
@@ -154,12 +156,13 @@ internal class CaptureIoCoordinator(
 
     fun inputIsReading(): Boolean = input?.storage?.ring?.isReading() == true
     fun currentInput(): Input? = input
+    fun ownsInput(owner: InputOwner): Boolean = input?.owner === owner
 
     /** Only a drained/pause-fenced owner can release native input; main timeout keeps its explicit exception. */
     fun detach(record: CaptureAudioInput?): Boolean {
         val current = input ?: return true
         if (record != null && current.record !== record) return false
-        synchronized(current.lifecycleLock) {
+        synchronized(current.owner) {
             if (!current.storage.ring.retireInput(record != null)) return false
             input = null
             commands.retireWaitingBoundaries { boundary ->
@@ -209,7 +212,7 @@ internal class CaptureIoCoordinator(
     private tailrec fun readOnce(current: Input, remaining: Int = MAX_INLINE_READS) {
         val ring = current.storage.ring
         if (input !== current) return
-        val lease = try { synchronized(current.lifecycleLock) {
+        val lease = try { synchronized(current.owner) {
             if (input !== current) null else current.admit(ring)
         } } catch (error: Throwable) {
             ring.inputFailed(); current.failure = error; wakeWriter(); return

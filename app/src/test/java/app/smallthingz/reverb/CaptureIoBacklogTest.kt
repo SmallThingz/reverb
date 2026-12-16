@@ -29,6 +29,43 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class CaptureIoBacklogTest {
+    @Test fun detachedProofKeepsOnlyTheRecordAndCannotAcceptAReplacementWithEqualGenerations() {
+        withFixture(CapturePcmBudget(2, 8, 32, 8), emptyList()) { f ->
+            f.onWriter {
+                fun install() = f.coordinator.install(f.source, 1, 2,
+                    CaptureIoCoordinator.Storage(f.storage.budget),
+                    admit = { error("No capture reads are scheduled") },
+                    mayComplete = { error("No capture read was admitted") }, captureClockRequested = { false })
+                val first = install()
+                val proof = first.owner
+                try {
+                    assertSame(f.source, proof.record)
+                    assertTrue(f.coordinator.ownsInput(proof))
+                    val retained = proof.javaClass.declaredFields.filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                    assertEquals(listOf(CaptureAudioInput::class.java), retained.map { it.type })
+                } finally {
+                    assertTrue(f.coordinator.detach(f.source))
+                    first.thread.join(5000)
+                    assertFalse(first.thread.isAlive)
+                }
+                assertFalse(f.coordinator.ownsInput(proof))
+                val replacement = install()
+                try {
+                    assertSame(proof.record, replacement.record)
+                    assertEquals(first.releaseGeneration, replacement.releaseGeneration)
+                    assertEquals(first.continuityGeneration, replacement.continuityGeneration)
+                    assertFalse(f.coordinator.ownsInput(proof))
+                    assertTrue(f.coordinator.ownsInput(replacement.owner))
+                } finally {
+                    assertTrue(f.coordinator.detach(f.source))
+                    replacement.thread.join(5000)
+                    assertFalse(replacement.thread.isAlive)
+                }
+            }
+            assertEquals(0, f.source.reads.get())
+        }
+    }
+
     @Test fun stopLifetimeTransfersPastHeldDispatchCleanupForAcceptedAndLateRejection() {
         val writer = HandlerThread("stop-dispatch-lifetime-test")
         writer.start()
