@@ -64,8 +64,12 @@ internal object ShuttlePcmNative {
         state: LongArray, sampleRate: Int, event: Int, now: Long, age: Long, queued: Long, sample: Long,
     ): Boolean
 
-    // Four 16-bit requests, low first. Bits 0..13 carry Hz / 10; 14 = music, 15 = share session.
-    external fun trackPlan(preferredMin: Int, sourceRate: Int, ordinary: Boolean, session: Boolean): Long
+    // Synchronous cold factory. Only the accepted Pair leaves the transaction.
+    // Factory request: Hz in bits 0..31, music at 32, shared session at 33.
+    external fun <T> createTrack(
+        preferredMin: Int, sourceRate: Int, ordinary: Boolean, session: Boolean,
+        factory: java.util.function.LongFunction<Pair<T, Int>>,
+    ): Pair<T, Int>
     external fun retirement(ledger: Long, phase: Int, proof: Int): Long
 
     external fun commandStep(

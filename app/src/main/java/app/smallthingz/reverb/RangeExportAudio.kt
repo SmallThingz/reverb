@@ -587,34 +587,18 @@ internal fun sanitizedShuttlePositionSeconds(positionSeconds: Double): Double =
 internal fun sanitizedShuttleSourceRate(sourceRate: Float): Float =
     ShuttleMotion.standalone(sourceRate, bounded = true).rate
 
-internal inline fun <T> createShuttleWithSampleRateFallback(
+internal fun <T> createShuttleWithSampleRateFallback(
     preferredMinBufferBytes: Int,
-    noinline onConfigurationReleaseFailure: (Throwable) -> Unit,
+    onConfigurationReleaseFailure: (Throwable) -> Unit,
     sourceRate: Int? = null,
     ordinary: Boolean = false,
     playbackSession: Int? = null,
     create: (rate: Int, music: Boolean, session: Int?, report: (Throwable) -> Unit) -> T,
-): Pair<T, Int> {
-    // Pop a request only after its predecessor failed. The session itself stays on Android.
-    var plan = ShuttlePcmNative.trackPlan(preferredMinBufferBytes, sourceRate ?: 0, ordinary, playbackSession != null)
-    var earlierFailure: Exception? = null
-    while (plan != 0L) {
-        val request = plan.toInt()
-        val rate = (request and 0x3fff) * 10
-        val music = request and 0x4000 != 0
-        val session = if (request and 0x8000 != 0) playbackSession else null
-        try {
-            // Configuration rejection may fall back, but its owner's actual release failure
-            // must be reported before a later success discards that primary exception.
-            return create(rate, music, session, onConfigurationReleaseFailure) to rate
-        } catch (error: Exception) {
-            val previous = earlierFailure
-            if (previous != null) error.addSuppressed(previous)
-            earlierFailure = error
-            plan = plan ushr 16
-        }
-    }
-    throw earlierFailure ?: IOException("No shuttle sample rate is available")
+): Pair<T, Int> = ShuttlePcmNative.createTrack(preferredMinBufferBytes, sourceRate ?: 0,
+    ordinary, playbackSession != null) { request ->
+    val rate = request.toInt()
+    val session = if (request ushr 33 != 0L) playbackSession else null
+    create(rate, request and (1L shl 32) != 0L, session, onConfigurationReleaseFailure) to rate
 }
 
 internal fun shuttleSourceGrainSeconds(signedRate: Float): Double =

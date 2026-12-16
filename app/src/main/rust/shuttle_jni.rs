@@ -1,6 +1,6 @@
 //! Worker-owned FIR storage. JNI copies only complete windows and output blocks;
 //! no Java array is pinned during DSP, admission checks or nested reads.
-use crate::jni::{Env, Object};
+use crate::jni::{Env, Object, Value};
 use core::{ffi::CStr, mem::size_of, ptr::{null, null_mut}};
 
 const MAX_FRAMES: i32 = 6913;
@@ -260,11 +260,65 @@ extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_commandStep(
     crate::grain::command(rate, bounded != 0, start, end, old_start, old_end, direction)
 }
 
+/// This boundary is cold: only a new physical shuttle track drives the
+/// ladder. A successful owner, local Throwable, or callback never outlives it.
 #[no_mangle]
-extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_trackPlan(
-    _: Env, _: Object, preferred_min: i32, source_rate: i32, ordinary: u8, session: u8,
-) -> i64 {
-    crate::grain::track_plan(preferred_min, source_rate, ordinary != 0, session != 0)
+unsafe extern "system" fn Java_app_smallthingz_reverb_ShuttlePcmNative_createTrack(
+    env: Env, _: Object, preferred_min: i32, source_rate: i32, ordinary: u8, session: u8, factory: Object,
+) -> Object {
+    let j = &**env;
+    if factory.is_null() {
+        throw(env, c"java/lang/IllegalArgumentException", c"Missing shuttle track factory");
+        return null_mut();
+    }
+    macro_rules! require {
+        ($call:expr) => {{
+            let result = $call;
+            if (j.exception_check)(env) != 0 || result.is_null() { return null_mut(); }
+            result
+        }};
+    }
+    let class = require!((j.get_object_class)(env, factory));
+    let create = require!((j.get_method_id)(env, class, c"apply".as_ptr(), c"(J)Ljava/lang/Object;".as_ptr()));
+    let exception = require!((j.find_class)(env, c"java/lang/Exception".as_ptr()));
+    let throwable = require!((j.find_class)(env, c"java/lang/Throwable".as_ptr()));
+    let suppress = require!((j.get_method_id)(env, throwable, c"addSuppressed".as_ptr(), c"(Ljava/lang/Throwable;)V".as_ptr()));
+
+    let mut plan = crate::grain::track_plan(preferred_min, source_rate, ordinary != 0, session != 0) as u64;
+    let mut previous: Object = null_mut();
+    while plan != 0 {
+        let request = plan & 0xffff;
+        let bits = ((request & 0x3fff) * 10) | ((request >> 14) << 32);
+        let owner = (j.call_object_method_a)(env, factory, create, &Value { long: bits as i64 });
+        if (j.exception_check)(env) == 0 {
+            if owner.is_null() { throw(env, c"java/lang/IllegalStateException", c"Missing shuttle track receipt"); }
+            return owner;
+        }
+
+        // The Android factory released its partially configured owner before throwing.
+        // Clear only long enough to classify and chain the exact throwable objects.
+        let error = (j.exception_occurred)(env);
+        if error.is_null() { return null_mut(); }
+        (j.exception_clear)(env);
+        if (j.is_instance_of)(env, error, exception) == 0 {
+            (j.throw)(env, error);
+            return null_mut();
+        }
+        // Match Kotlin's addSuppressed extension, which skips self by
+        // identity. Equality of JNI local-reference handles is not identity.
+        if !previous.is_null() && (j.is_same_object)(env, error, previous) == 0 {
+            (j.call_void_a)(env, error, suppress, &Value { object: previous });
+            if (j.exception_check)(env) != 0 { return null_mut(); }
+        }
+        previous = error;
+        plan >>= 16;
+    }
+    if previous.is_null() {
+        throw(env, c"java/io/IOException", c"No shuttle sample rate is available");
+    } else {
+        (j.throw)(env, previous);
+    }
+    null_mut()
 }
 
 // The coordinator monitor serializes this ledger and the matching ticket.

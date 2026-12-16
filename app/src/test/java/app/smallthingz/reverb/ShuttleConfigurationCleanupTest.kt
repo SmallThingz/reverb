@@ -156,4 +156,65 @@ class ShuttleConfigurationCleanupTest {
         assertEquals(1, preferred.releases)
         assertEquals(0, fallback.releases)
     }
+
+    @Test
+    fun fatalFailureShortCircuitsTheLadderWithoutChainingEarlierRecoverableFailures() {
+        val first = IOException("shared session unavailable")
+        val fatal = AssertionError("nonrecoverable factory failure")
+        val attempted = mutableListOf<Pair<Int, Int?>>()
+        val observed = assertThrows(AssertionError::class.java) {
+            createShuttleWithSampleRateFallback<Unit>(4096, {}, 44100, ordinary = true, playbackSession = 7) { rate, _, session, _ ->
+                attempted += rate to session
+                if (session != null) throw first
+                throw fatal
+            }
+        }
+        assertSame(fatal, observed)
+        assertTrue(fatal.suppressed.isEmpty())
+        assertEquals(listOf(44100 to 7, 44100 to null), attempted)
+    }
+
+    @Test
+    fun repeatedExactThrowableSkipsSelfSuppressionAndPreservesAllFallbackAttempts() {
+        for (acceptLast in listOf(false, true)) {
+            val repeated = IOException("same throwable returned by several platform attempts")
+            val attempted = mutableListOf<Triple<Int, Boolean, Int?>>()
+            fun run(): Pair<String, Int> = createShuttleWithSampleRateFallback(
+                preferredMinBufferBytes = 4096,
+                onConfigurationReleaseFailure = {},
+                sourceRate = 44100,
+                ordinary = true,
+                playbackSession = 7,
+            ) { rate, music, session, _ ->
+                attempted += Triple(rate, music, session)
+                if (acceptLast && rate == 48000) "fallback" else throw repeated
+            }
+            if (acceptLast) assertEquals("fallback" to 48000, run())
+            else assertSame(repeated, assertThrows(IOException::class.java) { run() })
+            assertTrue(repeated.suppressed.isEmpty())
+            assertEquals(listOf(Triple(44100, true, 7), Triple(44100, true, null),
+                Triple(96000, false, null), Triple(48000, false, null)), attempted)
+        }
+    }
+
+    @Test
+    fun nestedFactoryHasItsOwnOrderedAttemptAndCanReturnNullAsAnOwnerValue() {
+        val attempted = mutableListOf<Int>()
+        val (outer, rate) = createShuttleWithSampleRateFallback<String?>(4096, {}) { sample, _, _, _ ->
+            attempted += sample
+            if (sample == 96000) {
+                val (nested, nestedRate) = createShuttleWithSampleRateFallback<String?>(0, {}) { inner, _, _, _ ->
+                    attempted += inner
+                    null
+                }
+                assertEquals(null, nested)
+                assertEquals(48000, nestedRate)
+                throw IOException("outer attempt rejected after nested callback")
+            }
+            "outer"
+        }
+        assertEquals("outer", outer)
+        assertEquals(48000, rate)
+        assertEquals(listOf(96000, 48000, 48000), attempted)
+    }
 }
