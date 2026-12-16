@@ -606,38 +606,6 @@ fn listening_publication(start: bool, receipt: i32) -> i32 {
     plan
 }
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_commitIntent"]
-pub unsafe extern "system" fn commit_intent(
-    env: Env,
-    _: Object,
-    kind: i32,
-    valid: u8,
-    previous: u8,
-    stored: u8,
-    active: u8,
-    callback: Object,
-) -> i32 {
-    let Some(effect) = predicate(env, callback) else {
-        return 0;
-    };
-    // A legacy library rejects the new modes before writing preferences.
-    let command = match kind {
-        5 => START,
-        6 => STOP,
-        _ => kind,
-    };
-    let result = transact(
-        command,
-        valid != 0,
-        previous != 0,
-        stored != 0,
-        active != 0,
-        effect,
-    )
-    .unwrap_or(0);
-    if kind == command { result } else { listening_publication(command == START, result) }
-}
-
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_needsStopEvidence"]
 pub extern "system" fn needs_stop_evidence(
     _: Env,
@@ -755,19 +723,6 @@ fn launch(recovery: bool, effect: impl Fn(InputEffect) -> Option<bool>) -> Optio
     }
     effect(Activate)?;
     Some(STARTED)
-}
-
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_launchInput"]
-pub unsafe extern "system" fn launch_input(
-    env: Env,
-    _: Object,
-    recovery: u8,
-    callback: Object,
-) -> i32 {
-    let Some(effect) = predicate(env, callback) else {
-        return RETIRED;
-    };
-    launch(recovery != 0, |op| effect(op as i32)).unwrap_or(RETIRED)
 }
 
 // Shared cold path for public controls and automatic buffer handoffs. This is

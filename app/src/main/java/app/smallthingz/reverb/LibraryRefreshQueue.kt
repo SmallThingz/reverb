@@ -6,6 +6,25 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/** Rust decisions indexed locally: no per-scan JNI, allocation, or native handle. */
+internal object CatalogRefreshPolicy {
+    const val ENQUEUE = 0
+    const val TAKE = 1
+    const val SPINNER_REQUEST = 2
+    const val SPINNER_INVALIDATE = 3
+    const val SPINNER_COMPLETE = 4
+    const val MOVE_REQUEST = 5
+    const val MOVE_STOP = 6
+    const val MOVE_CURRENT = 7
+
+    const val ACTIVE = 1
+    const val EFFECT = 4
+    private val plans = LibraryRouter.refreshPlans().also { check(it.size == 64) }
+
+    fun plan(event: Int, facts: Int): Int = plans[event * 8 + facts].toInt()
+    fun bit(value: Boolean, mask: Int = 1): Int = if (value) mask else 0
+}
+
 /**
  * Serializes Library refresh requests on their UI owner: one running scan and one latest request.
  * Calls and callbacks stay on the owner's dispatcher. Each action owns its normal failure reporting.
@@ -19,19 +38,23 @@ internal class LibraryRefreshQueue(
     private var pending: (suspend () -> Unit)? = null
 
     fun request(refresh: suspend () -> Unit) {
-        if (!scope.isActive || !canRefresh()) return
+        val facts = CatalogRefreshPolicy.bit(scope.isActive && canRefresh()) or CatalogRefreshPolicy.bit(running, 2)
+        val action = CatalogRefreshPolicy.plan(CatalogRefreshPolicy.ENQUEUE, facts)
+        if (action == 0) return
         pending = refresh
-        if (running) return
+        if (action == 1) return
         running = true
         // Enter the finally owner immediately, including when cancellation races admission.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 while (true) {
                     coroutineContext.ensureActive()
-                    if (!canRefresh()) break
-                    val next = pending ?: break
+                    val open = CatalogRefreshPolicy.bit(canRefresh())
+                    val next = pending
+                    if (CatalogRefreshPolicy.plan(CatalogRefreshPolicy.TAKE,
+                            open or CatalogRefreshPolicy.bit(next != null, 2)) == 0) break
                     pending = null
-                    next()
+                    checkNotNull(next)()
                 }
             } finally {
                 val next = pending
@@ -53,21 +76,15 @@ internal class LibraryRefreshQueue(
 internal class LibraryRefreshGeneration(private val setRefreshing: (Boolean) -> Unit) {
     private var current = 0L
 
-    fun request(showSpinner: Boolean): Long {
-        current++
-        if (showSpinner) setRefreshing(true)
+    private fun apply(event: Int, fact: Boolean = false): Long {
+        val effects = CatalogRefreshPolicy.plan(event, CatalogRefreshPolicy.bit(fact))
+        if (effects and 1 != 0) current++
+        if (effects and 6 != 0) setRefreshing(effects and 2 != 0)
         return current
     }
 
-    fun invalidate(): Long {
-        current++
-        setRefreshing(false)
-        return current
-    }
-
+    fun request(showSpinner: Boolean): Long = apply(CatalogRefreshPolicy.SPINNER_REQUEST, showSpinner)
+    fun invalidate(): Long = apply(CatalogRefreshPolicy.SPINNER_INVALIDATE)
     fun isCurrent(generation: Long): Boolean = generation == current
-
-    fun complete(generation: Long) {
-        if (isCurrent(generation)) setRefreshing(false)
-    }
+    fun complete(generation: Long) { apply(CatalogRefreshPolicy.SPINNER_COMPLETE, isCurrent(generation)) }
 }

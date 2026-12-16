@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,6 +70,24 @@ class LibraryRefreshGenerationTest {
         assertTrue(generations.isCurrent(latestScan))
         generations.complete(latestScan)
         assertFalse(refreshing)
+    }
+
+    @Test
+    fun spinnerCallbackCanSynchronouslyTransferTheGeneration() {
+        lateinit var generations: LibraryRefreshGeneration
+        var inherited = 0L
+        val effects = mutableListOf<Boolean>()
+        generations = LibraryRefreshGeneration { visible ->
+            effects += visible
+            if (visible) inherited = generations.request(showSpinner = false)
+        }
+        val returned = generations.request(showSpinner = true)
+        assertEquals(inherited, returned)
+        assertTrue(generations.isCurrent(inherited))
+        generations.complete(inherited - 1)
+        assertEquals(listOf(true), effects)
+        generations.complete(inherited)
+        assertEquals(listOf(true, false), effects)
     }
 
     @Test

@@ -3,6 +3,7 @@ package app.smallthingz.reverb
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -83,6 +84,75 @@ class SettingsMoveAvailabilityOwnerTest {
         assertEquals(listOf("destination-a", "destination-c", "destination-c"), scans)
         assertEquals(listOf(false, false, false, true, false, true), published)
         owner.close()
+    }
+
+    @Test
+    fun outerRequestCannotReplaceLatestPendingTargetEnqueuedByPublishCallback() = runBlocking {
+        val admitted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val latestPublished = CompletableDeferred<Unit>()
+        val scans = mutableListOf<String>()
+        val published = mutableListOf<Boolean>()
+        var submitLatest = false
+        lateinit var owner: SettingsMoveAvailabilityOwner
+        owner = SettingsMoveAvailabilityOwner(this, scan = { target, mayStart ->
+            if (!mayStart()) false else {
+                scans += target
+                if (target == "X") {
+                    admitted.complete(Unit)
+                    release.await()
+                }
+                true
+            }
+        }, publish = { result ->
+            published += result
+            if (result) latestPublished.complete(Unit)
+            if (submitLatest) {
+                submitLatest = false
+                owner.request("B", Int.MAX_VALUE)
+            }
+        })
+        try {
+            owner.request("X", 0)
+            admitted.await()
+            submitLatest = true
+            owner.request("A", Int.MIN_VALUE)
+            release.complete(Unit)
+            withTimeout(5_000L) { latestPublished.await() }
+            assertEquals(listOf("X", "B"), scans)
+            assertEquals(listOf(false, false, false, true), published)
+        } finally {
+            release.complete(Unit)
+            owner.close()
+        }
+    }
+
+    @Test
+    fun synchronousHideFromPublicationDoesNotGrantScanAndReopenDoes() = runBlocking {
+        val scans = mutableListOf<String>()
+        val published = mutableListOf<Boolean>()
+        var retireOnce = true
+        lateinit var owner: SettingsMoveAvailabilityOwner
+        owner = SettingsMoveAvailabilityOwner(this, scan = { target, mayStart ->
+            assertEquals(true, mayStart())
+            scans += target
+            true
+        }, publish = { value ->
+            published += value
+            if (retireOnce) {
+                retireOnce = false
+                owner.hide()
+            }
+        })
+        try {
+            owner.request("target", Int.MIN_VALUE)
+            assertEquals(emptyList<String>(), scans)
+            owner.request("target", Int.MIN_VALUE)
+            assertEquals(listOf("target"), scans)
+            assertEquals(listOf(false, false, false, true), published)
+        } finally {
+            owner.close()
+        }
     }
 
     @Test

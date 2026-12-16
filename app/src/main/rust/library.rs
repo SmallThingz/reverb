@@ -269,3 +269,38 @@ pub extern "C" fn reverb_settings_duration(event: i32, value: i32, maximum: i32,
 pub extern "C" fn reverb_settings_draft(state: i32, event: i32, dirty: u8, edited: u8, output_changed: u8) -> i32 {
     reverb_ui::settings::transition(state, event, dirty != 0, edited != 0, output_changed != 0)
 }
+
+// Catalog refresh is shared by Library and Settings Move availability. The
+// dispatcher keeps opaque suspend callbacks and destination identities; this
+// owner decides replacement, admission, spinner handoff and retirement.
+const fn refresh_plan(event: usize, facts: u8) -> u8 {
+    let first = facts & 1 != 0;
+    let second = facts & 2 != 0;
+    let third = facts & 4 != 0;
+    match event {
+        // Rejected, replace pending, or replace and acquire the single drain.
+        0 => if !first { 0 } else if second { 1 } else { 2 },
+        // Start the pending callback only after checking cancellation and visibility.
+        1 => (first && second) as u8,
+        // Spinner effects: advance generation, publish true, publish false.
+        2 => 1 | ((first as u8) << 1),
+        3 => 1 | 4,
+        4 => if first { 4 } else { 0 },
+        // Move availability: ACTIVE=1, CLOSED=2, REPLACE_OR_PUBLISH=4.
+        // Equal target/revision only deduplicates within the active lifetime.
+        5 => if second || (first && third) { 0 } else { 1 | 4 },
+        6 => if second || third { 2 } else { 4 },
+        7 => (first && !second && third) as u8,
+        _ => 0,
+    }
+}
+
+pub(crate) const REFRESH_PLANS: [u8; 64] = {
+    let mut plans = [0; 64];
+    let mut n = 0;
+    while n < plans.len() {
+        plans[n] = refresh_plan(n / 8, (n % 8) as u8);
+        n += 1;
+    }
+    plans
+};

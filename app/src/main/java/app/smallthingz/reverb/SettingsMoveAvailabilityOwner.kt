@@ -19,20 +19,23 @@ internal class SettingsMoveAvailabilityOwner(
     private val publish: (Boolean) -> Unit,
 ) {
     @Volatile private var generation = 0L
-    @Volatile private var active = false
-    @Volatile private var closed = false
+    @Volatile private var phase = 0
     private var lastTarget: String? = null
     private var lastRevision = 0
-    private val queue = LibraryRefreshQueue(scope) { active && !closed }
+    private val queue = LibraryRefreshQueue(scope) { phase == CatalogRefreshPolicy.ACTIVE }
 
     fun request(target: String, revision: Int) {
-        if (closed) return
-        if (active && lastTarget == target && lastRevision == revision) return
-        active = true
+        val facts = phase or CatalogRefreshPolicy.bit(lastTarget == target && lastRevision == revision, 4)
+        val plan = CatalogRefreshPolicy.plan(CatalogRefreshPolicy.MOVE_REQUEST, facts)
+        if (plan == 0) return
+        phase = plan and 3
         lastTarget = target
         lastRevision = revision
         val submitted = ++generation
         publish(false)
+        // The UI callback may synchronously replace or retire this target.
+        // Do not let an outer request overwrite the nested owner's pending slot.
+        if (!isCurrent(submitted)) return
         queue.request {
             val result = try {
                 // Disposal may retire UI/pending ownership, but cannot interrupt an admitted
@@ -49,22 +52,22 @@ internal class SettingsMoveAvailabilityOwner(
         }
     }
 
-    fun hide() {
-        active = false
+    fun hide() = stop(close = false)
+    fun close() = stop(close = true)
+
+    private fun stop(close: Boolean) {
+        val next = CatalogRefreshPolicy.plan(CatalogRefreshPolicy.MOVE_STOP, phase or CatalogRefreshPolicy.bit(close, 4))
+        phase = next and 3
         generation++
         lastTarget = null
         lastRevision = 0
         queue.dropPending()
-        if (!closed) publish(false)
-    }
-
-    fun close() {
-        closed = true
-        hide()
+        if (next and CatalogRefreshPolicy.EFFECT != 0) publish(false)
     }
 
     private fun isCurrent(submitted: Long): Boolean =
-        !closed && active && scope.isActive && generation == submitted
+        CatalogRefreshPolicy.plan(CatalogRefreshPolicy.MOVE_CURRENT,
+            phase or CatalogRefreshPolicy.bit(scope.isActive && generation == submitted, 4)) != 0
 }
 
 /** Check after acquiring the shared mutex; a request can become stale while waiting for it. */

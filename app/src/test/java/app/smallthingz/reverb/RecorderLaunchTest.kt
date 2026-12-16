@@ -6,6 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecorderLaunchTest {
+    private val initialAdmission = listOf(PENDING_STOP, SEAL_STOP, RETIRE_STOP, READY,
+        CONFIGURE, CURRENT, SELECT_TARGET, PUBLISH_READY, WRITABLE, SAMPLE_GENERATION, TRIM)
     private val start = listOf(CREATE, INSTALL, CURRENT, INITIALIZED, PREPARE, CURRENT,
         START, CURRENT, RECORDING, ARM, READY, QUEUE, ACTIVATE)
     private val recover = listOf(SEAL, CURRENT, RELEASE, CURRENT, CREATE, INSTALL,
@@ -14,11 +16,12 @@ class RecorderLaunchTest {
     private fun checkLaunch(recovery: Boolean, expected: List<InputEffect>, outcome: Int,
         rejectAt: Int = -1) {
         val trace = mutableListOf<InputEffect>()
-        val result = CapturePolicy.launchInput(recovery) { code ->
+        val admission = if (recovery) emptyList() else initialAdmission
+        val result = CapturePolicy.startInput(recovery) { code ->
             trace += InputEffect.entries[code]
-            trace.lastIndex != rejectAt
+            rejectAt < 0 || trace.lastIndex != admission.size + rejectAt
         }
-        assertEquals(expected, trace)
+        assertEquals(admission + expected, trace)
         assertEquals(outcome, result)
     }
 
@@ -43,13 +46,32 @@ class RecorderLaunchTest {
         }
     }
 
+    @Test fun ordinaryStartCannotProbeHardwareBeforeRetiringAnOldStop() {
+        for (reject in listOf(SEAL_STOP, RETIRE_STOP, READY, CONFIGURE, CURRENT, SELECT_TARGET, PUBLISH_READY)) {
+            val trace = mutableListOf<InputEffect>()
+            assertEquals(0, CapturePolicy.startInput(false) { code ->
+                val effect = InputEffect.entries[code]
+                trace += effect
+                effect != reject
+            })
+            assertEquals(initialAdmission.take(initialAdmission.indexOf(reject) + 1), trace)
+        }
+        val trace = mutableListOf<InputEffect>()
+        assertEquals(CapturePolicy.STARTED, CapturePolicy.startInput(false) { code ->
+            val effect = InputEffect.entries[code]
+            trace += effect
+            effect != PENDING_STOP
+        })
+        assertEquals(initialAdmission.filterNot { it == SEAL_STOP } + start, trace)
+    }
+
     @Test fun exceptionAtAnyBoundaryReachesTheOriginalCallerBeforeFurtherEffects() {
-        for ((recovery, path) in listOf(false to start, true to recover)) {
+        for ((recovery, path) in listOf(false to (initialAdmission + start), true to recover)) {
             for (index in path.indices) {
                 val fault = IllegalStateException(path[index].name)
                 val trace = mutableListOf<InputEffect>()
                 assertSame(fault, assertThrows(IllegalStateException::class.java) {
-                    CapturePolicy.launchInput(recovery) {
+                    CapturePolicy.startInput(recovery) {
                         trace += InputEffect.entries[it]
                         if (index == trace.lastIndex) throw fault
                         true

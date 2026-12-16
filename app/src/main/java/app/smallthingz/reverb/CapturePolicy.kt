@@ -80,7 +80,6 @@ internal object CapturePolicy {
     const val STARTED = 1
     const val INVALID_INPUT = 2
     external fun startInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
-    external fun launchInput(recovery: Boolean, effect: java.util.function.IntPredicate): Int
     external fun drainCurrent(continuity: Long, currentContinuity: Long, command: Long, currentCommand: Long,
         release: Long, currentRelease: Long, owned: Boolean, listening: Boolean, enabled: Boolean): Boolean
     external fun drainOverflow(authority: Boolean, owned: Boolean, epoch: Long, interrupted: Long,
@@ -114,37 +113,13 @@ internal object CapturePolicy {
     const val START = 1
     const val STOP = 2
     const val HANDOFF = 3
-    const val START_SESSION = 5
-    const val STOP_SESSION = 6
-    const val QUEUE_DRAIN = 1
-    const val OWN_DRAIN = 2
-    const val DURABLE = 3
-    const val ACTIVATE = 4
-    const val CLEAR_FAILURE = 5
-    const val DISCONTINUE = 6
-    const val VERSION_COMMAND = 7
-    const val READ_COMMAND = 8
-    const val ACCEPT_CONTROL = 9
-    const val INGRESS = 10
-    inline fun publishSession(receipt: Int, apply: (Int) -> Unit) {
-        var plan = receipt
-        while (plan > 0) {
-            apply(plan and 15)
-            plan = plan ushr 4
-        }
-    }
     const val WRITE_SLOT = 1
     const val WRITE_ENABLED = 2
     const val WRITE_BOTH = 3
     const val RESERVE_STOP = 4
     const val ROLLBACK = 5
-    const val PUBLISH = 2
-    const val VERSION = 4
-    const val REPAIR = 8
     const val RESERVATION_LOST = -2
     external fun intentWrites(valid: Boolean, previous: Boolean, start: Boolean, stored: Boolean): Boolean
-    external fun commitIntent(kind: Int, valid: Boolean, previous: Boolean, stored: Boolean, active: Boolean,
-        effect: java.util.function.IntPredicate): Int
     enum class Mutation {
         INVALID, WRITE_SLOT, WRITE_ENABLED, WRITE_BOTH, RESERVE_STOP, ROLLBACK,
         QUEUE_DRAIN, OWN_DRAIN, DURABLE, ACTIVATE, CLEAR_FAILURE, DISCONTINUE,

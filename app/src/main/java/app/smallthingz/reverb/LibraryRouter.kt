@@ -23,6 +23,7 @@ internal object LibraryRouter {
     external fun focusCandidates(rectangles: FloatArray, count: Int, mode: Int): Int
     external fun route(gesture: Int, flags: Int): Int
     external fun catalogPlans(): ByteArray
+    external fun refreshPlans(): ByteArray
     external fun infoPathPlan(file: Boolean, input: String, root: String): Long
     external fun infoPathText(kind: Int, start: Int, input: String, label: String): String?
     external fun firstRunPages(previous: Int, current: Int): Int
