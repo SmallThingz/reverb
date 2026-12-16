@@ -32,6 +32,7 @@ internal object StorageReceipts {
     const val CLAIM = 3
     const val RECOVER_NAME = 4
     const val COMPLETION = 5
+    const val PRESERVE_MOVED = 6
     const val RECOVER_COPY = 10
     const val CLAIM_TOKEN = 10
     external fun effects(operation: Int, first: Boolean, second: Boolean, third: Boolean,

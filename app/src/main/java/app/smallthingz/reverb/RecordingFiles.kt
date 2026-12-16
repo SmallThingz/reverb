@@ -1090,15 +1090,8 @@ internal fun publishStagedFile(
                     val suppressionDigest = published?.digest ?: runCatching {
                         FileInputStream(destination).use(::sha256)
                     }.getOrNull()
-                    val cleanupSuppressed = suppressionDigest != null && onUnexpectedPublishedFile != null &&
-                        runCatching { onUnexpectedPublishedFile(destination, suppressionDigest) }.getOrDefault(false)
-                    val hiddenStateDurable = preserveUnexpectedPublishedFile(
-                        source = source,
-                        moved = destination,
-                        finalDisplayName = finalDisplayName,
-                        moveFile = recoveryMove,
-                    )
-                    if (!cleanupSuppressed && !hiddenStateDurable) {
+                    if (!preserveMovedFile(source, destination, finalDisplayName, publication = true,
+                            suppressionDigest, onUnexpectedPublishedFile, recoveryMove)) {
                         Log.e(
                             TAG,
                             "Unexpected published file could not be durably suppressed or hidden: $destination",
@@ -1152,15 +1145,8 @@ private fun protectAmbiguousPublishedFile(
     // A move may become visible before surfacing an I/O failure. Once the exact staging
     // object is proven at the final path, suppress it before rollback so a failed directory
     // durability barrier cannot expose a failed publication as a normal Library recording.
-    val suppressed = onUnexpectedPublishedFile != null &&
-        runCatching { onUnexpectedPublishedFile(destination, published.digest) }.getOrDefault(false)
-    val hiddenStateDurable = preserveUnexpectedPublishedFile(
-        source = source,
-        moved = destination,
-        finalDisplayName = finalDisplayName,
-        moveFile = recoveryMove,
-    )
-    if (!suppressed && !hiddenStateDurable) {
+    if (!preserveMovedFile(source, destination, finalDisplayName, publication = true,
+            published.digest, onUnexpectedPublishedFile, recoveryMove)) {
         Log.e(TAG, "Ambiguous published file could not be durably suppressed or hidden: $destination")
         onUnprotectedUnexpectedPublish?.invoke(destination)
     }
@@ -1174,45 +1160,6 @@ internal fun verifiedFilePublishMatches(
     val publishedIdentity = published.fileKey ?: return false
     return copyDigestMatches(expected.digest, published.digest) &&
         sameFileObjectAcrossRename(expectedIdentity, publishedIdentity)
-}
-
-private fun preserveUnexpectedPublishedFile(
-    source: File,
-    moved: File,
-    finalDisplayName: String,
-    moveFile: (File, File) -> Unit,
-): Boolean {
-    val parent = moved.parentFile ?: return false
-    try {
-        moveFile(moved, source)
-        return runCatching {
-            forceRecordingDirectoryDurable(parent)
-            true
-        }.getOrDefault(false)
-    } catch (_: FileAlreadyExistsException) {
-        // A new object owns the original staging path. Keep the moved object hidden too.
-    } catch (_: IOException) {
-        // Fall through to a hidden COPY staging name.
-    } catch (_: SecurityException) {
-        // Fall through to a hidden COPY staging name.
-    }
-
-    for (index in 0 until 10_000) {
-        val token = "publish-race-${UUID.randomUUID()}-$index"
-        val hidden = File(parent, stagingOutputName(finalDisplayName, token, kind = StagingOutputKind.COPY))
-        try {
-            moveFile(moved, hidden)
-            return runCatching {
-                forceRecordingDirectoryDurable(parent)
-                true
-            }.getOrDefault(false)
-        } catch (_: FileAlreadyExistsException) {
-            continue
-        } catch (_: Exception) {
-            return false
-        }
-    }
-    return false
 }
 
 internal data class DocumentPublicationObservation(
@@ -4048,53 +3995,66 @@ internal fun preserveUnexpectedRenameTarget(
     onUnexpectedMovedFile: ((File, CopyDigest) -> Boolean)? = null,
     moveFile: (File, File) -> Unit = ::moveFileWithoutOverwrite,
 ): Boolean {
-    val suppressed = if (onUnexpectedMovedFile == null) false else {
-        val suppressionDigest = readStableFileOutputFingerprint(moved)?.digest ?: runCatching {
+    val digest = if (onUnexpectedMovedFile == null) null else {
+        readStableFileOutputFingerprint(moved)?.digest ?: runCatching {
             FileInputStream(moved).use(::sha256)
         }.getOrNull()
-        suppressionDigest != null &&
-            runCatching { onUnexpectedMovedFile(moved, suppressionDigest) }.getOrDefault(false)
     }
+    return preserveMovedFile(source, moved, originalDisplayName, publication = false,
+        digest, onUnexpectedMovedFile, moveFile)
+}
 
-    try {
-        moveFile(moved, source)
-        val restoredDurably = source.parentFile?.takeIf { it.isDirectory }?.let { parent ->
-            runCatching {
-                forceRecordingDirectoryDurable(parent)
-                true
-            }.getOrDefault(false)
-        } == true
-        return suppressed || restoredDurably
-    } catch (_: FileAlreadyExistsException) {
-        // A new file owns the original path. Preserve the object we accidentally moved
-        // under a separate visible recovery name rather than overwrite either object.
-    } catch (_: IOException) {
-        // Fall through to recovery-name publication.
-    } catch (_: SecurityException) {
-        // Fall through to recovery-name publication.
-    }
-
-    val parent = moved.parentFile ?: return suppressed
-    val extension = originalDisplayName.substringAfterLast('.', "").takeIf { it.isNotBlank() }
-    val suffix = extension?.let { ".$it" }.orEmpty()
-    val base = "recovered-rename-race-${System.currentTimeMillis()}"
-    for (index in 0 until 10_000) {
-        val name = if (index == 0) "$base$suffix" else "$base-$index$suffix"
-        val recovery = File(parent, name)
-        try {
-            moveFile(moved, recovery)
-            val recoveryDurable = runCatching {
-                forceRecordingDirectoryDurable(parent)
-                true
-            }.getOrDefault(false)
-            return suppressed || recoveryDurable
-        } catch (_: FileAlreadyExistsException) {
-            continue
-        } catch (_: Exception) {
-            return suppressed
+// Publish recovery must stay hidden (COPY); rename recovery must stay visible.
+// Persist suppression before even entering the recovery driver. This receipt
+// does not authorize deletion, and failure never cancels the rollback attempt.
+private fun preserveMovedFile(
+    source: File,
+    moved: File,
+    displayName: String,
+    publication: Boolean,
+    digest: CopyDigest?,
+    suppress: ((File, CopyDigest) -> Boolean)?,
+    move: (File, File) -> Unit,
+): Boolean {
+    val suppressed = digest != null && suppress != null &&
+        runCatching { suppress(moved, digest) }.getOrDefault(false)
+    val parent = moved.parentFile
+    var barrier = parent
+    var base = ""
+    var suffix = ""
+    return StorageReceipts.effects(StorageReceipts.PRESERVE_MOVED, publication, suppressed, parent != null) { step ->
+        if (step == -2) {
+            return@effects if (runCatching { forceRecordingDirectoryDurable(checkNotNull(barrier)) }.isSuccess) 1 else 0
         }
-    }
-    return suppressed
+
+        // Name construction failures propagate, unlike a failed recovery move.
+        val target = when {
+            step == -1 -> source
+            step < 0 || parent == null -> return@effects 0
+            publication -> File(parent, stagingOutputName(displayName, "publish-race-${UUID.randomUUID()}-$step",
+                kind = StagingOutputKind.COPY))
+            else -> {
+                if (step == 0) {
+                    suffix = displayName.substringAfterLast('.', "").takeIf { it.isNotBlank() }?.let { ".$it" }.orEmpty()
+                    base = "recovered-rename-race-${System.currentTimeMillis()}"
+                }
+                File(parent, if (step == 0) "$base$suffix" else "$base-$step$suffix")
+            }
+        }
+        try {
+            move(moved, target)
+            if (step == -1 && !publication) {
+                barrier = source.parentFile?.takeIf { it.isDirectory } ?: return@effects 0
+            }
+            1
+        } catch (_: FileAlreadyExistsException) {
+            2
+        } catch (error: Exception) {
+            if (error is IOException || error is SecurityException) 3
+            else if (step == -1) throw error
+            else 0
+        }
+    } == 1
 }
 
 internal class RecordingRenameStateUncertainException(

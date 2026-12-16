@@ -76,6 +76,58 @@ class StorageReceiptDecisionTest {
         assertEquals(10_000, current)
     }
 
+    @Test fun movedFileFsyncIsTerminalAndSuppressionNeverSkipsRestoration() {
+        val op = StorageReceipts.PRESERVE_MOVED
+        for (publish in listOf(false, true)) for (suppressed in listOf(false, true)) {
+            val protected = if (suppressed) 1 else 0
+            fun expect(result: Int, vararg steps: Pair<Int, Int>) {
+                var at = 0
+                assertEquals(result, StorageReceipts.effects(op, publish, suppressed, true) { step ->
+                    val (expected, reply) = steps[at++]
+                    assertEquals(expected, step)
+                    reply
+                })
+                assertEquals(steps.size, at)
+            }
+            expect(1, -1 to 1, -2 to 1)
+            expect(protected, -1 to 1, -2 to 0)
+            expect(protected, -1 to 0)
+            expect(protected, -1 to 99)
+            for (failure in 2..3) {
+                expect(1, -1 to failure, 0 to 2, 1 to 1, -2 to 1)
+                expect(protected, -1 to failure, 0 to 1, -2 to 0)
+                expect(protected, -1 to failure, 0 to 2, 1 to 3)
+            }
+            val attempts = mutableListOf<Int>()
+            assertEquals(protected, StorageReceipts.effects(op, publish, suppressed, false) {
+                attempts += it
+                2
+            })
+            assertEquals(if (publish) emptyList<Int>() else listOf(-1), attempts)
+        }
+    }
+
+    @Test fun movedFileCollisionLimitAndExceptionBoundary() {
+        val op = StorageReceipts.PRESERVE_MOVED
+        var next = -1
+        assertEquals(0, StorageReceipts.effects(op, false, false, true) { step ->
+            assertEquals(next++, step)
+            2
+        })
+        assertEquals(10_000, next)
+        val failure = IOException("callback failed")
+        val steps = mutableListOf<Int>()
+        val result = runCatching {
+            StorageReceipts.effects(op, true, true, true) {
+                steps += it
+                if (it == 0) throw failure
+                2
+            }
+        }
+        assertSame(failure, result.exceptionOrNull())
+        assertEquals(listOf(-1, 0), steps)
+    }
+
     @Test fun suppressionAndRevisionUpgradeCannotBypassFreshProofAndCatalog() {
         val op = StorageReceipts.COMPLETION
         assertEquals(0, trace(op, true, true, true, ELIGIBLE to 0))

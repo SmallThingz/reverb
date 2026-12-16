@@ -128,6 +128,7 @@ unsafe extern "system" fn effects(
         },
         4 => recover_name(first != 0, call),
         5 => completion(first != 0, second != 0, third != 0, &effect),
+        6 => preserve_moved(first != 0, second != 0, third != 0, call),
         11..=14 => recover_copy(operation - 10, first != 0, &effect),
         _ => None,
     })
@@ -153,6 +154,29 @@ fn recover_name(original: bool, call: impl Fn(i32) -> Option<i32>) -> Option<i32
         }
     }
     Some(0)
+}
+
+// A visible unexpected object gets suppression-only protection *before*
+// rollback. Never short-circuit restoration or its barrier on suppression.
+// A failed original move (collision, I/O or security) admits a recovery name;
+// thereafter only a collision admits another. A completed move irrevocably
+// ends name selection, even when its parent barrier fails.
+fn preserve_moved(
+    publication: bool,
+    suppressed: bool,
+    parent: bool,
+    call: impl Fn(i32) -> Option<i32>,
+) -> Option<i32> {
+    if publication && !parent {
+        return Some(i32::from(suppressed));
+    }
+    let moved = match call(-1)? {
+        1 => true,
+        2 | 3 if parent => recover_name(false, &call)? == 1,
+        _ => false,
+    };
+    let durable = moved && call(-2)? == 1;
+    Some(i32::from(durable || suppressed))
 }
 
 fn completion(
