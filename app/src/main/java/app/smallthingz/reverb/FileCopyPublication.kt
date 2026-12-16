@@ -138,7 +138,7 @@ internal object FileCopyPublications {
         if (next != null) {
             val encoded = encodeFileCopyPublication(next)
             if (decodeFileCopyPublication(encoded) != next) throw IOException("Invalid FILE copy transaction")
-            if (updated.any { decodeFileCopyPublication(it)?.token == next.token }) throw IOException("Duplicate FILE copy transaction")
+            if (StorageReceipts.hasFileCopyToken(updated, next.token)) throw IOException("Duplicate FILE copy transaction")
             updated += encoded
         }
         if (updated == current) return false

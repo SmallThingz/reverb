@@ -8,6 +8,7 @@ const REMOVE: i32 = 3;
 const JOB: i32 = 4;
 const RECOVER: i32 = 5;
 const RETIRE: i32 = 6;
+const COPY_TOKEN: i32 = 7;
 
 struct Query {
     op: i32,
@@ -145,7 +146,35 @@ impl Reader {
         })
     }
 
+    unsafe fn copy_token_row(&self, key: &[u16; 36]) -> Option<Row> {
+        const PREFIX: usize = 40; // "v1|" + canonical UUID + "|"
+        let j = &**self.env;
+        if (j.get_string_length)(self.env, self.raw) < PREFIX as i32 {
+            return Some(Row::Skip);
+        }
+        let mut prefix = [0u16; PREFIX];
+        (j.get_string_region)(self.env, self.raw, 0, PREFIX as i32, prefix.as_mut_ptr());
+        self.ok()?;
+        if prefix[..3] != [118, 49, 124] || prefix[3..39] != key[..] || prefix[39] != 124 {
+            return Some(Row::Skip);
+        }
+        // The prefix is a reject filter, never a receipt. Even the first exact
+        // prefix must pass the original full grammar, scope and phase proof.
+        let valid = utf16(self.env, self.raw, |raw| self.copy(raw).is_some())?;
+        self.ok()?;
+        Some(if valid { Row::Keep } else { Row::Skip })
+    }
+
     unsafe fn scan(&mut self, q: &Query) -> Option<()> {
+        let key: Option<[u16; 36]> = if q.op == COPY_TOKEN {
+            let raw = utf16(self.env, q.key, |s| if uuid(s) { s.try_into().ok() } else { None })?;
+            if raw.is_none() {
+                return Some(()); // No valid FILE receipt can have a noncanonical token.
+            }
+            raw
+        } else {
+            None
+        };
         if q.op == JOB
             && (q.bytes <= 0 || !utf16(self.env, q.key, uuid)? || !utf16(self.env, q.hash, |s| s.len() == 64)?)
         {
@@ -176,10 +205,15 @@ impl Reader {
                 if self.raw.is_null() {
                     return Some(false);
                 }
-                match utf16(self.env, self.raw, |s| self.decide(q, s))?? {
+                let decision = if let Some(key) = &key {
+                    self.copy_token_row(key)?
+                } else {
+                    utf16(self.env, self.raw, |s| self.decide(q, s))??
+                };
+                match decision {
                     Row::Keep => {
                         self.update(retain, q.cursor, self.raw)?;
-                        if q.op == FIRST {
+                        if matches!(q.op, FIRST | COPY_TOKEN) {
                             return Some(false);
                         }
                     }
@@ -244,10 +278,10 @@ unsafe extern "system" fn scan(
     file: Object,
     provider: Object,
 ) -> u8 {
-    if !(ID..=RETIRE).contains(&op) || owner.is_null() || cursor.is_null() || key.is_null() {
+    if !(ID..=COPY_TOKEN).contains(&op) || owner.is_null() || cursor.is_null() || key.is_null() {
         return 0;
     }
-    if op != ID && (hash.is_null() || !(1..=3).contains(&storage)) {
+    if !matches!(op, ID | COPY_TOKEN) && (hash.is_null() || !(1..=3).contains(&storage)) {
         return 0;
     }
     let Some(mut reader) = Reader::new(env, owner, null_mut()) else {

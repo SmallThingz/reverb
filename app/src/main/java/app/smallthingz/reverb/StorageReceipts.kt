@@ -61,7 +61,10 @@ internal object StorageReceipts {
     external fun read(kind: Int, raw: String, supplied: String? = null,
         load: (() -> VerifiedExportStagingRecovery?)? = null): Any?
 
-    enum class Query { ID, PUBLISHED, FIRST, REMOVE, JOB, RECOVER, RETIRE }
+    enum class Query { ID, PUBLISHED, FIRST, REMOVE, JOB, RECOVER, RETIRE, COPY_TOKEN }
+
+    fun hasFileCopyToken(entries: Set<String>, token: String): Boolean =
+        entries.isNotEmpty() && checkNotNull(select(Query.COPY_TOKEN, entries, token)).retained.isNotEmpty()
 
     // Each cursor is confined to one native call. Only a fully completed scan
     // exposes its retained preimages to the existing durable commit barrier.
