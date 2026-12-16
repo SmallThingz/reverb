@@ -37,6 +37,36 @@ class SaveCatalogHandoffTest {
         }
     }
 
+    @Test fun notificationProjectionReusesOnlyIdenticalRenderedValuesAcrossRawProgressChanges() {
+        val job = PendingSave("unique-id", "audio", 0, 1, SavePhase.SAVING, progress = .101f)
+        val first = renderedSaveNotification(job)
+        assertEquals(10, first.percent)
+        assertSame(first, renderedSaveNotification(job.copy(startedAtMillis = 2), first))
+        assertSame(first, renderedSaveNotification(job.copy(progress = .109f), first))
+        assertSame(first, renderedSaveNotification(job.copy(progress = .109f), first))
+        for (changed in listOf(job.copy(progress = .12f), job.copy(displayName = "new name"),
+            job.copy(phase = SavePhase.RECOVERING), job.copy(error = "retry"))) {
+            val attempted = renderedSaveNotification(changed, first)
+            assertNotSame(first, attempted)
+            // Projection alone never installs changed output, e.g. after a failed notify.
+            assertNotSame(attempted, renderedSaveNotification(changed, first))
+            assertSame(attempted, renderedSaveNotification(changed, attempted))
+        }
+    }
+
+    @Test fun nonfiniteAndAbsentProgressReuseOneIndeterminateProjection() {
+        val job = PendingSave("unique-id", "audio", 0, 1, SavePhase.SAVING)
+        val first = renderedSaveNotification(job)
+        assertNull(first.percent)
+        for (progress in listOf(null, Float.NaN, Float.fromBits(0x7fa00001), Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY)) {
+            assertSame(first, renderedSaveNotification(job.copy(progress = progress), first))
+        }
+        val zero = renderedSaveNotification(job.copy(progress = -0f), first)
+        assertNotSame(first, zero)
+        assertEquals(0, zero.percent)
+        assertSame(zero, renderedSaveNotification(job.copy(progress = 0f), zero))
+    }
+
     @Test fun conflatedReordersAndStaleRevisionsMatchAnUnindexedCatalogScan() {
         val rng = Random(901)
         val revisions = listOf(null, " ", "rev", "old")

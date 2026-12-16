@@ -147,36 +147,40 @@ private fun safePreferenceLong(prefs: SharedPreferences, key: PrefKey): Long? {
     return prefs.safeLong(key, Long.MIN_VALUE).takeIf { it >= 0L }
 }
 
+/** Cold recovery only. The Android reader supplies detached values; Rust owns fallback and read authority. */
+internal object RetentionReadPlan {
+    private val rows = CapturePolicy.retentionReadPlans().also { check(it.size == 24) }
+
+    fun row(primary: RetentionConfiguration?, recovery: RetentionConfiguration?) =
+        rows[(primary != null).bit(1) or (recovery != null).bit(2) or (primary == recovery).bit(4)].toInt()
+
+    fun source(plan: Int, history: Boolean, display: Boolean) =
+        plan ushr (if (!history) 0 else if (display) 4 else 2) and 3
+    fun probe(plan: Int, display: Boolean) = plan and (if (display) 128 else 64) != 0
+
+    fun publication(preferences: Boolean, current: Boolean, equal: Boolean, complete: Boolean) =
+        rows[8 + (preferences.bit(1) or current.bit(2) or equal.bit(4) or complete.bit(8))].toInt()
+}
+
+private fun Boolean.bit(mask: Int) = if (this) mask else 0
+// Keep all malformed signed values distinct from absence at the wire boundary.
+private fun Long?.retentionField() = this?.coerceAtLeast(-1L) ?: Long.MIN_VALUE
+
 internal fun retentionConfigurationFromPreferences(
     values: RetentionPreferenceValues,
     recoveryFallback: RetentionConfiguration? = null,
     allowLegacyWithoutDigest: Boolean = true,
 ): RetentionConfiguration? {
-    val mode = RetentionMode.fromStorageOrNull(CapturePolicy.retentionMode(
-        values.modePresent, values.modeCode ?: -1,
-        values.oneShotSizeBytes != null && values.loopingSizeBytes != null,
-        values.oneShotSeconds != null && values.loopingSeconds != null,
-        values.oneShotSeconds ?: 0L, values.oneShotSizeBytes ?: 0L,
-        values.loopingSeconds ?: 0L, values.loopingSizeBytes ?: 0L, values.digestPresent, allowLegacyWithoutDigest,
-    )) ?: return null
-    val defaults = defaultRetentionConfiguration()
-    val configuration = RetentionConfiguration(
-        mode = mode,
-        oneShotSeconds = values.oneShotSeconds
-            ?: recoveryFallback?.oneShotSeconds
-            ?: defaults.oneShotSeconds,
-        oneShotSizeBytes = values.oneShotSizeBytes
-            ?: recoveryFallback?.oneShotSizeBytes
-            ?: defaults.oneShotSizeBytes,
-        loopingSeconds = values.loopingSeconds
-            ?: recoveryFallback?.loopingSeconds
-            ?: defaults.loopingSeconds,
-        loopingSizeBytes = values.loopingSizeBytes
-            ?: recoveryFallback?.loopingSizeBytes
-            ?: defaults.loopingSizeBytes,
-    )
-    if (values.digestPresent && !retentionPreferenceDigestMatches(values, configuration)) return null
-    return configuration
+    val fields = with(values) {
+        CapturePolicy.retentionPreferences(modePresent.bit(1) or digestPresent.bit(2) or allowLegacyWithoutDigest.bit(4),
+            modeCode ?: -1, oneShotSeconds.retentionField(), oneShotSizeBytes.retentionField(),
+            loopingSeconds.retentionField(), loopingSizeBytes.retentionField(),
+            recoveryFallback?.oneShotSeconds ?: DEFAULT_RETENTION_SECONDS, recoveryFallback?.oneShotSizeBytes ?: DEFAULT_RETENTION_SIZE_BYTES,
+            recoveryFallback?.loopingSeconds ?: DEFAULT_RETENTION_SECONDS, recoveryFallback?.loopingSizeBytes ?: DEFAULT_RETENTION_SIZE_BYTES)
+    } ?: return null
+    val mode = checkNotNull(RetentionMode.fromStorageOrNull(fields[0].toInt()))
+    val configuration = RetentionConfiguration(mode, fields[1], fields[2], fields[3], fields[4])
+    return configuration.takeIf { !values.digestPresent || retentionPreferenceDigestMatches(values, it) }
 }
 
 private data class RetentionReadSnapshot(
@@ -201,12 +205,9 @@ internal fun retentionConfigurationForOperationalRead(context: Context): Retenti
     withRetentionPersistenceLock {
         val snapshot = retentionReadSnapshot(context)
         val primary = snapshot.primaryWithRecoveryFallback()
-        resolveRetentionConfiguration(
-            primary = primary,
-            recovery = snapshot.recovery,
-            historyExists = retentionResolutionNeedsHistoryProbe(primary, snapshot.recovery) &&
-                hasPersistedBufferHistoryArtifacts(context),
-        )?.configuration
+        val historyExists = retentionResolutionNeedsHistoryProbe(primary, snapshot.recovery) &&
+            hasPersistedBufferHistoryArtifacts(context)
+        resolveRetentionConfiguration(primary, snapshot.recovery, historyExists)?.configuration
     }
 
 internal data class RetentionSettingsBaseline(
@@ -225,8 +226,8 @@ internal fun readRetentionSettingsBaseline(context: Context): RetentionSettingsB
             recoveryFallback = null,
             allowLegacyWithoutDigest = false,
         )
-        val historyExists = verifiedPrimary != null && snapshot.recovery != null &&
-            verifiedPrimary != snapshot.recovery && hasPersistedBufferHistoryArtifacts(context)
+        val plan = RetentionReadPlan.row(verifiedPrimary, snapshot.recovery)
+        val historyExists = RetentionReadPlan.probe(plan, display = true) && hasPersistedBufferHistoryArtifacts(context)
         RetentionSettingsBaseline(
             rollbackConfiguration = preferredRetentionConfigurationForRead(verifiedPrimary, snapshot.recovery, historyExists)
                 ?: snapshot.primaryWithRecoveryFallback()
@@ -246,9 +247,7 @@ internal fun preferredRetentionConfigurationForRead(
     verifiedPrimary: RetentionConfiguration?,
     recovery: RetentionConfiguration?,
     historyExists: Boolean,
-): RetentionConfiguration? = when (CapturePolicy.retentionSource(
-    verifiedPrimary != null, recovery != null, verifiedPrimary == recovery, historyExists, true,
-)) {
+): RetentionConfiguration? = when (RetentionReadPlan.source(RetentionReadPlan.row(verifiedPrimary, recovery), historyExists, display = true)) {
     1 -> verifiedPrimary
     2 -> recovery
     else -> null
@@ -288,16 +287,13 @@ internal fun hasPersistedBufferHistoryArtifacts(context: Context): Boolean {
 internal fun retentionResolutionNeedsHistoryProbe(
     primary: RetentionConfiguration?,
     recovery: RetentionConfiguration?,
-): Boolean = (primary == null && recovery == null) ||
-    (primary != null && recovery != null && primary != recovery)
+): Boolean = RetentionReadPlan.probe(RetentionReadPlan.row(primary, recovery), display = false)
 
 internal fun resolveRetentionConfiguration(
     primary: RetentionConfiguration?,
     recovery: RetentionConfiguration?,
     historyExists: Boolean,
-): ResolvedRetentionConfiguration? = when (CapturePolicy.retentionSource(
-    primary != null, recovery != null, primary == recovery, historyExists, false,
-)) {
+): ResolvedRetentionConfiguration? = when (RetentionReadPlan.source(RetentionReadPlan.row(primary, recovery), historyExists, display = false)) {
     1 -> ResolvedRetentionConfiguration(checkNotNull(primary), RetentionConfigurationSource.PREFERENCES)
     2 -> ResolvedRetentionConfiguration(checkNotNull(recovery), RetentionConfigurationSource.RECOVERY)
     3 -> ResolvedRetentionConfiguration(defaultRetentionConfiguration(), RetentionConfigurationSource.DEFAULTS)

@@ -5416,9 +5416,11 @@ open class ReverbService : Service() {
 
             onResolved(resolvedConfiguration)
 
+            // PREFERENCES returns the exact immutable primary already checked against these detached values.
+            // A legacy digest-less primary can be used, but cannot skip the write-ahead barriers.
             val preferencesMatch = resolved.source == RetentionConfigurationSource.PREFERENCES &&
-                retentionPreferenceDigestMatches(preferenceValues, resolvedConfiguration)
-            val publication = CapturePolicy.retentionPublication(preferencesMatch, recoveryRead.matchesPublication,
+                resolvedConfiguration === primary && preferenceValues.digestPresent
+            val publication = RetentionReadPlan.publication(preferencesMatch, recoveryRead.matchesPublication,
                 recovery == resolvedConfiguration, preferenceValues.hasAllRetentionFields())
             // This is a write-ahead durability barrier. No retention limit that can retire audio
             // reaches either chunk store until its exact configuration is independently recoverable.

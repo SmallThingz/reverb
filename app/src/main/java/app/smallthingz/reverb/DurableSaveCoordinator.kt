@@ -237,7 +237,7 @@ internal class DurableSaveCoordinator private constructor(private val context: C
         var lastProgressAt = 0L
         fun progress(phase: Progress, done: Long = 0L, total: Double = 1.0) {
             val now = android.os.SystemClock.elapsedRealtime()
-            val progress = CapturePolicy.saveProgress(phase.ordinal, now, lastProgressAt, done, total)
+            val progress = SavePolicy.progress(phase, now, lastProgressAt, done, total)
             if (progress >= 0f) {
                 lastProgressAt = now
                 DurableSaveJobs.publish(record.pending(SavePhase.SAVING, progress))

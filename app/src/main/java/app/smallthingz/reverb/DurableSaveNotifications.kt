@@ -60,8 +60,9 @@ internal object DurableSaveNotifications {
                                 Notice.PRUNE_RENDERED -> rendered.keys.retainAll(desired.keys)
                                 Notice.ALLOWED -> return@saveNoticePass notificationDeliveryAvailable(app, manager)
                                 Notice.PUBLISH -> for (job in desired.values) {
-                                    val view = renderedSaveNotification(job)
-                                    if (rendered[job.id] == view) continue
+                                    val previous = rendered[job.id]
+                                    val view = renderedSaveNotification(job, previous)
+                                    if (previous === view) continue
                                     manager.notify(durableSaveNotificationTag(job.id), DURABLE_SAVE_NOTIFICATION_ID,
                                         buildNotification(app, job, view))
                                     rendered[job.id] = view
@@ -164,11 +165,28 @@ internal class SaveNotificationRetirements {
     }
 }
 
-internal data class RenderedSaveNotification(val name: String, val phase: SavePhase, val percent: Int?, val error: String?)
+/** One exact-ID observer entry. Raw bits are only a projection cache, not display identity. */
+internal class RenderedSaveNotification(
+    val name: String,
+    val phase: SavePhase,
+    val percent: Int?,
+    val error: String?,
+    var progressBits: Int,
+)
 
 internal fun durableSaveNeedsProgressNotification(job: PendingSave): Boolean =
     !job.catalogHandoff
 
-internal fun renderedSaveNotification(job: PendingSave): RenderedSaveNotification = RenderedSaveNotification(
-    job.displayName, job.phase, job.progress?.let(CapturePolicy::savePercent)?.takeIf { it >= 0 }, job.error,
-)
+internal fun renderedSaveNotification(job: PendingSave, previous: RenderedSaveNotification? = null): RenderedSaveNotification {
+    val progress = job.progress
+    // Null and all NaNs render as indeterminate. Distinguish all other Float bits.
+    val bits = progress?.toBits() ?: 0x7fc00000
+    val percent = if (previous != null && previous.progressBits == bits) previous.percent
+        else progress?.let(CapturePolicy::savePercent)?.takeIf { it >= 0 }
+    if (previous != null && previous.name == job.displayName && previous.phase == job.phase &&
+        previous.percent == percent && previous.error == job.error) {
+        previous.progressBits = bits
+        return previous
+    }
+    return RenderedSaveNotification(job.displayName, job.phase, percent, job.error, bits)
+}

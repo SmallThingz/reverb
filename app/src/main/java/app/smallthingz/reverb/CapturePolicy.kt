@@ -172,10 +172,9 @@ internal object CapturePolicy {
         bytes: Long, frames: Long, crc: Int, generation: Long, encodedIdentity: String): ByteArray?
     // Common fields, then v3 payload proof and packed UTF-16 identity offsets.
     external fun readRetirementMarker(trimmed: String): LongArray?
-    external fun retentionMode(explicit: Boolean, code: Int, sizeComplete: Boolean, timeComplete: Boolean,
-        oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long, digest: Boolean, legacy: Boolean): Int
-    external fun retentionSource(primary: Boolean, journal: Boolean, equal: Boolean, history: Boolean, display: Boolean): Int
-    external fun retentionPublication(preferences: Boolean, current: Boolean, equal: Boolean, complete: Boolean): Int
+    external fun retentionPreferences(flags: Int, code: Int, oneTime: Long, oneSize: Long, loopTime: Long, loopSize: Long,
+        fallbackOneTime: Long, fallbackOneSize: Long, fallbackLoopTime: Long, fallbackLoopSize: Long): LongArray?
+    external fun retentionReadPlans(): ByteArray
     external fun retentionValue(size: Boolean, seconds: Long, bytes: Long, frame: Int): Long
     external fun retentionCommit(effect: java.util.function.IntPredicate): Boolean
     external fun retentionTransition(state: LongArray, event: Int, id: Long, flag: Boolean): Int
@@ -222,7 +221,6 @@ internal object CapturePolicy {
     external fun retentionAdmission(effect: java.util.function.IntPredicate): Int
     external fun saveRecoveryPlan(): ByteArray
     external fun savePercent(value: Float): Int
-    external fun saveProgressDue(forced: Boolean, now: Long, previous: Long): Boolean
     external fun orderSaves(scratch: LongArray, count: Int): Boolean
     enum class SaveStep {
         BEGIN, RESET, WRITE, PUBLISH, REPLAY, CATALOG, COMMIT, PROVE, REBIND, UNSUPPRESS,
@@ -250,7 +248,7 @@ internal object CapturePolicy {
     enum class SaveProgress { SOURCE, PCM, DRAIN, VERIFIED, RECHECK, PUBLISH, COPY, PUBLISHED, CATALOG, CLEANUP }
     external fun saveStep(previous: Int, stage: Int, signal: Int): Int
     external fun saveMaterialize(stage: Int, effect: java.util.function.IntUnaryOperator): Boolean
-    external fun saveProgress(step: Int, now: Long, previous: Long, done: Long, total: Double): Float
+    external fun saveProgressValue(step: Int, done: Long, total: Double): Float
     external fun order(rates: IntArray, preference: Int): Int
 }
 
@@ -272,7 +270,7 @@ internal object SaveRecoveryPlan {
 
 // Stable ABI for the Rust-generated Save admission and export transition table.
 internal object SavePolicy {
-    private val table = CapturePolicy.saveStates().also { check(it.size == 453) }
+    private val table = CapturePolicy.saveStates().also { check(it.size == 463) }
     fun buffered(state: Int, event: Int): Int = table[324 + state * 6 + event].toInt()
     const val RETRY = 4
     const val SAVE = 8
@@ -348,4 +346,12 @@ internal object SavePolicy {
     fun canClaimFailure(current: Boolean, claimed: Boolean): Boolean =
         publication(180 + flag(current, 1) + flag(claimed, 2)) != 0
     val retainedHandoffLimit: Int get() = table[452].toInt() and 255
+
+    fun progress(phase: CapturePolicy.SaveProgress, now: Long, previous: Long, done: Long, total: Double): Float {
+        val step = phase.ordinal
+        val delay = table[453 + step].toInt() and 255
+        // Clock age uses JVM signed wrapping subtraction, like the released kernel.
+        if (delay != 0 && now - previous < delay) return -1f
+        return CapturePolicy.saveProgressValue(step, done, total)
+    }
 }

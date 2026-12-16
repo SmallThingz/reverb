@@ -125,8 +125,22 @@ class RecorderPublicationTest {
             }
             assertEquals(expected, plan)
         }
-        assertFalse(CapturePolicy.saveProgressDue(false, 249, 100))
-        assertTrue(CapturePolicy.saveProgressDue(true, 249, 100))
-        assertTrue(CapturePolicy.saveProgressDue(false, 250, 100))
+    }
+
+    @Test fun sampledProgressUsesExactWrappingAgeButForcedMilestonesBypassIt() {
+        fun pcm(now: Long, previous: Long) =
+            SavePolicy.progress(CapturePolicy.SaveProgress.PCM, now, previous, 0, 1.0)
+        fun drain(now: Long, previous: Long) =
+            SavePolicy.progress(CapturePolicy.SaveProgress.DRAIN, now, previous, Long.MIN_VALUE, Double.NaN)
+        assertEquals(-1f, pcm(249, 100))
+        assertEquals(.10f, pcm(250, 100))
+        assertEquals(.70f, drain(249, 100))
+        assertEquals(-1f, pcm(Long.MIN_VALUE + 148, Long.MAX_VALUE))
+        assertEquals(.10f, pcm(Long.MIN_VALUE + 149, Long.MAX_VALUE))
+        assertEquals(-1f, pcm(Long.MAX_VALUE, Long.MIN_VALUE))
+        assertEquals(.10f, pcm(Long.MAX_VALUE, 0))
+        assertEquals(.70f, drain(Long.MAX_VALUE, Long.MIN_VALUE))
+        assertEquals(-1f, CapturePolicy.saveProgressValue(-1, 0, 1.0))
+        assertEquals(-1f, CapturePolicy.saveProgressValue(Int.MAX_VALUE, 0, 1.0))
     }
 }

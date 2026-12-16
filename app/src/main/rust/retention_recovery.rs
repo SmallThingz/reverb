@@ -73,80 +73,82 @@ pub unsafe extern "system" fn decode(env: Env, _: Object, input: Object, values:
     mode
 }
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionMode"]
-pub extern "system" fn preference_mode(
-    _: Env,
-    _: Object,
-    explicit: u8,
-    code: i32,
-    size: u8,
-    time: u8,
-    one_time: i64,
-    one_size: i64,
-    loop_time: i64,
-    loop_size: i64,
-    digest: u8,
-    legacy: u8,
-) -> i32 {
-    if (digest == 0 && legacy == 0)
-        || [one_time, one_size, loop_time, loop_size]
-            .iter()
-            .any(|&v| v < 0)
-    {
-        return -1;
+fn preference_fields(flags: u32, code: i32, values: [i64; 4], fallback: [i64; 4]) -> Option<[i64; 5]> {
+    const MISSING: i64 = i64::MIN;
+    let (explicit, allowed) = (flags & 1 != 0, flags & 6 != 0);
+    let (size, time) = (values[1] != MISSING && values[3] != MISSING, values[0] != MISSING && values[2] != MISSING);
+    if !allowed || values.iter().any(|&v| v != MISSING && v < 0) {
+        return None;
     }
-    match (explicit != 0, code, size != 0, time != 0) {
+    let mode = match (explicit, code, size, time) {
         (true, 0, true, _) | (false, _, true, false) => 0,
         (true, 1, _, true) | (false, _, false, true) => 1,
-        _ => -1,
+        _ => return None,
+    };
+    let [a, b, c, d] = core::array::from_fn(|i| if values[i] != MISSING { values[i] } else { fallback[i] });
+    Some([mode, a, b, c, d])
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionPreferences"]
+pub unsafe extern "system" fn preference_frame(
+    env: Env, _: Object, flags: i32, code: i32,
+    a: i64, b: i64, c: i64, d: i64, fa: i64, fb: i64, fc: i64, fd: i64,
+) -> Object {
+    let Some(row) = preference_fields(flags as u32, code, [a, b, c, d], [fa, fb, fc, fd]) else {
+        return core::ptr::null_mut();
+    };
+    let jni = &**env;
+    let result = (jni.new_long_array)(env, row.len() as i32);
+    if !result.is_null() {
+        (jni.set_long_region)(env, result, 0, row.len() as i32, row.as_ptr());
     }
+    result
 }
 
 // A disagreement with surviving history must stop operational configuration.
 // Settings may display the journal instead, but cannot authorize data loss.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionSource"]
-pub extern "system" fn source(
-    _: Env,
-    _: Object,
-    primary: u8,
-    journal: u8,
-    equal: u8,
-    history: u8,
-    display: u8,
-) -> i32 {
-    match (primary != 0, journal != 0, history != 0) {
-        (true, true, true) if equal == 0 => {
-            if display != 0 {
-                2
-            } else {
-                0
-            }
-        }
+const fn source(primary: bool, journal: bool, equal: bool, history: bool, display: bool) -> u8 {
+    match (primary, journal, history) {
+        (true, true, true) if !equal => if display { 2 } else { 0 },
         (true, _, _) => 1,
         (_, true, _) => 2,
-        (false, false, false) if display == 0 => 3,
+        (false, false, false) if !display => 3,
         _ => 0,
     }
 }
 
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionPublication"]
-pub extern "system" fn publication(
-    _: Env,
-    _: Object,
-    preferences: u8,
-    current: u8,
-    equal: u8,
-    complete: u8,
-) -> i32 {
-    if preferences == 0 {
-        3
+// journal first, then repair the preferences
+const fn publication(preferences: bool, current: bool, equal: bool, complete: bool) -> u8 {
+    if !preferences { 3 } else if current && equal && complete { 0 } else { 1 }
+}
+
+const fn read_plans() -> [u8; 24] {
+    let mut bytes = [0; 24];
+    let mut i = 0;
+    while i < 16 {
+        let first = i & 1 != 0;
+        let second = i & 2 != 0;
+        let third = i & 4 != 0;
+        if i < 8 {
+            let disagree = first && second && !third;
+            // The settings consumer accepts only preference/journal; an operational
+            // default without a history probe falls through just like no source.
+            bytes[i] = source(first, second, third, false, false)
+                | (source(first, second, third, true, false) << 2)
+                | (source(first, second, third, true, true) << 4)
+                | ((((!first && !second) || disagree) as u8) << 6)
+                | ((disagree as u8) << 7);
+        }
+        bytes[8 + i] = publication(first, second, third, i & 8 != 0);
+        i += 1;
     }
-    // journal first, then repair the preferences
-    else if current != 0 && equal != 0 && complete != 0 {
-        0
-    } else {
-        1
-    }
+    bytes
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionReadPlans"]
+pub unsafe extern "system" fn retention_read_plans(env: Env, _: Object) -> Object {
+    const PLANS: [u8; 24] = read_plans();
+    super::copy_policy(env, &PLANS)
 }
 
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_retentionValue"]

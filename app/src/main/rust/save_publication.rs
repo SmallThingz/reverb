@@ -64,7 +64,16 @@ const fn lifecycle(facts: usize) -> u8 {
 
 // Appended to the already loaded save-policy byte array; one nibble per
 // decision. No JNI per scanned row or receipt and no second JVM table.
-pub(super) const PUBLICATION_BYTES: usize = 93;
+// Stable SaveProgress ordinals. A zero delay issues a forced milestone.
+const PROGRESS_PHASES: usize = 10;
+const fn progress_delay(step: usize) -> u8 {
+    match step {
+        0 | 1 | 4 | 6 => 150,
+        _ => 0,
+    }
+}
+
+pub(super) const PUBLICATION_BYTES: usize = 93 + PROGRESS_PHASES;
 pub(super) const fn publish_policy(table: &mut [u8], base: usize) {
     let mut i = 0;
     while i < 80 + 64 + 32 + 8 {
@@ -78,15 +87,11 @@ pub(super) const fn publish_policy(table: &mut [u8], base: usize) {
         i += 1;
     }
     table[base + 92] = 128; // retain completed handoffs only, never active or failed source rows
-}
-
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgressDue"]
-pub extern "system" fn progress(_: Env, _: Object, forced: u8, now: i64, previous: i64) -> u8 {
-    due(forced != 0, now, previous) as u8
-}
-
-fn due(forced: bool, now: i64, previous: i64) -> bool {
-    forced || now.wrapping_sub(previous) >= 150
+    i = 0;
+    while i < PROGRESS_PHASES {
+        table[base + 93 + i] = progress_delay(i);
+        i += 1;
+    }
 }
 
 // Old survivors precede incoming rows; ties preserve that order. The scratch
@@ -388,22 +393,16 @@ pub unsafe extern "system" fn recover_writing(
     .unwrap_or(false) as u8
 }
 
-// Sampled counters keep the original f32 rounding. Forced milestones must
-// remain visible even when an adjacent counter update just consumed its tick.
-#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgress"]
-pub extern "system" fn save_progress(
+// Admission is projected by progress_delay in the already cached Save table.
+// This kernel is entered only for an eligible sampled or forced milestone.
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveProgressValue"]
+pub extern "system" fn save_progress_value(
     _: Env,
     _: Object,
     step: i32,
-    now: i64,
-    previous: i64,
     done: i64,
     total: f64,
 ) -> f32 {
-    let sampled = matches!(step, 0 | 1 | 4 | 6);
-    if sampled && !due(false, now, previous) {
-        return -1.;
-    }
     let fraction = || ((done as f64 / total) as f32).clamp(0., 1.);
     match step {
         0 => 0.10 * done as f32 / total as f32,

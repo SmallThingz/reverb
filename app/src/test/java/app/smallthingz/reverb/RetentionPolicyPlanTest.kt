@@ -10,7 +10,7 @@ class RetentionPolicyPlanTest {
             val current = bits and 2 != 0
             val equal = bits and 4 != 0
             val all = bits and 8 != 0
-            val plan = CapturePolicy.retentionPublication(matches, current, equal, all)
+            val plan = RetentionReadPlan.publication(matches, current, equal, all)
             assertEquals(!matches, plan and 2 != 0)
             assertEquals(!(matches && current && equal && all), plan and 1 != 0)
         }

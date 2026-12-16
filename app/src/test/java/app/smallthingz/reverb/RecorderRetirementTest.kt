@@ -126,7 +126,7 @@ class RecorderRetirementTest {
             val values = floatArrayOf(.10f * count / total, .10f + .55f * ratio, .70f, .80f,
                 .80f + .10f * count / total, .90f, .90f + .03f * ratio, .94f, .96f, .98f)
             for (step in Progress.entries) {
-                fun result(now: Long) = CapturePolicy.saveProgress(step.ordinal, now, 100, count.toLong(), total.toDouble())
+                fun result(now: Long) = SavePolicy.progress(step, now, 100, count.toLong(), total.toDouble())
                 val expected = values[step.ordinal]
                 assertEquals(expected.toRawBits(), result(250).toRawBits())
                 when (step) {
