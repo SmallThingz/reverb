@@ -24,6 +24,7 @@ internal object LibraryRouter {
     external fun route(gesture: Int, flags: Int): Int
     external fun firstRunPages(previous: Int, current: Int): Int
     external fun firstRun(state: Int, event: Int, arg: Int): Long
+    external fun firstRunDraft(event: Int, a: Int = 0, b: Int = 0, c: Int = 0, facts: Int = 0): Long
     external fun editSettings(frame: LongArray, op: Int, value: Boolean, extra: Boolean, a: Long, b: Long): Int
     external fun pendingProgress(previous: Float, sample: Float, facts: Int): Long
 

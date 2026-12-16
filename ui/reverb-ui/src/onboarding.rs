@@ -649,3 +649,70 @@ mod tests {
         assert_eq!(chrome(ready | (1 << 18)), 0);
     }
 }
+
+/// One first-run draft/back transaction plan per input or replacement.
+/// Android retains Bundle values, actual curve/location objects and pager Jobs.
+pub mod draft {
+    const RESTORE: i32 = 0;
+    const REFRESH: i32 = 1;
+    const EDIT: i32 = 2;
+    const ATTACH: i32 = 3;
+    const BACK: i32 = 4;
+
+    fn bit(value: bool, offset: u32) -> i32 {
+        (value as i32) << offset
+    }
+
+    fn valid_level(level: i32) -> bool {
+        (0..=8).contains(&level)
+    }
+
+    pub fn plan(event: i32, a: i32, b: i32, c: i32, facts: i32) -> i64 {
+        let has = |at| (facts & (1_i32 << at)) != 0;
+        match event {
+            RESTORE => {
+                // Six interop bits: two buffer switches, original output/silence,
+                // current output/silence. Old records may omit each bit separately.
+                let initial = (a & 15) | ((a & 12) << 2) | bit(a & 2 == 0, 0);
+                let received = (a >> 6) & 63;
+                let saved = (a >> 12) & 63;
+                i64::from((initial & !received) | (received & saved)
+                    | bit(valid_level(b), 6) | bit(valid_level(c), 7))
+            }
+            REFRESH => {
+                let output = has(0) == has(1);
+                let silence = has(3) == has(4);
+                let level = has(6) && a == b;
+                let curve = has(7);
+                let histogram = has(8);
+                // Effective config adopts skip-silence separately. A stored
+                // curve's enabled bit cannot invalidate the rendered draft.
+                let changed = has(11)
+                    || (output && has(0) != has(2))
+                    || (silence && has(3) != has(5))
+                    || (level && a != c)
+                    || (curve && !has(9))
+                    || (histogram && !has(10));
+                i64::from(bit(output, 0) | bit(silence, 1) | bit(level, 2) |
+                    bit(curve, 3) | bit(histogram, 4) | bit(changed, 5))
+            }
+            EDIT => i64::from(has(0) && match a {
+                0 | 1 | 3 => true,
+                2 => b == 0 || has(2),
+                4 => has(1) && valid_level(b),
+                5 => has(1),
+                _ => false,
+            }),
+            // 0: cancel late attachment, 1: replace in place, 2: move first
+            // attachment to its arrival-order position among multiple owners.
+            ATTACH if !has(0) || has(1) => 0,
+            ATTACH if has(2) && !has(3) => 2,
+            ATTACH => 1,
+            BACK => {
+                let source = a.max(0);
+                (i64::from(source) << 32) | i64::from((source - 1).max(0))
+            }
+            _ => -1,
+        }
+    }
+}

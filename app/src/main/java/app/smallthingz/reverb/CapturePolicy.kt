@@ -85,6 +85,7 @@ internal object CapturePolicy {
     external fun drainOverflow(authority: Boolean, owned: Boolean, epoch: Long, interrupted: Long,
         command: Long, currentCommand: Long, release: Long, currentRelease: Long, enabled: Boolean): Boolean
     external fun syncDue(destroying: Boolean, listening: Boolean, attached: Boolean, previous: Long, now: Long): Boolean
+    external fun durabilityInterval(): Long
     const val DROP_FOREGROUND = 1
     const val RESTORE_MIC = 2
     external fun restoreForeground(exportEnded: Boolean, timedOut: Boolean, listening: Boolean, enabled: Boolean, blocked: Boolean): Int
@@ -247,6 +248,7 @@ internal object CapturePolicy {
     const val CAN_RETIRE = 1
     const val ADOPT = 2
     const val MATERIALIZE = 4
+    external fun saveRecoveryPlan(): ByteArray
     external fun saveReceipt(owned: Boolean, retired: Boolean, same: Boolean,
         absent: Boolean, hydrated: Boolean, recovering: Boolean): Int
     enum class SaveDelivery { QUEUED, DIRECT, CLAIM }
@@ -292,6 +294,14 @@ internal fun captureReadByteCount(
     visualizationActive: Boolean,
     appUiForeground: Boolean,
 ): Int = CapturePolicy.readBytes(sampleRate, frameBytes, capacityBytes, visualizationActive, appUiForeground)
+
+// Rust-generated continuation table: no JNI or callback per recovered job.
+internal object SaveRecoveryPlan {
+    enum class Step { RECEIVED, DROP, ADOPT, PROTECT, FAIL, QUEUE, DONE }
+    private val table = CapturePolicy.saveRecoveryPlan().also { check(it.size == Step.entries.size * 2) }
+    fun next(previous: Step, result: Boolean): Step =
+        Step.entries[table[(previous.ordinal shl 1) + if (result) 1 else 0].toInt()]
+}
 
 // Stable ABI for the Rust-generated Save admission and export transition table.
 internal object SavePolicy {

@@ -15,30 +15,37 @@ internal class NativeOnboardingDraft private constructor(
 ) {
     var originalAudio: OnboardingAudioSelection = originalAudio
         private set
+    val displayedSilence: SilenceGateConfig
+        get() = silenceConfig.let { if (it.enabled == skipSilence) it else it.copy(enabled = skipSilence) }
     val selectedAudio: OnboardingAudioSelection
-        get() = OnboardingAudioSelection(outputCompression, skipSilence, compressionLevel,
-            silenceConfig.copy(enabled = skipSilence), silenceHistogram)
+        get() = OnboardingAudioSelection(outputCompression, skipSilence, compressionLevel, displayedSilence, silenceHistogram)
 
-    /** Fresh durable changes replace only fields this draft has not edited. */
-    fun refreshUntouchedAudio(fresh: OnboardingAudioSelection) {
+    /** Native plan says which payloads follow fresh settings and whether capture input changed. */
+    fun refreshUntouchedAudio(fresh: OnboardingAudioSelection, inputChanged: Boolean = false): Boolean {
         val original = originalAudio
-        val outputUntouched = outputCompression == original.outputCompressionEnabled
-        val skipUntouched = skipSilence == original.skipSilenceEnabled
-        val levelUntouched = compressionLevel == original.flacCompression
-        val curveUntouched = silenceConfig.points == original.silenceConfig?.points
-        val histogramUntouched = silenceHistogram == original.silenceHistogram
-        if (outputUntouched) outputCompression = fresh.outputCompressionEnabled
-        if (skipUntouched) skipSilence = fresh.skipSilenceEnabled
-        if (levelUntouched) compressionLevel = fresh.flacCompression ?: DEFAULT_FLAC_COMPRESSION
-        if (curveUntouched) silenceConfig = fresh.silenceConfig ?: SilenceGateConfig()
-        if (histogramUntouched) silenceHistogram = fresh.silenceHistogram
+        val curve = fresh.silenceConfig ?: SilenceGateConfig()
+        val level = fresh.flacCompression ?: DEFAULT_FLAC_COMPRESSION
+        val facts = flag(outputCompression, 1) or flag(original.outputCompressionEnabled, 2) or
+            flag(fresh.outputCompressionEnabled, 4) or flag(skipSilence, 8) or
+            flag(original.skipSilenceEnabled, 16) or flag(fresh.skipSilenceEnabled, 32) or
+            flag(original.flacCompression != null, 64) or flag(silenceConfig.points == original.silenceConfig?.points, 128) or
+            flag(silenceHistogram == original.silenceHistogram, 256) or
+            flag(silenceConfig.points == curve.points && silenceConfig.clearanceDb.toBits() == curve.clearanceDb.toBits(), 512) or
+            flag(silenceHistogram == fresh.silenceHistogram, 1024) or flag(inputChanged, 2048)
+        val plan = LibraryRouter.firstRunDraft(1, compressionLevel, original.flacCompression ?: 0, level, facts).toInt()
+        if (plan and 1 != 0) outputCompression = fresh.outputCompressionEnabled
+        if (plan and 2 != 0) skipSilence = fresh.skipSilenceEnabled
+        if (plan and 4 != 0) compressionLevel = level
+        if (plan and 8 != 0) silenceConfig = curve
+        if (plan and 16 != 0) silenceHistogram = fresh.silenceHistogram
         originalAudio = fresh.copy(
-            outputCompressionEnabled = if (outputUntouched) fresh.outputCompressionEnabled else original.outputCompressionEnabled,
-            skipSilenceEnabled = if (skipUntouched) fresh.skipSilenceEnabled else original.skipSilenceEnabled,
-            flacCompression = if (levelUntouched) fresh.flacCompression else original.flacCompression,
-            silenceConfig = if (curveUntouched) fresh.silenceConfig else original.silenceConfig,
-            silenceHistogram = if (histogramUntouched) fresh.silenceHistogram else original.silenceHistogram,
+            outputCompressionEnabled = if (plan and 1 != 0) fresh.outputCompressionEnabled else original.outputCompressionEnabled,
+            skipSilenceEnabled = if (plan and 2 != 0) fresh.skipSilenceEnabled else original.skipSilenceEnabled,
+            flacCompression = if (plan and 4 != 0) fresh.flacCompression else original.flacCompression,
+            silenceConfig = if (plan and 8 != 0) fresh.silenceConfig else original.silenceConfig,
+            silenceHistogram = if (plan and 16 != 0) fresh.silenceHistogram else original.silenceHistogram,
         )
+        return plan and 32 != 0
     }
 
     fun save(): Bundle = Bundle().apply {
@@ -72,32 +79,39 @@ internal class NativeOnboardingDraft private constructor(
         private const val CURVE = "curve"
         private const val HISTOGRAM = "histogram"
 
+        private fun flag(value: Boolean, bit: Int) = if (value) bit else 0
+
         fun restore(configuration: OnboardingConfiguration, saved: Bundle?): NativeOnboardingDraft {
-            fun value(key: String, initial: Boolean): Boolean =
-                if (saved?.containsKey(key) == true) saved.getBoolean(key) else initial
+            fun restored(key: String, bit: Int): Int =
+                if (saved?.containsKey(key) == true) (bit shl 6) or flag(saved.getBoolean(key), bit shl 12) else 0
             val audio = configuration.audio
-            val hasEditors = saved?.getInt(AUDIO_EDITOR_VERSION) == 1
-            fun level(key: String): Int = if (hasEditors && saved?.containsKey(key) == true)
-                saved.getInt(key).takeIf(::validFlacCompression) ?: (audio.flacCompression ?: DEFAULT_FLAC_COMPRESSION)
-                else audio.flacCompression ?: DEFAULT_FLAC_COMPRESSION
-            fun curve(key: String): SilenceGateConfig = (if (hasEditors) {
-                try { saved?.getString(key)?.let(::decodeSilenceGate) } catch (_: IllegalArgumentException) { null }
-            } else null) ?: audio.silenceConfig ?: SilenceGateConfig()
-            fun histogram(key: String): String? = if (hasEditors && saved?.containsKey(key) == true)
-                saved.getString(key)?.takeIf { decodeSilenceCalibrationHistogram(it) != null }
+            val switches = flag(configuration.buffers.oneShotEnabled, 1) or flag(configuration.buffers.loopingEnabled, 2) or
+                flag(audio.outputCompressionEnabled, 4) or flag(audio.skipSilenceEnabled, 8) or
+                restored(ONE_SHOT, 1) or restored(LOOPING, 2) or restored(ORIGINAL_COMPRESSION, 4) or
+                restored(ORIGINAL_SILENCE, 8) or restored(COMPRESSION, 16) or restored(SILENCE, 32)
+            val editors = saved?.takeIf { it.getInt(AUDIO_EDITOR_VERSION) == 1 }
+            fun rawLevel(key: String): Int = if (editors?.containsKey(key) == true) editors.getInt(key) else -1
+            val originalLevel = rawLevel(ORIGINAL_LEVEL)
+            val selectionLevel = rawLevel(LEVEL)
+            val plan = LibraryRouter.firstRunDraft(0, switches, originalLevel, selectionLevel).toInt()
+            val defaultLevel = audio.flacCompression ?: DEFAULT_FLAC_COMPRESSION
+            fun curve(key: String): SilenceGateConfig = try {
+                editors?.getString(key)?.let(::decodeSilenceGate)
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: audio.silenceConfig ?: SilenceGateConfig()
+            fun histogram(key: String): String? = if (editors?.containsKey(key) == true)
+                editors.getString(key)?.takeIf { decodeSilenceCalibrationHistogram(it) != null }
                 else audio.silenceHistogram
             return NativeOnboardingDraft(
-                oneShotEnabled = value(ONE_SHOT,
-                    configuration.buffers.oneShotEnabled || !configuration.buffers.loopingEnabled),
-                loopingEnabled = value(LOOPING, configuration.buffers.loopingEnabled),
-                originalAudio = restoreOnboardingAudioSelection(configuration.audio, OnboardingAudioSelection(
-                    value(ORIGINAL_COMPRESSION, configuration.audio.outputCompressionEnabled),
-                    value(ORIGINAL_SILENCE, configuration.audio.skipSilenceEnabled),
-                )).copy(flacCompression = level(ORIGINAL_LEVEL), silenceConfig = curve(ORIGINAL_CURVE),
-                    silenceHistogram = histogram(ORIGINAL_HISTOGRAM)),
-                outputCompression = value(COMPRESSION, configuration.audio.outputCompressionEnabled),
-                skipSilence = value(SILENCE, configuration.audio.skipSilenceEnabled),
-                compressionLevel = level(LEVEL),
+                oneShotEnabled = plan and 1 != 0,
+                loopingEnabled = plan and 2 != 0,
+                originalAudio = OnboardingAudioSelection(plan and 4 != 0, plan and 8 != 0,
+                    if (plan and 64 != 0) originalLevel else defaultLevel, curve(ORIGINAL_CURVE),
+                    histogram(ORIGINAL_HISTOGRAM)),
+                outputCompression = plan and 16 != 0,
+                skipSilence = plan and 32 != 0,
+                compressionLevel = if (plan and 128 != 0) selectionLevel else defaultLevel,
                 silenceConfig = curve(CURVE),
                 silenceHistogram = histogram(HISTOGRAM),
             )

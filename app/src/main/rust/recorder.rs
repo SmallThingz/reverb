@@ -207,6 +207,13 @@ pub extern "system" fn drain_overflow(
         && (command != current_command || release != current_release || enabled == 0)) as u8
 }
 
+const DURABILITY_INTERVAL_NANOS: i64 = 1_000_000_000;
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_durabilityInterval"]
+pub extern "system" fn durability_interval(_: Env, _: Object) -> i64 {
+    DURABILITY_INTERVAL_NANOS
+}
+
 // Never enqueue more than once per second. The host still owns the in-flight CAS,
 // including rollback on dispatch rejection. nanoTime is signed and may wrap.
 #[export_name = "Java_app_smallthingz_reverb_CapturePolicy_syncDue"]
@@ -222,7 +229,7 @@ pub extern "system" fn sync_due(
     (destroying == 0
         && listening != 0
         && attached != 0
-        && (previous == 0 || now.wrapping_sub(previous) >= 1_000_000_000)) as u8
+        && (previous == 0 || now.wrapping_sub(previous) >= DURABILITY_INTERVAL_NANOS)) as u8
 }
 
 // A timed-out export must drop its foreground claim. Clear has no such claim;

@@ -2465,57 +2465,92 @@ open class ReverbService : Service() {
     }
 
     private fun scheduleDurableSaveRecovery(allowForegroundRetry: Boolean = false) {
-        val accepted = synchronized(exportStateLock) {
+        synchronized(exportStateLock) {
             if (allowForegroundRetry) allowDurableForegroundRetryLocked()
-            if (saveAdmissionLocked() and SavePolicy.RECOVER == 0) false
-            else { durableRecoveryQueued = true; true }
+            if (saveAdmissionLocked() and SavePolicy.RECOVER == 0) return
+            durableRecoveryQueued = true
         }
-        if (!accepted) return
-        val generation = durableWorkGeneration.get()
-        fun finishRecovery() {
-            synchronized(exportStateLock) { durableRecoveryQueued = false }
-            refreshForegroundAfterWork(exportEnded = true)
-        }
+        val work = DurableRecoveryWork(durableWorkGeneration.get())
         try {
-            durableSaveAdmissionExecutor.execute {
-                try {
-                    // Admission and recovery share this executor, so no new job ID from
-                    // this Service can appear between the snapshot and the journal scan.
-                    val ownedJobIds = synchronized(exportStateLock) {
-                        durableSaveOwners.values.mapNotNullTo(LinkedHashSet()) { it.jobId }
-                    }
-                    val scan = durableSaveCoordinator.scanForRecovery(ownedJobIds)
-                    mainHandler.post {
-                        try {
-                            if (SavePolicy.rejection(serviceDestroying, foregroundServiceTimedOut,
-                                    generation != durableWorkGeneration.get()) != 0) {
-                                DurableSaveJobs.recoveryHandoffDropped(scan)
-                                return@post
-                            }
-                            val owners = synchronized(exportStateLock) {
-                                val currentIds = durableSaveOwners.values.mapNotNullTo(LinkedHashSet()) { it.jobId }
-                                DurableSaveJobs.adoptRecovery(scan, currentIds).map { handle ->
-                                    DurableSaveOwner(nextExportTokenId.getAndIncrement(), NotifyFileReceiver(applicationContext), generation, handle.id, handle.publication)
-                                        .also { durableSaveOwners[it.id] = it }
-                                }
-                            }
-                            if (owners.isEmpty()) return@post
-                            val lifetimeFailure = protectDurableSaveLifetime(generation).failure
-                            if (lifetimeFailure != null) {
-                                owners.forEach { failDurableSaveOwner(it, lifetimeFailure) }
-                            } else owners.forEach(::queueDurableMaterialization)
-                        } finally {
-                            finishRecovery()
-                        }
-                    }
-                } catch (error: Exception) {
-                    Log.w(TAG, "Unable to recover durable saves", error)
-                    mainHandler.post { finishRecovery() }
-                }
-            }
+            durableSaveAdmissionExecutor.execute(work)
         } catch (error: RejectedExecutionException) {
-            finishRecovery()
+            finishSaveRecovery()
             Log.w(TAG, "Save recovery admission closed", error)
+        }
+    }
+
+    private fun finishSaveRecovery() {
+        synchronized(exportStateLock) { durableRecoveryQueued = false }
+        refreshForegroundAfterWork(exportEnded = true)
+    }
+
+    private fun ownedSaveJobIdsLocked(): Set<String> =
+        durableSaveOwners.values.mapNotNullTo(LinkedHashSet()) { it.jobId }
+
+    /** The successful scan and its main delivery share one allocation. The
+     * executor and Handler publish state across their existing FIFO boundary. */
+    private inner class DurableRecoveryWork(private val generation: Long) : Runnable {
+        private var scanned: DurableSaveRecoveryScan? = null
+
+        override fun run() {
+            val ready = scanned
+            if (ready != null) {
+                try { adopt(ready) } finally { finishSaveRecovery() }
+                return
+            }
+            try {
+                // Admission and recovery share this executor, so no job from
+                // this Service can appear between the snapshot and the scan.
+                val owned = synchronized(exportStateLock) { ownedSaveJobIdsLocked() }
+                scanned = durableSaveCoordinator.scanForRecovery(owned)
+                mainHandler.post(this)
+            } catch (error: Exception) {
+                Log.w(TAG, "Unable to recover durable saves", error)
+                mainHandler.post { finishSaveRecovery() }
+            }
+        }
+
+        private fun adopt(scan: DurableSaveRecoveryScan) {
+            var next = SaveRecoveryPlan.next(SaveRecoveryPlan.Step.RECEIVED,
+                SavePolicy.rejection(serviceDestroying, foregroundServiceTimedOut,
+                    generation != durableWorkGeneration.get()) == 0)
+            var owners: List<DurableSaveOwner> = emptyList()
+            var failure: Exception? = null
+            while (true) {
+                val result = when (next) {
+                    SaveRecoveryPlan.Step.DROP -> {
+                        DurableSaveJobs.recoveryHandoffDropped(scan)
+                        return
+                    }
+                    SaveRecoveryPlan.Step.ADOPT -> {
+                        owners = synchronized(exportStateLock) {
+                            // Main may follow a newer admission. Sample IDs
+                            // here and adopt the exact receipts under this lock.
+                            DurableSaveJobs.adoptRecovery(scan, ownedSaveJobIdsLocked()).map { handle ->
+                                DurableSaveOwner(nextExportTokenId.getAndIncrement(), NotifyFileReceiver(applicationContext),
+                                    generation, handle.id, handle.publication).also { durableSaveOwners[it.id] = it }
+                            }
+                        }
+                        owners.isNotEmpty()
+                    }
+                    SaveRecoveryPlan.Step.PROTECT -> {
+                        failure = protectDurableSaveLifetime(generation).failure
+                        failure != null
+                    }
+                    SaveRecoveryPlan.Step.FAIL -> {
+                        val error = checkNotNull(failure)
+                        owners.forEach { failDurableSaveOwner(it, error) }
+                        return
+                    }
+                    SaveRecoveryPlan.Step.QUEUE -> {
+                        owners.forEach(::queueDurableMaterialization)
+                        return
+                    }
+                    SaveRecoveryPlan.Step.DONE -> return
+                    SaveRecoveryPlan.Step.RECEIVED -> error("Invalid durable recovery step")
+                }
+                next = SaveRecoveryPlan.next(next, result)
+            }
         }
     }
 
@@ -3593,6 +3628,9 @@ open class ReverbService : Service() {
         scheduleRetentionMaintenanceIfNeeded()
     }
 
+    // Audio-looper only. Fetch the immutable Rust cadence once, not in the service constructor.
+    private var durabilityIntervalNanos = 0L
+
     private val durabilitySyncTask = Runnable {
         try {
             syncDirtyAudioPayloads()
@@ -3603,8 +3641,19 @@ open class ReverbService : Service() {
 
     private fun requestDurabilitySyncIfDue(nowNanos: Long = System.nanoTime()) {
         check(audioHandler.looper == Looper.myLooper())
-        if (!CapturePolicy.syncDue(serviceDestroying, state == STATE_LISTENING, audioRecord != null,
-                lastDurabilitySyncRequestNanos, nowNanos)) return
+        val destroying = serviceDestroying
+        val listening = state == STATE_LISTENING
+        val attached = audioRecord != null
+        val previous = lastDurabilitySyncRequestNanos
+        var interval = durabilityIntervalNanos
+        if (interval == 0L) {
+            interval = CapturePolicy.durabilityInterval()
+            durabilityIntervalNanos = interval
+        }
+        // Reject only clearly early packets. A due packet reaches exactly the old native
+        // admission and direct CAS/stamp/executor path, including nanoTime wrap.
+        if (previous != 0L && nowNanos - previous < interval) return
+        if (!CapturePolicy.syncDue(destroying, listening, attached, previous, nowNanos)) return
         if (!durabilitySyncInFlight.compareAndSet(false, true)) return
         lastDurabilitySyncRequestNanos = nowNanos
         try {

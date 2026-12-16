@@ -484,3 +484,81 @@ mod notice_tests {
         run(1, false, &[8, 9, 10], &[8, 9, 10, 11]);
     }
 }
+
+// Main revalidates the scan's generation before adopting any receipts,
+// and grants foreground lifetime once for the whole batch. Kotlin retains
+// both Handler/Executor admission boundaries and the terminal finally.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum RecoveryStep {
+    Received,
+    Drop,
+    Adopt,
+    Protect,
+    Fail,
+    Queue,
+    Done,
+}
+
+const fn recovery_step(previous: u8, accepted: bool) -> RecoveryStep {
+    use RecoveryStep::*;
+    match (previous, accepted) {
+        (x, false) if x == Received as u8 => Drop,
+        (x, true) if x == Received as u8 => Adopt,
+        (x, true) if x == Adopt as u8 => Protect,
+        (x, true) if x == Protect as u8 => Fail,
+        (x, false) if x == Protect as u8 => Queue,
+        _ => Done,
+    }
+}
+
+const fn recovery_table() -> [u8; 14] {
+    let mut table = [0; 14];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = recovery_step((i / 2) as u8, i & 1 != 0) as u8;
+        i += 1;
+    }
+    table
+}
+
+#[export_name = "Java_app_smallthingz_reverb_CapturePolicy_saveRecoveryPlan"]
+unsafe extern "system" fn save_recovery_plan(env: Env, _: Object) -> Object {
+    static TABLE: [u8; 14] = recovery_table();
+    super::copy_policy(env, &TABLE)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_does_not_adopt_stale_or_enqueue_unprotected_receipts() {
+        let table = recovery_table();
+        let next = |phase: usize, result| usize::from(table[phase * 2 + usize::from(result)]);
+        for current in [false, true] {
+            for has_jobs in [false, true] {
+                for failure in [false, true] {
+                    let mut actual = Vec::new();
+                    let mut phase = next(0, current);
+                    loop {
+                        actual.push(phase);
+                        phase = match phase {
+                            2 => next(phase, has_jobs),
+                            3 => next(phase, failure),
+                            _ => break,
+                        };
+                    }
+                    let expected = if !current { vec![1] }
+                        else if !has_jobs { vec![2, 6] }
+                        else { vec![2, 3, if failure { 4 } else { 5 }] };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        for event in [1, 4, 5, 6] {
+            assert_eq!(next(event, true), 6);
+            assert_eq!(next(event, false), 6);
+        }
+    }
+}

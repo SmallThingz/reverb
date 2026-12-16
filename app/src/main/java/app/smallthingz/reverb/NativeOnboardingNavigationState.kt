@@ -9,17 +9,24 @@ internal class NativeOnboardingNavigationState {
     fun begin(): Any = Any().also { pending[it] = null }
 
     fun attachCancellation(owner: Any, cancel: () -> Unit) {
-        if (owner !in pending || predictiveBackTarget != null) return cancel()
-        // Preserve attachment order when launches complete or reenter out of order.
-        if (pending.size > 1 && pending[owner] == null) pending.remove(owner)
+        val attached = pending[owner] != null
+        val facts = (if (attached || owner in pending) 1 else 0) or
+            (if (predictiveBackTarget != null) 2 else 0) or
+            (if (pending.size > 1) 4 else 0) or (if (attached) 8 else 0)
+        when (LibraryRouter.firstRunDraft(3, facts = facts).toInt()) {
+            0 -> return cancel()
+            1 -> Unit
+            2 -> pending.remove(owner)
+            else -> error("Unknown first-run attachment plan")
+        }
         pending[owner] = cancel
     }
 
     fun complete(owner: Any) { pending.remove(owner) }
 
     fun beginPredictiveBack(sourcePage: Int): OnboardingBackTarget {
-        val source = sourcePage.coerceAtLeast(0)
-        val target = OnboardingBackTarget(source, (source - 1).coerceAtLeast(0))
+        val pages = LibraryRouter.firstRunDraft(4, sourcePage)
+        val target = OnboardingBackTarget((pages shr 32).toInt(), pages.toInt())
         predictiveBackTarget = target
         // Completion may synchronously remove its cancellation callback; iterate an owned snapshot.
         pending.values.filterNotNull().forEach { it() }

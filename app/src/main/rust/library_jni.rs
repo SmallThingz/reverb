@@ -166,3 +166,6 @@ route!(Java_app_smallthingz_reverb_LibraryRouter_quickTileCapacity(matches: u8, 
 route!(Java_app_smallthingz_reverb_LibraryRouter_quickTileFresh(seconds: i32, maximum: i32, retained: f64, prior_maximum: i32,
     prior_retained: f64, facts: i32) -> i64,
     reverb_ui::quick_tiles::creation::fresh(seconds, maximum, retained, prior_maximum, prior_retained, facts));
+
+route!(Java_app_smallthingz_reverb_LibraryRouter_firstRunDraft(event: i32, a: i32, b: i32, c: i32, facts: i32) -> i64,
+    reverb_ui::onboarding::draft::plan(event, a, b, c, facts));

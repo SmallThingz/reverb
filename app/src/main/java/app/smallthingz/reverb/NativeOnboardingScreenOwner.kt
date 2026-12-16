@@ -173,8 +173,7 @@ internal class NativeOnboardingScreenOwner(
     private val calibration get() = calibrationBinding.controller
     private val silenceActions = object : SettingsSilenceActions {
         override fun configChanged(config: SilenceGateConfig) {
-            if (!allowed(64)) return
-            edit {
+            edit(EDIT_CURVE) {
                 silenceConfig = config
                 skipSilence = config.enabled
                 configuration = configuration?.copy(silenceValid = true)
@@ -208,16 +207,12 @@ internal class NativeOnboardingScreenOwner(
     /** Same callbacks used by every ordinary page; predictive-preview pages use empty callbacks. */
     val actions = OnboardingPageActions(
         requestPermission = ::requestPermission,
-        oneShotChanged = { selected -> edit { oneShotEnabled = selected } },
-        loopingChanged = { selected -> edit { loopingEnabled = selected } },
-        compressionChanged = { selected ->
-            if (!selected || configuration?.compressionAvailable == true) edit { outputCompression = selected }
-        },
-        skipSilenceChanged = { selected -> edit { skipSilence = selected } },
+        oneShotChanged = { selected -> edit(EDIT_ONESHOT) { oneShotEnabled = selected } },
+        loopingChanged = { selected -> edit(EDIT_LOOP) { loopingEnabled = selected } },
+        compressionChanged = { selected -> edit(EDIT_OUTPUT, flag(selected, 1)) { outputCompression = selected } },
+        skipSilenceChanged = { selected -> edit(EDIT_SILENCE) { skipSilence = selected } },
         pageChanged = ::pageChanged,
-        compressionLevelChanged = { level ->
-            if (allowed(64) && validFlacCompression(level)) edit { compressionLevel = level }
-        },
+        compressionLevelChanged = { level -> edit(EDIT_LEVEL, level) { compressionLevel = level } },
         silenceActions = silenceActions,
     )
 
@@ -404,9 +399,6 @@ internal class NativeOnboardingScreenOwner(
         ).also { lastPermissions = it; lastGrants = grants }
     }
 
-    private val NativeOnboardingDraft.displayedSilence: SilenceGateConfig
-        get() = silenceConfig.let { if (it.enabled == skipSilence) it else it.copy(enabled = skipSilence) }
-
     private fun requestPermission(permission: OnboardingPermission) {
         if (!allowed(4) || configuration == null) return
         if (permissionSequence.claimManual(permission, permissionStatus(),
@@ -537,11 +529,10 @@ internal class NativeOnboardingScreenOwner(
                         val loaded = configuration
                         val current = draft
                         if (!closed && showingOnboarding && loaded != null && current != null) {
-                            val before = current.selectedAudio
-                            current.refreshUntouchedAudio(fresh.audio)
+                            val invalidateSample = current.refreshUntouchedAudio(fresh.audio, loaded.input != fresh.input)
                             configuration = loaded.copy(input = fresh.input, audio = fresh.audio,
                                 compressionAvailable = fresh.compressionAvailable, silenceValid = fresh.silenceValid)
-                            if (loaded.input != fresh.input || before != current.selectedAudio) {
+                            if (invalidateSample) {
                                 editRevision++
                                 calibration.cancel(clearMeasurement = true)
                             }
@@ -561,9 +552,10 @@ internal class NativeOnboardingScreenOwner(
         }
     }
 
-    private inline fun edit(update: NativeOnboardingDraft.() -> Unit) {
-        if (!allowed(32)) return
+    private inline fun edit(kind: Int, value: Int = 0, update: NativeOnboardingDraft.() -> Unit) {
         val current = draft ?: return
+        val facts = flag(allowed(32), 1) or flag(allowed(64), 2) or flag(configuration?.compressionAvailable == true, 4)
+        if (LibraryRouter.firstRunDraft(2, kind, value, facts = facts) != 1L) return
         if (calibration.running) calibration.cancel()
         current.update()
         editRevision++
@@ -639,6 +631,14 @@ internal class NativeOnboardingScreenOwner(
     }
 
     private companion object {
+        // First-run draft edit action codes, not pager or permission events.
+        const val EDIT_ONESHOT = 0
+        const val EDIT_LOOP = 1
+        const val EDIT_OUTPUT = 2
+        const val EDIT_SILENCE = 3
+        const val EDIT_LEVEL = 4
+        const val EDIT_CURVE = 5
+
         // ui/reverb-ui/src/onboarding.rs: owner transition ABI.
         const val FIRST_RUN = 1 shl 14
         const val FINISHING = 1 shl 15
