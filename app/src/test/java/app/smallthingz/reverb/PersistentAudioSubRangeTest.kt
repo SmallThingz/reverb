@@ -387,6 +387,111 @@ class PersistentAudioSubRangeTest {
     }
 
     @Test
+    fun contiguousHalosAcrossUnsignedWrapKeepTheirOrderAndIndependentPins() = withRoot { root ->
+        PersistentAudioChunkStore(root, directorySync = {}).use { store ->
+            val source = contiguousHaloFixture()
+            val parent = newLease(store, source)
+            val at = 140
+            val child = requireNotNull(parent.acquireSubRange(source[at].timelineStartSeconds, source[at].timelineEndSeconds))
+            try {
+                assertEquals(listOf(source[at].record.id), child.segmentsForTest().map { it.record.id })
+                val leading = child.contextForTest("leadingContext")
+                val trailing = child.contextForTest("trailingContext")
+                assertEquals(source.subList(at - 133, at).map { it.record.id }, leading.map { it.record.id })
+                assertEquals(source.subList(at + 1, at + 134).map { it.record.id }, trailing.map { it.record.id })
+                assertEquals(27L, leading.first().startFrame)
+                assertEquals(4L, leading.first().frameCount)
+                assertEquals(0L, trailing.last().startFrame)
+                assertEquals(4L, trailing.last().frameCount)
+                assertEquals(4096L, leading.sumOf { it.frameCount })
+                assertEquals(4096L, trailing.sumOf { it.frameCount })
+                assertTrue((leading + trailing).all { it.timelineStartFrame == -1L && it.timelineEndSeconds == 0.0 })
+                parent.close()
+                assertEquals(source.indices.map { if (it in at - 133..at + 133) 1 else 0 }, source.map { it.record.refCount })
+            } finally {
+                child.close()
+                parent.close()
+            }
+            assertTrue(source.all { it.record.refCount == 0 })
+        }
+    }
+
+    @Test
+    fun rightHaloCancellationReleasesSelectedAndAllPreviouslyCommittedLeftBatches() = withRoot { root ->
+        PersistentAudioChunkStore(root, directorySync = {}).use { store ->
+            val source = contiguousHaloFixture()
+            newLease(store, source).use { parent ->
+                var checks = 0
+                val rejection = InterruptedIOException("right halo revoked")
+                val observed = assertThrows(InterruptedIOException::class.java) {
+                    withPcmConversionAdmission({ if (++checks == 3) throw rejection }) {
+                        val at = source[140]
+                        parent.acquireSubRange(at.timelineStartSeconds, at.timelineEndSeconds)
+                    }
+                }
+                assertSame(rejection, observed)
+                assertEquals(3, checks) // initial admission, left start, right start
+                assertTrue(source.all { it.record.refCount == 1 })
+            }
+            assertTrue(source.all { it.record.refCount == 0 })
+        }
+    }
+
+    @Test
+    fun reentrantAdmissionDoesNotOverwriteOuterHaloScratch() = withRoot { root ->
+        PersistentAudioChunkStore(root, directorySync = {}).use { store ->
+            val source = contiguousHaloFixture()
+            newLease(store, source).use { parent ->
+                var checks = 0
+                var reentered = false
+                withPcmConversionAdmission({
+                    if (++checks == 2) {
+                        val nestedAt = 80
+                        val nested = source[nestedAt]
+                        requireNotNull(parent.acquireSubRange(nested.timelineStartSeconds, nested.timelineEndSeconds)).use {
+                            assertSame(nested.record, it.segmentsForTest().single().record)
+                        }
+                        reentered = true
+                    }
+                }) {
+                    val outerAt = 140
+                    val outer = source[outerAt]
+                    requireNotNull(parent.acquireSubRange(outer.timelineStartSeconds, outer.timelineEndSeconds)).use {
+                        assertSame(outer.record, it.segmentsForTest().single().record)
+                        assertEquals(source[outerAt - 133].record.id, it.contextForTest("leadingContext").first().record.id)
+                        assertEquals(source[outerAt + 133].record.id, it.contextForTest("trailingContext").last().record.id)
+                    }
+                }
+                assertTrue(reentered)
+                assertTrue(source.all { it.record.refCount == 1 })
+            }
+            assertTrue(source.all { it.record.refCount == 0 })
+        }
+    }
+
+    private fun contiguousHaloFixture(): List<PersistentAudioChunkStore.Segment> = List(280) { i ->
+        val frames = 31L
+        val first = frames * i
+        val id = UInt.MAX_VALUE - 140u + i.toUInt()
+        val record = PersistentAudioChunkStore.ChunkRecord(
+            id = id, file = File("unused-halo-$id"), state = PersistentAudioChunkStore.ChunkState.FINALIZED,
+            createdAtMillis = 1000L + i, payloadBytes = 2 * frames, sampleFrames = frames, sampleRate = 8192,
+            channelCount = 1, sampleFormat = PcmSampleFormat.PCM_16, payloadChecksum = i, headerGeneration = 1L,
+            payloadOffsetBytes = 128L, refCount = 1, continuesPreviousChunk = i > 0,
+        )
+        PersistentAudioChunkStore.Segment(
+            record, 0L, frames, 128L, record.payloadBytes, record.payloadChecksum,
+            first / 8192.0, (first + frames) / 8192.0, timelineStartFrame = first,
+        )
+    }
+
+    private fun PersistentAudioChunkStore.RangeLease.contextForTest(fieldName: String): List<PersistentAudioChunkStore.Segment> {
+        val field = javaClass.getDeclaredField(fieldName).apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        return field.get(this) as List<PersistentAudioChunkStore.Segment>
+    }
+
+    @Test
     fun invalidAndEmptyWindowsDoNotAcquireOwnership() {
         val source = metadataSegments(2)
         PersistentAudioChunkStore(File("build/tmp/subrange-unused"), directorySync = {}).use { store ->

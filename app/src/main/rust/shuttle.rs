@@ -142,6 +142,7 @@ mod provider_identity;
 mod utf16;
 mod quick_tiles;
 mod capture_writer_jni;
+mod range_lease;
 mod index_stream;
 mod retirement;
 mod store_boundary;

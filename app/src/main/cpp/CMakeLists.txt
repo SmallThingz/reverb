@@ -32,6 +32,7 @@ set_property(TARGET reverb_file_move APPEND PROPERTY LINK_DEPENDS "${jni_map}")
 target_compile_options(reverb_file_move PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/jni_layout.h")
 set(cargo_dir "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(lib "${cargo_dir}/${triple}/release/libreverb_shuttle.a")
+set(rust_depfile "${cargo_dir}/${triple}/release/libreverb_shuttle.d")
 # RISC-V Android is Tier 3. Build core from the same pinned compiler for every ABI.
 add_custom_command(OUTPUT "${lib}"
     COMMAND "${CMAKE_COMMAND}" -E env RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true
@@ -39,50 +40,11 @@ add_custom_command(OUTPUT "${lib}"
         "${RUSTUP}" run nightly-2025-09-18 cargo build --frozen -Zbuild-std=core
         --release --target "${triple}" --target-dir "${cargo_dir}"
     WORKING_DIRECTORY "${src}"
-    DEPENDS "${src}/visualization.rs" "${src}/visualization_ffi.rs" "${src}/Cargo.toml" "${src}/Cargo.lock" "${src}/shuttle.rs" "${src}/library.rs"
-        "${src}/recorder.rs"
-        "${src}/silence.rs"
-        "${src}/gate_packet.rs"
-        "${src}/retention_scheduler.rs"
-        "${src}/retention_recovery.rs"
-        "${src}/sample_window.rs" "${src}/boot_receiver.rs" "${src}/recording_open.rs"
-        "${src}/input_observation.rs"
-        "${src}/clear_work.rs"
-        "${src}/save_publication.rs"
-        "${src}/capture_policy.rs" "${src}/playback.rs"
-        "${src}/consent.rs"
-        "${src}/deletion_wire.rs"
-        "${src}/journal_wire.rs"
-        "${src}/receipts.rs"
-        "${src}/receipts/settlement.rs"
-        "${src}/receipts/selection.rs"
-        "${src}/catalog.rs"
-        "${src}/service_command.rs"
-        "${src}/capture_mailbox.rs"
-        "${src}/capture_ring_jni.rs" "${src}/../../../../native/capture/ring.rs"
-        "${src}/capture_writer.rs" "${src}/capture_writer_jni.rs"
-        "${src}/index_stream.rs" "${src}/timeline.rs" "${src}/retirement.rs"
-        "${src}/store_boundary.rs"
-        "${src}/save_manifest.rs" "${src}/pcm_reference.rs" "${src}/recording_name.rs"
-        "${src}/recording_path.rs"
-        "${src}/incident_marker.rs"
-        "${src}/incident_plan.rs"
-        "${src}/incident_history.rs"
-        "${src}/cleanup_replay.rs"
-        "${src}/provider_identity.rs"
-        "${src}/utf16.rs" "${src}/quick_tiles.rs"
-        "${src}/no_replace.rs"
-        "${src}/flac.rs"
-        "${src}/wav.rs" "${src}/wav_jni.rs" "${src}/jni.rs" "${src}/library_jni.rs"
-        "${src}/pcm.rs" "${src}/pcm_jni.rs"
-        "${src}/shuttle_jni.rs"
-        "${src}/grain.rs"
-        "${src}/phase.rs"
-        "${ui}/Cargo.toml" "${ui}/src/lib.rs" "${ui}/src/onboarding.rs"
-        "${ui}/src/quick_tiles.rs" "${ui}/src/layout.rs"
-        "${ui}/src/incidents.rs" "${ui}/src/gesture.rs" "${ui}/src/layers.rs" "${ui}/src/seek.rs" "${ui}/src/range.rs"
-        "${ui}/src/curve.rs" "${ui}/src/retention.rs" "${ui}/src/home.rs"
-        "${ui}/src/library_rows.rs" "${src}/waveform.rs" VERBATIM)
+    DEPENDS "${src}/Cargo.toml" "${src}/Cargo.lock" "${ui}/Cargo.toml"
+    # Cargo lists the actual Rust imports for this target, including path crates
+    # and modules outside the Android source directory.
+    DEPFILE "${rust_depfile}"
+    VERBATIM)
 add_custom_target(build_rust_shuttle DEPENDS "${lib}")
 add_dependencies(reverb_file_move build_rust_shuttle)
 target_link_libraries(reverb_file_move PRIVATE "${lib}")

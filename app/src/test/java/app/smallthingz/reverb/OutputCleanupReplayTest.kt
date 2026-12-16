@@ -132,6 +132,50 @@ class OutputCleanupReplayTest {
             }
     }
 
+    @Test fun batchRetiresOnlyTheExactPreviousRowAndKeepsUnprovenEntries() {
+        val trace = mutableListOf<Step>()
+        var row = -1
+        val records = listOf(4, 7, 5, 0)
+        val retired = mutableListOf<Int>()
+        assertEquals(true, OutputCleanupReplay.journal {
+            val op = Step.entries[it]
+            trace += op
+            when (op) {
+                ADVANCE, ADVANCE_RETIRING -> {
+                    if (op == ADVANCE_RETIRING) retired += row
+                    records[++row]
+                }
+                CLAIM -> 1 // A held FILE claim stays suppressed.
+                OBSERVE -> 1
+                CONFIRM_MISSING -> 1
+                else -> error("Unexpected cleanup effect")
+            }
+        })
+        assertEquals(listOf(0, 2), retired)
+        assertEquals(listOf(ADVANCE, OBSERVE, ADVANCE_RETIRING, CLAIM,
+            ADVANCE, OBSERVE, CONFIRM_MISSING, ADVANCE_RETIRING), trace)
+    }
+
+    @Test fun batchDoesNotAdvanceAfterAThrownEffectOrImpossibleAdmission() {
+        val original = IllegalStateException("rows interrupted")
+        val trace = mutableListOf<Step>()
+        assertSame(original, assertThrows(IllegalStateException::class.java) {
+            OutputCleanupReplay.journal {
+                val op = Step.entries[it]
+                trace += op
+                if (op == OBSERVE) throw original
+                4
+            }
+        })
+        assertEquals(listOf(ADVANCE, OBSERVE), trace)
+        trace.clear()
+        assertEquals(false, OutputCleanupReplay.journal {
+            trace += Step.entries[it]
+            6 // A provider is never admitted as a FILE claim.
+        })
+        assertEquals(listOf(ADVANCE), trace)
+    }
+
     @Test fun platformExceptionDoesNotTurnIntoAnAuthorization() {
         val original = IllegalStateException("observer failed")
         val trace = mutableListOf<Step>()

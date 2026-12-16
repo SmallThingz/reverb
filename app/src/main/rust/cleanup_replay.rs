@@ -17,6 +17,8 @@ enum Step {
     ReplayClaim,
     SourceState,
     SourceChanged,
+    Advance,
+    AdvanceRetiring,
 }
 
 fn may_retire(file: bool, claim: bool, effect: impl Fn(Step) -> Option<i32>) -> Option<bool> {
@@ -37,6 +39,25 @@ fn may_retire(file: bool, claim: bool, effect: impl Fn(Step) -> Option<i32>) -> 
         0 => Some(effect(Delete)? == 1),
         1 => Some(!file || effect(ConfirmParent)? == 1),
         _ => Some(false),
+    }
+}
+
+// The host advances one snapshot cursor. Advancing releases the previous
+// row before acquiring another, and only AdvanceRetiring may commit removal
+// of its exact raw receipt. Pending platform exceptions stop before advance;
+// the host's outer finally must release any owned FILE row without retiring it.
+fn replay_journal(effect: impl Fn(Step) -> Option<i32>) -> Option<bool> {
+    use Step::*;
+    let mut retired = false;
+    loop {
+        let (file, claim) = match effect(if retired { AdvanceRetiring } else { Advance })? {
+            0 => return Some(true),
+            4 => (false, false),
+            5 => (true, false),
+            7 => (true, true),
+            _ => return Some(false),
+        };
+        retired = may_retire(file, claim, &effect)?;
     }
 }
 
@@ -118,6 +139,7 @@ unsafe extern "system" fn Java_app_smallthingz_reverb_OutputCleanupReplay_route(
         0 if matches!(state, 0 | 1) => may_retire(allowed, state == 1, effect),
         1 if matches!(state, 0 | 1) => suppress(allowed, state == 1, effect),
         2 => settle_file(allowed, state, effect),
+        3 if !allowed && state == 0 => replay_journal(effect),
         _ => None,
     };
     u8::from(result.unwrap_or(false))

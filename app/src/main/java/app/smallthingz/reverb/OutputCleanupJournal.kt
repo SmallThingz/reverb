@@ -455,20 +455,22 @@ internal inline fun runOutputCleanupFailClosed(block: () -> Boolean): Boolean =
 // Busy callers leave the durable owner intact; no completed IDs are retained.
 private val activeFileCleanups = mutableSetOf<String>()
 
-private inline fun withCleanupOwner(
-    context: Context, type: RecordingStorageType, id: String, replayRaw: String? = null, block: () -> Boolean,
-): Boolean {
-    if (type != RecordingStorageType.FILE) return block()
+private fun acquireFileCleanupOwner(id: String): String? {
     val path = File(id).absolutePath
-    if (!synchronized(activeFileCleanups) { activeFileCleanups.add(path) }) return false
+    return path.takeIf { synchronized(activeFileCleanups) { activeFileCleanups.add(path) } }
+}
+
+private fun releaseFileCleanupOwner(path: String) {
+    synchronized(activeFileCleanups) { activeFileCleanups.remove(path) }
+}
+
+private inline fun withCleanupOwner(type: RecordingStorageType, id: String, block: () -> Boolean): Boolean {
+    if (type != RecordingStorageType.FILE) return block()
+    val path = acquireFileCleanupOwner(id) ?: return false
     try {
-        // A completed direct cancellation may have retired this exact row after the Library scan.
-        if (replayRaw != null && synchronized(outputCleanupJournalLock) {
-                replayRaw !in pendingOutputCleanupEntriesLocked(context)
-            }) return false
         return block()
     } finally {
-        synchronized(activeFileCleanups) { activeFileCleanups.remove(path) }
+        releaseFileCleanupOwner(path)
     }
 }
 
@@ -480,7 +482,7 @@ internal fun suppressAndDeleteOutputTarget(
     if (target.storageType == RecordingStorageType.FILE &&
         !recordingFileStorageIdIsManaged(target.id, managedRecordingFileDirectoryIds(context))
     ) return@runOutputCleanupFailClosed false
-    withCleanupOwner(context, target.storageType, target.id) {
+    withCleanupOwner(target.storageType, target.id) {
         suppressOwnedTarget(context, target, expectedFingerprint)
     }
 }
@@ -550,36 +552,72 @@ internal fun pendingOutputCleanupTargetHasManagedFileAuthority(
     recordingFileStorageIdIsManaged(record.id, managedDirectoryIds)
 
 internal fun retryPendingOutputCleanup(context: Context) {
-    val rawEntries = synchronized(outputCleanupJournalLock) { pendingOutputCleanupEntriesLocked(context) }
-    for (raw in rawEntries) {
-        val record = decodePendingOutputCleanupRecord(raw)
-        if (record == null) {
-            // Malformed cleanup metadata has no destructive authority, but discarding it can
-            // expose a cancelled/failed final-name output. Keep it suppression-only.
-            continue
+    val snapshot = synchronized(outputCleanupJournalLock) { pendingOutputCleanupEntriesLocked(context) }
+    if (snapshot.isEmpty()) return
+    val rows = snapshot.iterator()
+    var current: PendingOutputCleanupEntry? = null
+    var ownedPath: String? = null
+
+    fun finish(retired: Boolean) {
+        val prior = current
+        val path = ownedPath
+        current = null
+        ownedPath = null
+        try {
+            if (retired && prior != null) removePendingOutputCleanupEntry(context, prior.raw)
+        } finally {
+            if (path != null) releaseFileCleanupOwner(path)
         }
-        // Structurally valid absolute paths outside managed roots remain suppression-only.
-        if (!pendingOutputCleanupTargetHasManagedFileAuthority(record, managedRecordingFileDirectoryIds(context))) continue
-        withCleanupOwner(context, record.storageType, record.id, raw) {
+    }
+
+    fun advance(retired: Boolean): Int {
+        finish(retired)
+        while (rows.hasNext()) {
+            val raw = rows.next()
+            // Malformed rows and absolute paths outside managed roots stay suppression-only.
+            val record = decodePendingOutputCleanupRecord(raw) ?: continue
+            if (!pendingOutputCleanupTargetHasManagedFileAuthority(record, managedRecordingFileDirectoryIds(context))) continue
             val file = record.storageType == RecordingStorageType.FILE
-            val retired = OutputCleanupReplay.run(file, pendingFileOutputCleanupRequiresClaimReplay(record)) { operation ->
-                when (Cleanup.entries[operation]) {
-                    Cleanup.CLAIM -> outputCleanupClaimState(record).code()
-                    Cleanup.OBSERVE -> outputCleanupAssetState(context, record.storageType, record.id).ordinal
-                    Cleanup.VERIFY -> readStableOutputFingerprint(
-                        context, record.storageType, record.id, record.providerIdentity, forPendingCleanupDeletion = true,
-                    )?.let {
-                        classifyPendingOutputCleanup(record, it.digest.byteCount, it.digest.sha256.toHexString(),
-                            it.fileKey, it.providerIdentity).ordinal
-                    } ?: PendingOutputCleanupMatch.UNPROVEN.ordinal
-                    Cleanup.CONFIRM_MISSING -> confirmMissingFileRecordingDurable(File(record.id)).proof()
-                    Cleanup.CONFIRM_PARENT -> confirmFileDirectoryStateDurable(File(record.id)).proof()
-                    Cleanup.DELETE -> deletePendingOutputAsset(context, record).proof()
-                    else -> error("Unexpected cleanup replay effect")
+            if (file) {
+                ownedPath = acquireFileCleanupOwner(record.id) ?: continue
+                // A direct cancellation can retire this exact row after the snapshot.
+                if (synchronized(outputCleanupJournalLock) { raw !in pendingOutputCleanupEntriesLocked(context) }) {
+                    finish(false)
+                    continue
                 }
             }
-            retired && removePendingOutputCleanupEntry(context, raw)
+            current = PendingOutputCleanupEntry(raw, record)
+            return 4 or (if (file) 1 else 0) or (if (pendingFileOutputCleanupRequiresClaimReplay(record)) 2 else 0)
         }
+        return 0
+    }
+
+    try {
+        OutputCleanupReplay.journal { raw ->
+            val op = Cleanup.entries[raw]
+            if (op == Cleanup.ADVANCE || op == Cleanup.ADVANCE_RETIRING) {
+                return@journal advance(op == Cleanup.ADVANCE_RETIRING)
+            }
+            val record = requireNotNull(current).record
+            when (op) {
+                Cleanup.CLAIM -> outputCleanupClaimState(record).code()
+                Cleanup.OBSERVE -> outputCleanupAssetState(context, record.storageType, record.id).ordinal
+                Cleanup.VERIFY -> readStableOutputFingerprint(
+                    context, record.storageType, record.id, record.providerIdentity, forPendingCleanupDeletion = true,
+                )?.let {
+                    classifyPendingOutputCleanup(record, it.digest.byteCount, it.digest.sha256.toHexString(),
+                        it.fileKey, it.providerIdentity).ordinal
+                } ?: PendingOutputCleanupMatch.UNPROVEN.ordinal
+                Cleanup.CONFIRM_MISSING -> confirmMissingFileRecordingDurable(File(record.id)).proof()
+                Cleanup.CONFIRM_PARENT -> confirmFileDirectoryStateDurable(File(record.id)).proof()
+                Cleanup.DELETE -> deletePendingOutputAsset(context, record).proof()
+                else -> error("Unexpected cleanup replay effect")
+            }
+        }
+    } finally {
+        // JNI never advances on a thrown platform effect. No unproved row
+        // is removed by finally, including a FILE whose result was ambiguous.
+        finish(false)
     }
 }
 

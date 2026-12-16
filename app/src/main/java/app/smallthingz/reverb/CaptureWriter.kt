@@ -30,6 +30,15 @@ internal object CaptureWriter {
     external fun window(
         tile: LongArray, rows: Int, mode: Int, clock: Int, start: Double, end: Double, endCap: Long,
     ): Boolean
+    // Range admission, halo clipping and reference settlement reuse the catalog tile.
+    external fun rangeAdmission(tile: LongArray, start: Double, end: Double, duration: Double, rate: Int,
+        frameEnd: Long, liveRows: Int, source: java.util.function.LongBinaryOperator?): Int
+    enum class RangeEffect {
+        ADMIT, LEFT_ENDPOINT, RIGHT_ENDPOINT, LEFT_READ, RIGHT_READ, LEFT_PIN, RIGHT_PIN, FINISH_LEFT, PUBLISH,
+        UNDO_SELECTED, UNDO_LEFT, UNDO_RIGHT, INVALID_FRAME, FAILED_READ, ADMIT_PUBLISH,
+    }
+    external fun rangeTransaction(tile: LongArray, left: Int, right: Int, radius: Int, knownRightFrame: Int,
+        effects: java.util.function.LongBinaryOperator): Boolean
     external fun encodeIndex(bytes: ByteArray, first: Int, count: Int, generation: Long, next: Int): Int
     external fun indexSpan(bytes: ByteArray, length: Int, previous: Long, next: Long): Long
     enum class Publish { OPEN, INSPECT, DELETE, REOPEN, COLLISION, PACK, CHECKSUM, WRITE, FORCE, CLOSE, ATOMIC, REPLACE, TOO_BIG }

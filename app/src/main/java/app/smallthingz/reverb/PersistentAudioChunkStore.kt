@@ -11,6 +11,7 @@ import app.smallthingz.reverb.CaptureWriter.Cold
 import app.smallthingz.reverb.CaptureWriter.CreateChunk
 import app.smallthingz.reverb.CaptureWriter.SealChunk
 import app.smallthingz.reverb.CaptureWriter.Recovery
+import app.smallthingz.reverb.CaptureWriter.RangeEffect
 import app.smallthingz.reverb.CaptureWriter.Reopen
 import app.smallthingz.reverb.CaptureWriter.Retirement
 import app.smallthingz.reverb.CaptureWriter.LiveRetirement
@@ -684,42 +685,33 @@ internal class PersistentAudioChunkStore internal constructor(
         endOffsetSeconds: Double,
     ): RangeLease? {
         ensureLoadedLocked()
-        if (!startOffsetSeconds.isFinite() || !endOffsetSeconds.isFinite()) return null
-        // Quantize a single-rate timeline before subtracting chunk prefixes, just as
-        // for one contiguous chunk. Mixed-rate timelines retain their local clocks.
-        // Fall back above Double's exact integer range; never overflow a frame prefix.
-        var frameRate = 0
-        var timelineFrames = 0L
-        for (record in chunks) {
-            if (record.sampleFrames <= 0L || record.sampleRate <= 0) continue
-            if ((frameRate != 0 && frameRate != record.sampleRate) ||
-                record.sampleFrames > 9_007_199_254_740_992L - timelineFrames) {
-                frameRate = 0
-                break
+        if (chunks.isEmpty() || !startOffsetSeconds.isFinite() || !endOffsetSeconds.isFinite()) return null
+        val tile = catalogTileLocked()
+        val input = chunks.iterator()
+        val mode = CaptureWriter.rangeAdmission(tile, startOffsetSeconds, endOffsetSeconds, totalDurationSecondsLocked(),
+            0, 0L, chunks.size) { _, count ->
+            repeat(count.toInt()) { row ->
+                val record = input.next()
+                tile[2 * row] = record.sampleFrames
+                tile[2 * row + 1] = record.sampleRate.toLong()
             }
-            frameRate = record.sampleRate
-            timelineFrames += record.sampleFrames
+            0L
         }
-        val totalDuration = if (frameRate > 0) timelineFrames.toDouble() / frameRate else totalDurationSecondsLocked()
-        if (totalDuration <= 0.0) return null
-        val start = startOffsetSeconds.coerceIn(0.0, totalDuration)
-        val end = endOffsetSeconds.coerceIn(start, totalDuration)
-        if (end <= start) return null
-        if (frameRate > 0 && start == 0.0 && end == totalDuration) {
-            return snapshotTimelineLocked(frameRate, totalDuration)
+        return when (mode) {
+            0 -> null
+            1 -> selectWindowLocked(Double.fromBits(tile[0]), Double.fromBits(tile[1]), tile[2].toInt(), tile[3])
+            2 -> snapshotTimelineLocked(tile[2].toInt(), Double.fromBits(tile[1]))
+            else -> throw IOException("Unable to admit retained audio window")
         }
-        return selectWindowLocked(start, end, frameRate, if (end == totalDuration) timelineFrames else -1L)
     }
 
-    // One bounded scalar scratch for windows and retention under the store
-    // monitor. Callers consume all outputs before invoking any callbacks.
+    // Shared scratch for window, halo and retention under the store monitor.
+    // No native reference or pin spans an Android effect.
     private var catalogTile: LongArray? = null
+    private fun catalogTileLocked(): LongArray =
+        catalogTile ?: LongArray(CATALOG_STATE + WINDOW_ROWS * WINDOW_STRIDE).also { catalogTile = it }
 
-    private fun beginCatalogTile(): LongArray {
-        val tile = catalogTile ?: LongArray(CATALOG_STATE + WINDOW_ROWS * WINDOW_STRIDE).also { catalogTile = it }
-        tile.fill(0L, 0, CATALOG_STATE)
-        return tile
-    }
+    private fun beginCatalogTile(): LongArray = catalogTileLocked().also { it.fill(0L, 0, CATALOG_STATE) }
 
     // Whole, single-rate catalogs require only (frames, timestamp) per input
     // row. This packs three times the rows without increasing the scratch.
@@ -755,8 +747,7 @@ internal class PersistentAudioChunkStore internal constructor(
             remaining -= rows
         }
         if (segments.isEmpty()) return null
-        val none = emptyList<Segment>().iterator()
-        return acquireRangeLeaseLocked(segments, tile[4], tile[5], left, none, none)
+        return acquireRangeLeaseLocked(segments, tile[4], tile[5], left)
     }
 
     private fun selectWindowLocked(
@@ -768,7 +759,7 @@ internal class PersistentAudioChunkStore internal constructor(
         val mode = if (parent == null) WINDOW_LIVE else WINDOW_NESTED
         val size = parent?.size ?: chunks.size
         val segments = ArrayList<Segment>()
-        val preceding = if (parent == null) ArrayDeque<ChunkRecord>() else null
+        val preceding = if (parent == null) kotlin.collections.ArrayDeque<ChunkRecord>() else null
         val following = if (parent == null) ArrayList<ChunkRecord>() else null
         var precedingFrames = 0L
         var followingFrames = 0L
@@ -816,7 +807,7 @@ internal class PersistentAudioChunkStore internal constructor(
                         if (preceding == null) continue
                         preceding.addLast(record)
                         precedingFrames += record.sampleFrames
-                        while (precedingFrames - preceding.first.sampleFrames >= PCM_MAX_FILTER_RADIUS) {
+                        while (precedingFrames - preceding.first().sampleFrames >= PCM_MAX_FILTER_RADIUS) {
                             precedingFrames -= preceding.removeFirst().sampleFrames
                         }
                         continue
@@ -838,17 +829,11 @@ internal class PersistentAudioChunkStore internal constructor(
         }
         if (segments.isEmpty()) return null
         val before = if (parent == null) {
-            preceding!!.descendingIterator().asSequence().map(::snapshotFullSegment).iterator()
-        } else sequence {
-            for (i in firstIndex - 1 downTo 0) yield(parent[i])
-            for (i in leading.lastIndex downTo 0) yield(leading[i])
-        }.iterator()
+            RangeCandidates(live = preceding!!.asReversed())
+        } else RangeCandidates(frozen = parent.subList(0, firstIndex).asReversed(), context = leading.asReversed())
         val after = if (parent == null) {
-            following!!.asSequence().map(::snapshotFullSegment).iterator()
-        } else sequence {
-            for (i in lastIndex + 1..parent.lastIndex) yield(parent[i])
-            yieldAll(trailing)
-        }.iterator()
+            RangeCandidates(live = following!!)
+        } else RangeCandidates(frozen = parent.subList(lastIndex + 1, parent.size), context = trailing)
         return acquireRangeLeaseLocked(segments, tile[4], tile[5], segments.last().timelineEndSeconds, before, after)
     }
 
@@ -857,81 +842,151 @@ internal class PersistentAudioChunkStore internal constructor(
         payloadChecksumLocked(record), 0.0, 0.0,
     )
 
+    // A view of the exact materialization order, not an independent catalog.
+    private class RangeCandidates(
+        val live: List<ChunkRecord> = emptyList(),
+        val frozen: List<Segment> = emptyList(),
+        val context: List<Segment> = emptyList(),
+    ) {
+        val size get() = live.size + frozen.size + context.size
+        fun frozenAt(index: Int): Segment? = when {
+            live.isNotEmpty() -> null
+            index < frozen.size -> frozen[index]
+            else -> context[index - frozen.size]
+        }
+
+        companion object { val EMPTY = RangeCandidates() }
+    }
+
     private fun acquireRangeLeaseLocked(
         segments: List<Segment>, startedAtMillis: Long, endedAtMillis: Long, durationSeconds: Double,
-        leadingCandidates: Iterator<Segment>, trailingCandidates: Iterator<Segment>,
-    ): RangeLease {
-        var leading: List<Segment> = emptyList()
-        var trailing: List<Segment> = emptyList()
-        // Selection and context construction share the same monitor. Publish
-        // no refcounts until every native tile and Segment allocation succeeded.
-        var acquired = 0
-        try {
-            for (segment in segments) {
-                acquireRecordLocked(segment.record)
-                acquired++
-            }
-            leading = acquireOuterContextLocked(segments.first(), true, leadingCandidates)
-            trailing = acquireOuterContextLocked(segments.last(), false, trailingCandidates)
-            return RangeLease(this, segments, startedAtMillis, endedAtMillis, durationSeconds, leading, trailing)
-        } catch (failure: Throwable) {
-            releaseFailedAcquisitionLocked(segments, failure, acquired)
-            releaseFailedAcquisitionLocked(leading, failure)
-            releaseFailedAcquisitionLocked(trailing, failure)
-            throw failure
-        }
-    }
+        leadingCandidates: RangeCandidates = RangeCandidates.EMPTY,
+        trailingCandidates: RangeCandidates = RangeCandidates.EMPTY,
+    ): RangeLease = RangeTransaction(segments, startedAtMillis, endedAtMillis, durationSeconds,
+        leadingCandidates, trailingCandidates).run()
 
-    private fun releaseFailedAcquisitionLocked(segments: List<Segment>, failure: Throwable, count: Int = segments.size) {
-        for (i in 0 until count) {
-            try { releaseRecordLocked(segments[i].record) }
-            catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-        }
-    }
+    /** Only the original ChunkRecords/lock can grant or release references. */
+    private inner class RangeTransaction(
+        private val selected: List<Segment>,
+        private val started: Long,
+        private val ended: Long,
+        private val duration: Double,
+        private val before: RangeCandidates,
+        private val after: RangeCandidates,
+    ) : java.util.function.LongBinaryOperator {
+        private val tile = catalogTileLocked()
+        private val left = ArrayList<Segment>()
+        private val right = ArrayList<Segment>()
+        private var acquired = 0
+        private var lease: RangeLease? = null
+        private var failure: Throwable? = null
+        private var speculativeFailure: Throwable? = null
 
-    /** Context owns only bounded frozen neighbors; it never adds selected timeline frames. */
-    private fun acquireOuterContextLocked(endpoint: Segment, before: Boolean, candidates: Iterator<Segment>): List<Segment> {
-        val ownContext = if (before) endpoint.startFrame else
-            endpoint.payloadBytesAtAcquire / endpoint.record.frameBytes - endpoint.startFrame - endpoint.frameCount
-        var remaining = (PCM_MAX_FILTER_RADIUS.toLong() - ownContext).coerceAtLeast(0L)
-        if (remaining == 0L) return emptyList()
-        val result = ArrayList<Segment>()
-        var adjacent = endpoint
-        try {
-            while (remaining > 0L && candidates.hasNext()) {
-                if ((result.size and 255) == 0) checkPcmConversionNotInterrupted()
-                val candidate = candidates.next()
-                val previous = if (before) candidate else adjacent
-                val next = if (before) adjacent else candidate
-                if (!recordsAreContinuous(previous, next)) break
-                val available = candidate.payloadBytesAtAcquire / candidate.record.frameBytes
-                if (available <= 0L) break
-                val count = minOf(remaining, available)
-                val context = candidate.copy(startFrame = if (before) available - count else 0L,
-                    frameCount = count, timelineStartSeconds = 0.0, timelineEndSeconds = 0.0,
-                    timelineStartFrame = -1L)
-                acquireRecordLocked(candidate.record)
-                try { result += context } catch (failure: Throwable) {
-                    try { releaseRecordLocked(candidate.record) }
-                    catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-                    throw failure
+        fun run(): RangeLease {
+            val leftCount = before.size
+            val rightCount = after.size
+            val rightFrame = if (leftCount == 0 && rightCount == 0) selected.last().record.frameBytes else 0
+            val done = CaptureWriter.rangeTransaction(tile, leftCount, rightCount, PCM_MAX_FILTER_RADIUS, rightFrame, this)
+            failure?.let { throw it }
+            if (!done) throw IOException("Unable to acquire retained audio range")
+            return requireNotNull(lease)
+        }
+
+        private fun facts(at: Int, record: ChunkRecord, segment: Segment?) {
+            tile[at] = record.id.toLong()
+            tile[at + 1] = record.sampleRate.toLong()
+            tile[at + 2] = (record.channelCount.toLong() shl 32) or record.sampleFormat.storageCode.toLong()
+            tile[at + 3] = if (segment?.continuesPreviousChunkAtAcquire ?: record.continuesPreviousChunk) 1L else 0L
+            tile[at + 4] = segment?.payloadBytesAtAcquire ?: record.payloadBytes
+            tile[at + 5] = record.frameBytes.toLong()
+        }
+
+        private fun endpoint(segment: Segment) {
+            facts(0, segment.record, segment)
+            tile[6] = segment.startFrame
+            tile[7] = segment.frameCount
+        }
+
+        private fun observe(candidates: RangeCandidates, base: Int, count: Int): Long {
+            if ((base and 255) == 0) checkPcmConversionNotInterrupted()
+            speculativeFailure = null
+            var row = 0
+            try {
+                while (row < count) {
+                    val segment = candidates.frozenAt(base + row)
+                    facts(CATALOG_STATE + row * WINDOW_STRIDE, segment?.record ?: candidates.live[base + row], segment)
+                    row++
                 }
-                remaining -= count
-                adjacent = candidate
+            } catch (error: Throwable) {
+                // A later lookahead cannot preempt earlier admission or a gap.
+                speculativeFailure = error
             }
-            if (before) result.reverse()
-            return result
-        } catch (failure: Throwable) {
-            releaseFailedAcquisitionLocked(result, failure)
-            throw failure
+            return row.toLong()
+        }
+
+        private fun pin(candidates: RangeCandidates, result: ArrayList<Segment>, base: Int, count: Int) {
+            repeat(count) { row ->
+                val i = base + row
+                val candidate = candidates.frozenAt(i) ?: snapshotFullSegment(candidates.live[i])
+                val segment = candidate.copy(startFrame = tile[2 * row], frameCount = tile[2 * row + 1],
+                    timelineStartSeconds = 0.0, timelineEndSeconds = 0.0, timelineStartFrame = -1L)
+                acquireRecordLocked(candidate.record)
+                try { result += segment } catch (error: Throwable) {
+                    // This row never joined the committed group.
+                    release(candidate.record, error)
+                    throw error
+                }
+            }
+        }
+
+        private fun release(record: ChunkRecord, error: Throwable) {
+            try { releaseRecordLocked(record) }
+            catch (cleanup: Throwable) { if (cleanup !== error) error.addSuppressed(cleanup) }
+        }
+
+        private fun undo(segments: List<Segment>, size: Int = segments.size) {
+            val error = failure ?: IOException("Unable to acquire retained audio range").also { failure = it }
+            for (i in 0 until size) release(segments[i].record, error)
+        }
+
+        private fun admitSelected() {
+            for (segment in selected) { acquireRecordLocked(segment.record); acquired++ }
+        }
+
+        private fun publish() {
+            lease = RangeLease(this@PersistentAudioChunkStore, selected, started, ended, duration,
+                if (left.isEmpty()) emptyList() else left, if (right.isEmpty()) emptyList() else right)
+        }
+
+        override fun applyAsLong(step: Long, arg: Long): Long {
+            return try {
+                val base = (arg ushr 32).toInt()
+                val count = arg.toInt()
+                when (RangeEffect.entries[step.toInt()]) {
+                    RangeEffect.ADMIT -> admitSelected()
+                    RangeEffect.LEFT_ENDPOINT -> endpoint(selected.first())
+                    RangeEffect.RIGHT_ENDPOINT -> endpoint(selected.last())
+                    RangeEffect.LEFT_READ -> return observe(before, base, count)
+                    RangeEffect.RIGHT_READ -> return observe(after, base, count)
+                    RangeEffect.LEFT_PIN -> pin(before, left, base, count)
+                    RangeEffect.RIGHT_PIN -> pin(after, right, base, count)
+                    RangeEffect.FINISH_LEFT -> left.reverse()
+                    RangeEffect.PUBLISH -> publish()
+                    RangeEffect.ADMIT_PUBLISH -> { admitSelected(); publish() }
+                    RangeEffect.UNDO_SELECTED -> undo(selected, acquired)
+                    RangeEffect.UNDO_LEFT -> undo(left)
+                    RangeEffect.UNDO_RIGHT -> undo(right)
+                    RangeEffect.INVALID_FRAME -> throw ArithmeticException("/ by zero")
+                    RangeEffect.FAILED_READ -> throw requireNotNull(speculativeFailure)
+                }
+                0L
+            } catch (error: Throwable) {
+                val primary = failure
+                if (primary == null) failure = error else if (primary !== error) primary.addSuppressed(error)
+                -1L
+            }
         }
     }
-
-    private fun recordsAreContinuous(previous: Segment, next: Segment): Boolean =
-        next.continuesPreviousChunkAtAcquire && next.record.id == previous.record.id + 1u &&
-            previous.record.sampleRate == next.record.sampleRate &&
-            previous.record.channelCount == next.record.channelCount &&
-            previous.record.sampleFormat == next.record.sampleFormat
 
     fun syncActivePayloadToDisk(): Long {
         // Each active lifetime installs a fresh record. Keep its exact owner and
@@ -1217,27 +1272,31 @@ internal class PersistentAudioChunkStore internal constructor(
             endOffsetSeconds: Double,
         ): RangeLease? {
             check(!closedLease) { "RangeLease is closed" }
+            // Cheap no-work guard, including a genuinely empty frozen lease.
             if (!startOffsetSeconds.isFinite() || !endOffsetSeconds.isFinite()) return null
-            val start = startOffsetSeconds.coerceIn(0.0, durationSeconds)
-            val end = endOffsetSeconds.coerceIn(start, durationSeconds)
-            if (end <= start || segments.isEmpty()) return null
-
+            if (!(durationSeconds < 0.0) && (segments.isEmpty() || durationSeconds == 0.0 ||
+                endOffsetSeconds <= maxOf(0.0, startOffsetSeconds) || startOffsetSeconds >= durationSeconds)) return null
             synchronized(store) {
-                val first = segments.first()
-                val rate = if (first.timelineStartFrame >= 0L) first.record.sampleRate else 0
-                // Identity on a canonical frame clock needs no new selection.
-                // Only the immutable snapshots are shared, never the pins or close state.
-                if (rate > 0 && start == 0.0 && end == durationSeconds) {
-                    return acquireRangeLeaseLocked(
-                        segments, startedAtMillis, endedAtMillis, durationSeconds,
-                        leadingContext.asReversed().iterator(), trailingContext.iterator(),
-                    )
+                val first = segments.firstOrNull()
+                val last = segments.lastOrNull()
+                val rate = if (first != null && first.timelineStartFrame >= 0L) first.record.sampleRate else 0
+                val frameEnd = if (last != null) last.timelineStartFrame + last.frameCount else -1L
+                val tile = catalogTileLocked()
+                when (CaptureWriter.rangeAdmission(tile, startOffsetSeconds, endOffsetSeconds, durationSeconds,
+                    rate, frameEnd, -1, null)) {
+                    0 -> return null
+                    -2 -> throw IllegalArgumentException("Cannot coerce value to an empty range: maximum " +
+                        "$durationSeconds is less than minimum 0.0.")
+                    2 -> return acquireRangeLeaseLocked(segments, startedAtMillis, endedAtMillis, durationSeconds,
+                        RangeCandidates(frozen = leadingContext.asReversed()), RangeCandidates(frozen = trailingContext))
+                    1 -> Unit
+                    else -> throw IOException("Unable to admit retained audio subrange")
                 }
-                val endCap = if (end == durationSeconds && rate > 0) {
-                    segments.last().timelineStartFrame + segments.last().frameCount
-                } else -1L
+                if (first == null) return null
+                val start = Double.fromBits(tile[0])
+                val end = Double.fromBits(tile[1])
                 val from = segmentIndexAt(start, if (rate > 0) (start * rate).toLong() else null)
-                return selectWindowLocked(start, end, rate, endCap, segments, from, leadingContext, trailingContext)
+                return selectWindowLocked(start, end, rate, tile[3], segments, from, leadingContext, trailingContext)
             }
         }
 
