@@ -115,6 +115,11 @@ internal class NativeLibraryController(
     private var playingRecording = playbackState.value.let { state -> state.recording.takeIf { state.playing } }
     private var trimRequestRecordingId by observed<String?>(null)
     private var undoNotice by observed<NativeLibraryUndoNotice?>(null)
+    // Display dismissal does not cancel the accepted deletion or its
+    // deadline; consent checks may pause that deadline temporarily.
+    private var dismissedUndoWindow by observed<Long?>(null)
+    private val visibleUndoNotice: NativeLibraryUndoNotice?
+        get() = undoNotice?.takeUnless { it.window == dismissedUndoWindow }
     private val deletionJob = arrayOfNulls<Job>(1)
     private val backgroundDeletionReceipt = arrayOfNulls<Deferred<RecordingDeletionBatchResult>>(1)
     private val shareJob = arrayOfNulls<Job>(1)
@@ -201,7 +206,7 @@ internal class NativeLibraryController(
         }
         launchInitialEffect(initial.initialRecordings)
         launchActiveEffect(initial.active)
-        input.callbacks.onUndoVisibleChange(initial.active && undoNotice != null)
+        input.callbacks.onUndoVisibleChange(initial.active && visibleUndoNotice != null)
         invalidate()
     }
 
@@ -264,7 +269,7 @@ internal class NativeLibraryController(
             if (closed) return
             launchActiveEffect(next.active)
             if (closed) return
-            next.callbacks.onUndoVisibleChange(next.active && undoNotice != null)
+            next.callbacks.onUndoVisibleChange(next.active && visibleUndoNotice != null)
         }
         invalidate()
     }
@@ -451,7 +456,7 @@ internal class NativeLibraryController(
             selectedCount = selectedIds.size,
             selectionHasBusyMutation = selectedIds.keys.any { it in activeMutationRecordingIds },
             acceptsDeletions = deletionState.acceptsDeletions && !checkingDeletionConsent && !awaitingDeletionPrompt,
-            undo = undoNotice,
+            undo = visibleUndoNotice,
             menuRecording = contextMenuRecordingId?.let { id -> visible.firstOrNull { it.id == id } },
             renameRecording = renameRecording,
             infoRecording = infoRecording,
@@ -597,9 +602,17 @@ internal class NativeLibraryController(
         retired?.retire(reportUndeliveredFailure)
     }
 
+    /** A swipe only hides this exact Undo window; its original deadline still owns deletion. */
+    fun dismissUndoNotice(window: Long) {
+        if (closed || !input.active || visibleUndoNotice?.window != window) return
+        dismissedUndoWindow = window
+        input.callbacks.onUndoVisibleChange(false)
+    }
+
     fun clearUndoNotice(window: Long? = null) {
         if (window != null && undoNotice?.window != window) return
         undoNotice = null
+        dismissedUndoWindow = null
         input.callbacks.onUndoVisibleChange(false)
     }
 
@@ -1122,7 +1135,7 @@ internal class NativeLibraryController(
         if (!awaitingDeletionPrompt) startUndoDeadline(undoWindow)
         try {
             input.callbacks.onVisibleRecordingsChanged(actionableCatalogRows(recordings))
-            if (!closed && undoNotice?.window == undoWindow) input.callbacks.onUndoVisibleChange(input.active)
+            if (!closed && visibleUndoNotice?.window == undoWindow) input.callbacks.onUndoVisibleChange(input.active)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -1159,6 +1172,7 @@ internal class NativeLibraryController(
     }
 
     fun undoDelete(undoWindow: Long) {
+        if (closed || visibleUndoNotice?.window != undoWindow) return
         if (checkingDeletionConsent && leftDuringDeletionCheck) return
         if (!deletionState.undo(undoWindow)) return
         deletionJob[0]?.cancel()

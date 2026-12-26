@@ -331,6 +331,7 @@ internal class ReverbLibraryScreenContent(
                 undo = it
                 body.addView(it)
             }
+            card.bindDismissal(notice.window) { owner.dismissUndoNotice(notice.window) }
             card.bind(environment, notice.message, context.getString(R.string.undo)) { owner.undoDelete(notice.window) }
         }
         renderMenu(value)

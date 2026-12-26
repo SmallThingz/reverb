@@ -99,6 +99,64 @@ class NativeLibraryControllerLifetimeTest {
         }
     }
 
+    @Test fun dismissedUndoWindowKeepsItsDeadlineAndCannotDismissOrUndoNewWindow() = Fixture(true).use { f ->
+        f.owner.deleteRecordings(listOf(file))
+        f.owner.publishInitialPresentation()
+        val first = checkNotNull(f.latest?.undo).window
+        val deadline = (f.field("deletionJob") as Array<*>)[0] as Job
+        f.owner.dismissUndoNotice(first)
+        (f.field("delivery") as Runnable).run()
+        assertNull(f.latest?.undo)
+        assertSame(deadline, (f.field("deletionJob") as Array<*>)[0])
+        assertTrue(deadline.isActive)
+        f.owner.undoDelete(first) // stale action from the removed card
+        assertEquals(listOf(file), (f.field("pendingDeletions") as Map<*, *>).values.toList())
+
+        val sibling = file.copy(id = "/synthetic/sibling.wav")
+        f.owner.deleteRecordings(listOf(sibling))
+        (f.field("delivery") as Runnable).run()
+        val second = checkNotNull(f.latest?.undo).window
+        assertNotEquals(first, second)
+        f.owner.dismissUndoNotice(first) // stale gesture cannot hide new cumulative notice
+        f.owner.undoDelete(first)
+        (f.field("delivery") as Runnable).run()
+        assertEquals(second, f.latest?.undo?.window)
+        assertEquals(listOf(file, sibling), (f.field("pendingDeletions") as Map<*, *>).values.toList())
+        f.owner.undoDelete(second)
+        assertTrue((f.field("pendingDeletions") as Map<*, *>).isEmpty())
+        assertTrue(f.handoffs.isEmpty())
+    }
+
+    @Test fun dismissedUndoStillResumesDeadlineAfterConsentPrompt() {
+        val gate = CompletableDeferred<Unit>()
+        Fixture(true, { _, batch -> partition(batch) }, { gate }).use { f ->
+            f.owner.deleteRecordings(listOf(file))
+            f.owner.publishInitialPresentation()
+            val window = checkNotNull(f.latest?.undo).window
+            val original = (f.field("deletionJob") as Array<*>)[0] as Job
+            f.owner.deleteRecordings(listOf(foreign))
+            assertTrue(original.isCancelled)
+            assertNull((f.field("deletionJob") as Array<*>)[0])
+            f.owner.dismissUndoNotice(window)
+            (f.field("delivery") as Runnable).run()
+            assertNull(f.latest?.undo)
+            f.lifecycle.currentState = Lifecycle.State.CREATED
+            f.onDispatch = { it.run() }
+            assertTrue(gate.complete(Unit))
+            assertNull((f.field("deletionJob") as Array<*>)[0])
+            f.lifecycle.currentState = Lifecycle.State.RESUMED
+            val resumed = (f.field("deletionJob") as Array<*>)[0] as Job
+            assertTrue(resumed.isActive)
+            assertNotSame(original, resumed)
+            (f.field("delivery") as Runnable).run()
+            assertNull(f.latest?.undo) // no resurrection on resume
+            f.owner.undoDelete(window)
+            assertEquals(listOf(file), (f.field("pendingDeletions") as Map<*, *>).values.toList())
+            f.owner.close()
+            assertEquals(listOf(listOf(file)), f.handoffs)
+        }
+    }
+
     @Test fun stoppedOrDisposedConsentCheckKeepsExactlyOneOwnerForEachAcceptedTarget() {
         for (dispose in listOf(false, true)) {
             val release = CompletableDeferred<Unit>()
