@@ -73,7 +73,7 @@ class NativeUiBootstrapTest(unittest.TestCase):
         self.assertEqual('HEAD', self.git(clone / 'native-ui', 'rev-parse', '--abbrev-ref', 'HEAD'))
         self.assertEqual('', self.git(clone, 'status', '--porcelain'))
         self.assertFalse(self.bootstrap(clone, '--check')['initialized'])
-        remote = 'https://github.com/SmallThingz/kotlin-ui.git'
+        remote = 'https://github.com/SmallThingz/ui.git'
         self.assertEqual(remote, self.git(clone, 'config', '--local', '--get',
                                          'submodule.native-ui.url'))
         self.assertEqual(remote, self.git(clone / 'native-ui', 'remote', 'get-url', 'origin'))
@@ -95,7 +95,7 @@ class NativeUiBootstrapTest(unittest.TestCase):
         root = self.project()
         self.assertFalse(self.bootstrap(root)['parent_gitlink_verified'])
         self.assertFalse(self.bootstrap(root)['initialized'])
-        self.assertEqual('https://github.com/SmallThingz/kotlin-ui.git',
+        self.assertEqual('https://github.com/SmallThingz/ui.git',
                          self.git(root / 'native-ui', 'remote', 'get-url', 'origin'))
 
     def test_ignored_build_cache_does_not_block(self):

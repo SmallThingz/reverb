@@ -22,7 +22,7 @@ The reusable primitives and inline construction DSL live in the independent
 the Gradle project name `:native-ui` and namespace `smallthingz.ui`.
 `third_party/native-ui.json` binds that commit and the SHA-256 of the accompanying
 compact Git bundle. The upstream locator is
-`https://github.com/SmallThingz/kotlin-ui.git`; an absolute sibling path is not needed.
+`https://github.com/SmallThingz/ui.git`; an absolute sibling path is not needed.
 
 After a plain clone, or in a fresh CI checkout or source archive, run:
 

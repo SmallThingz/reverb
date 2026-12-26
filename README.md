@@ -46,7 +46,7 @@ python3 scripts/bootstrap-native-ui.py
 ```
 
 The native UI library is a separate Git repository pinned as `native-ui`, with
-`https://github.com/SmallThingz/kotlin-ui.git` as its upstream locator.
+`https://github.com/SmallThingz/ui.git` as its upstream locator.
 The bootstrap command verifies and restores it from the committed offline bundle;
 it does not fetch from a network or overwrite local library changes. Use the same
 step after a plain clone, in a fresh CI checkout or in a source archive. Standard
